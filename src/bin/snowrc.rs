@@ -34,6 +34,10 @@ const PROBE: &str = "snowrc-latency-v1";
 #[path = "snowrc/desktop.rs"]
 mod desktop;
 
+#[cfg(all(windows, feature = "desktop"))]
+#[path = "snowrc/remote.rs"]
+mod remote;
+
 #[derive(Parser)]
 struct Args {
     #[arg(long, default_value = "http://127.0.0.1:8380")]

@@ -1,3 +1,4 @@
+use super::remote::{self, Access};
 use super::*;
 use eframe::egui::{self, Color32, RichText};
 use snow_rc::protocol::AssistanceCode;
@@ -180,6 +181,7 @@ struct Desktop {
     refresh: Option<Inbox<Snapshot>>,
     activity: Option<Inbox<String>>,
     stop: Option<watch::Sender<bool>>,
+    viewer: Option<remote::Viewer>,
     next_refresh: Instant,
     snapshot: Snapshot,
     receive: bool,
@@ -228,6 +230,7 @@ impl Desktop {
             refresh: None,
             activity: None,
             stop: None,
+            viewer: None,
             next_refresh: Instant::now(),
             snapshot: Snapshot::default(),
             receive: false,
@@ -444,26 +447,34 @@ impl Desktop {
                 if ui
                     .add_enabled(
                         ready && !self.remote_code.trim().is_empty(),
-                        primary("连接测试"),
+                        primary("连接"),
                     )
                     .clicked()
                 {
                     let code = std::mem::take(&mut self.remote_code);
-                    self.connection(backend.clone(), None, code);
+                    self.connection(backend.clone(), None, code, None);
                 }
             });
         });
         ui.add_space(12.0);
-        ui.label(
-            RichText::new(
-                "访客模式不保存设备、不支持无人值守；当前仅测试连接，暂不支持看屏和键鼠。",
-            )
-            .color(MUTED),
-        );
+        ui.label(RichText::new("访客模式不保存设备，不支持无人值守。").color(MUTED));
     }
 
-    fn connection(&mut self, backend: Arc<Backend>, session: Option<String>, target: String) {
+    fn connection(
+        &mut self,
+        backend: Arc<Backend>,
+        session: Option<String>,
+        target: String,
+        access: Option<Access>,
+    ) {
         let (stop, mut stopped) = watch::channel(false);
+        let viewer = if session.is_none() && !self.outgoing_unattended {
+            let (viewer, io) = remote::Viewer::new(stop.clone());
+            self.viewer = Some(viewer);
+            Some(io)
+        } else {
+            None
+        };
         self.stop = Some(stop);
         let unattended = self.outgoing_unattended;
         let guest = self.guest;
@@ -497,7 +508,13 @@ impl Desktop {
                 Some(Ok(peer)) => {
                 let result = tokio::select! {
                     result = async {
-                        if hosting {
+                        if let Some(access) = access {
+                            remote::share(&backend, &id, &peer, access).await?;
+                            Ok("屏幕共享已结束。".into())
+                        } else if let Some(io) = viewer {
+                            remote::view(&backend, &id, &peer, io).await?;
+                            Ok("远程桌面已结束。".into())
+                        } else if hosting {
                             respond(&backend, &id, &peer).await?;
                             Ok("对方已结束连接。".into())
                         } else {
@@ -513,7 +530,7 @@ impl Desktop {
             };
             let _ = backend.change(Request::End { id }).await;
             result
-        }, "正在建立连接…");
+        }, if access.is_some() { "正在共享主屏幕；点击「停止连接」可立即结束。" } else { "正在建立连接…" });
     }
 }
 
@@ -715,11 +732,7 @@ impl Desktop {
     }
 
     fn assist(&mut self, ui: &mut egui::Ui, backend: &Arc<Backend>) {
-        Self::heading(
-            ui,
-            "远程协助",
-            "在这里接收连接请求，或向同账号下的设备发起连接测试。",
-        );
+        Self::heading(ui, "远程协助", "在这里接收连接请求，或连接同账号下的设备。");
         let own = &backend
             .credentials
             .as_ref()
@@ -814,26 +827,30 @@ impl Desktop {
                 ui.add_space(8.0);
                 ui.add_enabled(
                     !busy,
-                    egui::Checkbox::new(&mut self.outgoing_unattended, "使用无人值守授权"),
+                    egui::Checkbox::new(&mut self.outgoing_unattended, "无人值守测速"),
                 );
                 ui.add_space(10.0);
                 let available = choices
                     .iter()
                     .any(|(id, _, online)| *online && Some(id) == self.target.as_ref());
                 if ui
-                    .add_enabled(!busy && available, primary("连接测试"))
+                    .add_enabled(
+                        !busy && available,
+                        primary(if self.outgoing_unattended {
+                            "连接测速"
+                        } else {
+                            "连接"
+                        }),
+                    )
                     .clicked()
                     && let Some(target) = self.target.clone()
                 {
-                    self.connection(backend.clone(), None, target);
+                    self.connection(backend.clone(), None, target, None);
                 }
             });
         });
         ui.add_space(14.0);
-        ui.label(
-            RichText::new("当前为联网内测版，仅验证连接和延迟；暂不支持屏幕共享或键鼠控制。")
-                .color(MUTED),
-        );
+        ui.label(RichText::new("远程桌面需本机确认；无人值守仅支持连接测速。").color(MUTED));
     }
 
     fn devices(&mut self, ui: &mut egui::Ui, backend: &Arc<Backend>) {
@@ -871,7 +888,14 @@ impl Desktop {
                             },
                         );
                         if ui
-                            .add_enabled(!busy && device.online, primary("连接测试"))
+                            .add_enabled(
+                                !busy && device.online,
+                                primary(if self.outgoing_unattended {
+                                    "连接测速"
+                                } else {
+                                    "连接"
+                                }),
+                            )
                             .clicked()
                         {
                             connect_to = Some(device.id.clone());
@@ -894,7 +918,7 @@ impl Desktop {
             ui.add_space(8.0);
         }
         if let Some(target) = connect_to {
-            self.connection(backend.clone(), None, target);
+            self.connection(backend.clone(), None, target, None);
         }
         if let Some(device) = revoke {
             let backend = backend.clone();
@@ -926,7 +950,7 @@ impl Desktop {
         {
             let id = session.id.clone();
             self.snapshot.pending.retain(|session| session.id != id);
-            self.connection(backend.clone(), Some(id), String::new());
+            self.connection(backend.clone(), Some(id), String::new(), None);
             return;
         }
         let mut choice = None;
@@ -945,11 +969,14 @@ impl Desktop {
             card().show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(format!("{} 请求连接本机", compact(name, 27))).strong());
-                    if ui.button("接受").clicked() {
-                        choice = Some((session.id.clone(), true));
+                    if ui.button("仅观看").clicked() {
+                        choice = Some((session.id.clone(), Some(Access::View)));
+                    }
+                    if ui.button("允许键鼠").clicked() {
+                        choice = Some((session.id.clone(), Some(Access::Control)));
                     }
                     if ui.button("拒绝").clicked() {
-                        choice = Some((session.id.clone(), false));
+                        choice = Some((session.id.clone(), None));
                     }
                 });
             });
@@ -957,8 +984,8 @@ impl Desktop {
         }
         if let Some((id, accept)) = choice {
             self.snapshot.pending.retain(|session| session.id != id);
-            if accept {
-                self.connection(backend.clone(), Some(id), String::new());
+            if let Some(access) = accept {
+                self.connection(backend.clone(), Some(id), String::new(), Some(access));
             } else {
                 let backend = backend.clone();
                 self.start(
@@ -1056,6 +1083,7 @@ impl eframe::App for Desktop {
             }
         }
         if let Some(result) = Self::collect(&self.runtime, &mut self.activity) {
+            self.viewer = None;
             self.stop = None;
             self.next_refresh = Instant::now();
             match result {
@@ -1126,6 +1154,10 @@ impl eframe::App for Desktop {
                     .inner_margin(24),
             )
             .show(ctx, |ui| {
+                if let Some(viewer) = &mut self.viewer {
+                    viewer.show(ui);
+                    return;
+                }
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -1152,7 +1184,11 @@ impl eframe::App for Desktop {
                     });
             });
         self.confirm_trust(ctx);
-        ctx.request_repaint_after(Duration::from_millis(150));
+        ctx.request_repaint_after(Duration::from_millis(if self.viewer.is_some() {
+            25
+        } else {
+            150
+        }));
     }
 }
 

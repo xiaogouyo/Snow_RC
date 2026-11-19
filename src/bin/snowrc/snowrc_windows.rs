@@ -1,0 +1,274 @@
+use std::{
+    collections::HashSet,
+    mem::{size_of, zeroed},
+    ptr::{NonNull, null_mut},
+};
+
+use anyhow::{Context, Result, ensure};
+use image::{ExtendedColorType, codecs::jpeg::JpegEncoder};
+use windows_sys::Win32::{
+    Graphics::Gdi::*,
+    System::StationsAndDesktops::*,
+    UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+};
+
+pub fn default_desktop() -> bool {
+    unsafe {
+        let desktop = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS);
+        if desktop.is_null() {
+            return false;
+        }
+        let mut name = [0u16; 64];
+        let mut length = 0;
+        let ok = GetUserObjectInformationW(
+            desktop,
+            UOI_NAME,
+            name.as_mut_ptr().cast(),
+            size_of::<[u16; 64]>() as u32,
+            &mut length,
+        );
+        CloseDesktop(desktop);
+        ok != 0
+            && String::from_utf16_lossy(
+                &name[..name
+                    .iter()
+                    .position(|value| *value == 0)
+                    .unwrap_or(name.len())],
+            )
+            .eq_ignore_ascii_case("Default")
+    }
+}
+
+struct Capture {
+    screen: HDC,
+    memory: HDC,
+    bitmap: HBITMAP,
+    original: HGDIOBJ,
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.original.is_null() {
+                SelectObject(self.memory, self.original);
+            }
+            if !self.bitmap.is_null() {
+                DeleteObject(self.bitmap);
+            }
+            if !self.memory.is_null() {
+                DeleteDC(self.memory);
+            }
+            if !self.screen.is_null() {
+                ReleaseDC(null_mut(), self.screen);
+            }
+        }
+    }
+}
+
+pub fn jpeg() -> Result<Vec<u8>> {
+    ensure!(default_desktop(), "Windows 桌面已锁定或不可用");
+    let mut capture = Capture {
+        screen: null_mut(),
+        memory: null_mut(),
+        bitmap: null_mut(),
+        original: null_mut(),
+    };
+    let (width, height, bgra) = unsafe {
+        let source_w = GetSystemMetrics(SM_CXSCREEN);
+        let source_h = GetSystemMetrics(SM_CYSCREEN);
+        ensure!(source_w > 0 && source_h > 0, "主屏幕不可用");
+        let scale = (960.0 / f64::from(source_w))
+            .min(540.0 / f64::from(source_h))
+            .min(1.0);
+        let width = (f64::from(source_w) * scale).max(1.0) as i32;
+        let height = (f64::from(source_h) * scale).max(1.0) as i32;
+        capture.screen = GetDC(null_mut());
+        ensure!(!capture.screen.is_null(), "无法读取主屏幕");
+        capture.memory = CreateCompatibleDC(capture.screen);
+        ensure!(!capture.memory.is_null(), "无法创建采集缓冲区");
+        let mut info: BITMAPINFO = zeroed();
+        info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+        info.bmiHeader.biWidth = width;
+        info.bmiHeader.biHeight = -height;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        info.bmiHeader.biCompression = BI_RGB;
+        let mut pixels = null_mut();
+        capture.bitmap = CreateDIBSection(
+            capture.screen,
+            &info,
+            DIB_RGB_COLORS,
+            &mut pixels,
+            null_mut(),
+            0,
+        );
+        let pixels = NonNull::new(pixels).context("无法分配屏幕采集缓冲区")?;
+        ensure!(!capture.bitmap.is_null(), "无法创建采集位图");
+        capture.original = SelectObject(capture.memory, capture.bitmap);
+        ensure!(!capture.original.is_null(), "无法选中采集位图");
+        SetStretchBltMode(capture.memory, COLORONCOLOR);
+        ensure!(
+            StretchBlt(
+                capture.memory,
+                0,
+                0,
+                width,
+                height,
+                capture.screen,
+                0,
+                0,
+                source_w,
+                source_h,
+                SRCCOPY | CAPTUREBLT
+            ) != 0,
+            "主屏幕采集失败"
+        );
+        GdiFlush();
+        let data =
+            std::slice::from_raw_parts(pixels.as_ptr().cast::<u8>(), (width * height * 4) as usize);
+        (width as u32, height as u32, data)
+    };
+    let rgb = bgra
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .flat_map(|pixel| [pixel[2], pixel[1], pixel[0]])
+        .collect::<Vec<_>>();
+    let mut jpeg = Vec::new();
+    JpegEncoder::new_with_quality(&mut jpeg, 50).encode(
+        &rgb,
+        width,
+        height,
+        ExtendedColorType::Rgb8,
+    )?;
+    Ok(jpeg)
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub enum Event {
+    Move(u16, u16),
+    Button(u16, u16, u8, bool),
+    Wheel(i16),
+    Key(u16, bool),
+    Release,
+}
+
+#[derive(Default)]
+pub struct Input {
+    keys: HashSet<u16>,
+    buttons: HashSet<u8>,
+}
+
+const BUTTONS: [(u32, u32); 3] = [
+    (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+    (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+    (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+];
+
+fn mouse(flags: u32, x: i32, y: i32, data: u32) -> INPUT {
+    INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx: x,
+                dy: y,
+                mouseData: data,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
+fn key(code: u16, pressed: bool) -> INPUT {
+    let extended = matches!(code, 0x21..=0x28 | 0x2d | 0x2e);
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: code,
+                wScan: 0,
+                dwFlags: (if extended { KEYEVENTF_EXTENDEDKEY } else { 0 })
+                    | (if pressed { 0 } else { KEYEVENTF_KEYUP }),
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
+fn send(inputs: &[INPUT]) -> bool {
+    unsafe {
+        SendInput(
+            inputs.len() as u32,
+            inputs.as_ptr(),
+            size_of::<INPUT>() as i32,
+        ) == inputs.len() as u32
+    }
+}
+
+impl Input {
+    pub fn apply(&mut self, event: Event) {
+        let move_to = |x: u16, y: u16| {
+            mouse(
+                MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE,
+                x.into(),
+                y.into(),
+                0,
+            )
+        };
+        match event {
+            Event::Move(x, y) => {
+                send(&[move_to(x, y)]);
+            }
+            Event::Button(x, y, button, down) if usize::from(button) < BUTTONS.len() => {
+                let (press, release) = BUTTONS[usize::from(button)];
+                if send(&[
+                    move_to(x, y),
+                    mouse(if down { press } else { release }, 0, 0, 0),
+                ]) {
+                    if down {
+                        self.buttons.insert(button);
+                    } else {
+                        self.buttons.remove(&button);
+                    }
+                }
+            }
+            Event::Wheel(delta) => {
+                send(&[mouse(
+                    MOUSEEVENTF_WHEEL,
+                    0,
+                    0,
+                    i32::from(delta.clamp(-480, 480)) as u32,
+                )]);
+            }
+            Event::Key(code, down) if matches!(code, 0x08 | 0x09 | 0x0d | 0x10..=0x12 | 0x1b | 0x20..=0x28 | 0x2d | 0x2e | 0x30..=0x39 | 0x41..=0x5a | 0x70..=0x7b | 0xba..=0xc0 | 0xdb..=0xde) => {
+                if send(&[key(code, down)]) {
+                    if down {
+                        self.keys.insert(code);
+                    } else {
+                        self.keys.remove(&code);
+                    }
+                }
+            }
+            Event::Release => self.release(),
+            _ => {}
+        }
+    }
+
+    fn release(&mut self) {
+        for code in self.keys.drain() {
+            send(&[key(code, false)]);
+        }
+        for button in self.buttons.drain() {
+            send(&[mouse(BUTTONS[usize::from(button)].1, 0, 0, 0)]);
+        }
+    }
+}
+
+impl Drop for Input {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
