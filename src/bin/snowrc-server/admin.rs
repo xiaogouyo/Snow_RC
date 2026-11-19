@@ -1,0 +1,370 @@
+use super::*;
+use axum::{
+    Form,
+    extract::Path,
+    http::{HeaderValue, header},
+    response::{Html, IntoResponse, Redirect, Response},
+    routing::get,
+};
+use std::{collections::HashMap, fmt::Write, time::Instant};
+
+const COOKIE: &str = "__Host-snowrc_admin";
+const SESSION_SECONDS: i64 = 1800;
+
+struct Admin {
+    store: Arc<Mutex<Store>>,
+    origin: String,
+    name: String,
+    hash: String,
+    attempts: Mutex<Vec<Instant>>,
+    sessions: Mutex<HashMap<Vec<u8>, (i64, String)>>,
+}
+
+#[derive(serde::Deserialize)]
+struct LoginForm {
+    username: String,
+    password: String,
+}
+
+#[derive(serde::Deserialize)]
+struct Action {
+    csrf: String,
+}
+
+pub(super) fn init(store: Arc<Mutex<Store>>) -> Result<Option<Router>> {
+    let (origin, name, hash) = match (
+        std::env::var("SNOWRC_ADMIN_ORIGIN").ok(),
+        std::env::var("SNOWRC_ADMIN_USER").ok(),
+        std::env::var("SNOWRC_ADMIN_HASH").ok(),
+    ) {
+        (None, None, None) => return Ok(None),
+        (Some(origin), Some(name), Some(hash)) => (origin, name, hash),
+        _ => anyhow::bail!("incomplete administrator configuration"),
+    };
+    let url = reqwest::Url::parse(&origin)?;
+    ensure!(
+        url.scheme() == "https" && url.origin().ascii_serialization() == origin,
+        "administrator origin must be an HTTPS origin"
+    );
+    ensure!(
+        !name.is_empty() && name.len() <= 80,
+        "invalid administrator username"
+    );
+    let parsed = PasswordHash::new(&hash)
+        .map_err(|_| anyhow::anyhow!("invalid administrator password hash"))?;
+    ensure!(
+        parsed.algorithm.as_str() == "argon2id" && parsed.hash.is_some() && parsed.salt.is_some(),
+        "administrator password must use Argon2id"
+    );
+    Ok(Some(
+        Router::new()
+            .route("/admin", get(index))
+            .route("/admin/login", post(login))
+            .route("/admin/logout", post(logout))
+            .route("/admin/sessions/{id}/end", post(end))
+            .layer(DefaultBodyLimit::max(4096))
+            .with_state(Arc::new(Admin {
+                store,
+                origin,
+                name,
+                hash,
+                attempts: Default::default(),
+                sessions: Default::default(),
+            })),
+    ))
+}
+
+fn safe(response: impl IntoResponse) -> Response {
+    let mut response = response.into_response();
+    let headers = response.headers_mut();
+    for (name, value) in [
+        ("cache-control", "no-store"),
+        ("x-content-type-options", "nosniff"),
+        ("referrer-policy", "no-referrer"),
+        (
+            "content-security-policy",
+            "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+        ),
+    ] {
+        headers.insert(name, HeaderValue::from_static(value));
+    }
+    response
+}
+
+fn escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+fn random_token() -> String {
+    format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
+}
+
+fn page(title: &str, body: &str) -> Html<String> {
+    Html(format!(
+        r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{title} · Snow_RC</title>
+<style>
+*{{box-sizing:border-box}}body{{margin:0;background:#0c1220;color:#e4ecf9;font:15px/1.55 system-ui,sans-serif}}
+main{{max-width:1050px;margin:auto;padding:40px 20px}}header{{color:#8fc4ff;letter-spacing:.09em;font-weight:700}}
+h1{{font-size:30px;margin:10px 0 18px}}h2{{margin-top:28px}}
+.panel,.stat{{background:#151f32;border:1px solid #293a56;border-radius:12px;padding:20px}}
+.login{{max-width:440px;margin:36px auto}}.stats{{display:flex;flex-wrap:wrap;gap:12px}}.stat{{flex:1;min-width:120px}}
+.stat strong{{font-size:26px;color:#8fc4ff;display:block}}label{{display:block;margin:10px 0}}
+input,button{{padding:9px 12px;border:1px solid #3b5577;border-radius:7px;font:inherit}}input{{width:100%;background:#0c1220;color:#fff}}
+button{{background:#8fc4ff;color:#0c1220;cursor:pointer}}.muted{{color:#a8b6cf}}.bad{{color:#ffb3aa}}
+.table{{overflow:auto}}table{{width:100%;border-collapse:collapse;text-align:left}}td,th{{padding:9px;border-bottom:1px solid #293a56;overflow-wrap:anywhere}}
+</style><main>{body}</main></html>"#
+    ))
+}
+
+fn login_page(status: StatusCode, notice: &str) -> Response {
+    safe((
+        status,
+        page(
+            "管理员登录",
+            &format!(
+                r#"<section class="panel login"><header>SNOW_RC / 管理控制台</header>
+<h1>管理员登录</h1><p class="muted">此处使用独立管理员账号，不是客户端账号。</p>
+<p class="bad">{notice}</p><form method="post" action="/admin/login">
+<label>用户名<input name="username" required maxlength="80" autocomplete="username"></label>
+<label>密码<input name="password" type="password" required maxlength="128" autocomplete="current-password"></label>
+<button>安全登录</button></form></section>"#
+            ),
+        ),
+    ))
+}
+
+fn origin_ok(admin: &Admin, headers: &HeaderMap) -> bool {
+    headers
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok())
+        == Some(admin.origin.as_str())
+}
+
+fn session(admin: &Admin, headers: &HeaderMap) -> Option<(Vec<u8>, String)> {
+    let token = headers
+        .get(header::COOKIE)?
+        .to_str()
+        .ok()?
+        .split(';')
+        .filter_map(|entry| entry.trim().split_once('='))
+        .find(|(name, _)| *name == COOKIE)?
+        .1;
+    if token.len() != 64 {
+        return None;
+    }
+    let digest = token_hash(token);
+    let mut sessions = admin.sessions.lock().ok()?;
+    sessions.retain(|_, (expires, _)| *expires > now());
+    let csrf = sessions.get(&digest)?.1.clone();
+    Some((digest, csrf))
+}
+
+async fn login(
+    State(admin): State<Arc<Admin>>,
+    headers: HeaderMap,
+    Form(form): Form<LoginForm>,
+) -> Response {
+    if !origin_ok(&admin, &headers) {
+        return safe(StatusCode::FORBIDDEN);
+    }
+    if form.username.len() > 80 || form.password.len() > 128 {
+        return login_page(StatusCode::UNAUTHORIZED, "用户名或密码不正确。");
+    }
+    {
+        let Ok(mut attempts) = admin.attempts.lock() else {
+            return safe(StatusCode::INTERNAL_SERVER_ERROR);
+        };
+        attempts.retain(|time| time.elapsed().as_secs() < 60);
+        if attempts.len() >= 8 {
+            return login_page(StatusCode::TOO_MANY_REQUESTS, "尝试次数过多，请稍后再试。");
+        }
+        attempts.push(Instant::now());
+    }
+    let verifier = admin.clone();
+    let accepted = tokio::task::spawn_blocking(move || {
+        let verified = PasswordHash::new(&verifier.hash).is_ok_and(|hash| {
+            Argon2::default()
+                .verify_password(form.password.as_bytes(), &hash)
+                .is_ok()
+        });
+        verified && form.username == verifier.name
+    })
+    .await
+    .unwrap_or(false);
+    if !accepted {
+        return login_page(StatusCode::UNAUTHORIZED, "用户名或密码不正确。");
+    }
+    let token = random_token();
+    let Ok(mut sessions) = admin.sessions.lock() else {
+        return safe(StatusCode::INTERNAL_SERVER_ERROR);
+    };
+    sessions.retain(|_, (expires, _)| *expires > now());
+    if let Some((previous, _)) = cookie_digest(&headers) {
+        sessions.remove(&previous);
+    }
+    if sessions.len() >= 64 {
+        return login_page(StatusCode::TOO_MANY_REQUESTS, "管理员会话已满。");
+    }
+    sessions.insert(
+        token_hash(&token),
+        (now() + SESSION_SECONDS, random_token()),
+    );
+    set_cookie(&token, SESSION_SECONDS)
+}
+
+fn cookie_digest(headers: &HeaderMap) -> Option<(Vec<u8>, &str)> {
+    let token = headers
+        .get(header::COOKIE)?
+        .to_str()
+        .ok()?
+        .split(';')
+        .filter_map(|entry| entry.trim().split_once('='))
+        .find(|(name, _)| *name == COOKIE)?
+        .1;
+    (token.len() == 64).then(|| (token_hash(token), token))
+}
+
+fn set_cookie(token: &str, age: i64) -> Response {
+    let mut response = safe(Redirect::to("/admin"));
+    response.headers_mut().insert(
+        header::SET_COOKIE,
+        HeaderValue::from_str(&format!(
+            "{COOKIE}={token}; Max-Age={age}; Path=/; Secure; HttpOnly; SameSite=Strict"
+        ))
+        .expect("generated cookie is ASCII"),
+    );
+    response
+}
+
+fn authorize_action(admin: &Admin, headers: &HeaderMap, form: Action) -> Option<Vec<u8>> {
+    if !origin_ok(admin, headers) {
+        return None;
+    }
+    let (digest, csrf) = session(admin, headers)?;
+    (csrf == form.csrf).then_some(digest)
+}
+
+async fn logout(
+    State(admin): State<Arc<Admin>>,
+    headers: HeaderMap,
+    Form(form): Form<Action>,
+) -> Response {
+    let Some(digest) = authorize_action(&admin, &headers, form) else {
+        return safe(StatusCode::FORBIDDEN);
+    };
+    let Ok(mut sessions) = admin.sessions.lock() else {
+        return safe(StatusCode::INTERNAL_SERVER_ERROR);
+    };
+    sessions.remove(&digest);
+    set_cookie("", 0)
+}
+
+async fn end(
+    State(admin): State<Arc<Admin>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Form(form): Form<Action>,
+) -> Response {
+    if authorize_action(&admin, &headers, form).is_none() {
+        return safe(StatusCode::FORBIDDEN);
+    }
+    if Uuid::parse_str(&id).is_err() {
+        return safe(StatusCode::BAD_REQUEST);
+    }
+    match tokio::task::spawn_blocking(move || {
+        let store = admin.store.lock().map_err(|_| INTERNAL)?;
+        store.db.execute("UPDATE sessions SET status=2,offer=NULL,answer=NULL WHERE id=? AND status<2 AND expires>?", params![id,now()]).map_err(Failure::from)
+    }).await {
+        Ok(Ok(_)) => safe(Redirect::to("/admin")),
+        _ => safe(StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
+async fn index(State(admin): State<Arc<Admin>>, headers: HeaderMap) -> Response {
+    let Some((_, csrf)) = session(&admin, &headers) else {
+        return login_page(StatusCode::OK, "");
+    };
+    match tokio::task::spawn_blocking(move || dashboard(&admin, &csrf)).await {
+        Ok(Ok(body)) => safe(page("管理控制台", &body)),
+        _ => safe(StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
+fn dashboard(admin: &Admin, csrf: &str) -> Result<String> {
+    let store = admin
+        .store
+        .lock()
+        .map_err(|_| anyhow::anyhow!("store unavailable"))?;
+    let db = &store.db;
+    let time = now();
+    let accounts: u64 = db.query_row(
+        "SELECT COUNT(*) FROM accounts WHERE email NOT LIKE 'guest:%'",
+        [],
+        |row| row.get(0),
+    )?;
+    let devices: u64 = db.query_row(
+        "SELECT COUNT(*) FROM devices WHERE expires>?",
+        [time],
+        |row| row.get(0),
+    )?;
+    let online: u64 = db.query_row(
+        "SELECT COUNT(*) FROM devices WHERE expires>? AND seen>?",
+        params![time, time - 10],
+        |row| row.get(0),
+    )?;
+    let active: u64 = db.query_row(
+        "SELECT COUNT(*) FROM sessions WHERE status<2 AND expires>?",
+        [time],
+        |row| row.get(0),
+    )?;
+    let hidden = format!(r#"<input type="hidden" name="csrf" value="{csrf}">"#);
+    let mut body = format!(
+        r#"<header>SNOW_RC / 管理控制台</header><h1>服务概况</h1>
+<form method="post" action="/admin/logout">{hidden}<button>退出登录</button></form>
+<p class="muted">在线为最近 10 秒内与后台通信；刷新页面查看最新状态。</p>
+<div class="stats"><div class="stat"><strong>{accounts}</strong>注册账号</div><div class="stat"><strong>{devices}</strong>有效设备</div>
+<div class="stat"><strong>{online}</strong>在线设备</div><div class="stat"><strong>{active}</strong>进行中请求或会话</div></div>
+<h2>活动会话</h2><div class="panel table"><table><tr><th>发起 → 接收</th><th>模式</th><th>状态</th><th>操作</th></tr>"#
+    );
+    let mut statement = db.prepare("SELECT s.id,a.name,b.name,s.unattended,s.status FROM sessions s JOIN devices a ON a.id=s.caller JOIN devices b ON b.id=s.target WHERE s.status<2 AND s.expires>? ORDER BY s.expires DESC LIMIT 100")?;
+    let mut rows = statement.query([time])?;
+    while let Some(row) = rows.next()? {
+        let id = escape(&row.get::<_, String>(0)?);
+        let from = escape(&row.get::<_, String>(1)?);
+        let to = escape(&row.get::<_, String>(2)?);
+        let mode = if row.get::<_, bool>(3)? {
+            "无人值守"
+        } else {
+            "有人值守"
+        };
+        let status = if row.get::<_, i64>(4)? == 0 {
+            "等待确认"
+        } else {
+            "已授权"
+        };
+        write!(
+            body,
+            r#"<tr><td>{from} → {to}</td><td>{mode}</td><td>{status}</td><td><form method="post" action="/admin/sessions/{id}/end">{hidden}<button>结束</button></form></td></tr>"#
+        )?;
+    }
+    body.push_str("</table></div><h2>注册账号和设备</h2><div class=\"panel table\"><table><tr><th>邮箱</th><th>有效设备数</th><th>在线设备数</th></tr>");
+    let mut statement = db.prepare("SELECT a.email,COUNT(d.id),COUNT(CASE WHEN d.seen>? THEN 1 END) FROM accounts a LEFT JOIN devices d ON a.email=d.email AND d.expires>? WHERE a.email NOT LIKE 'guest:%' GROUP BY a.email ORDER BY a.email LIMIT 100")?;
+    let mut rows = statement.query(params![time - 10, time])?;
+    while let Some(row) = rows.next()? {
+        let email = escape(&row.get::<_, String>(0)?);
+        let count: u64 = row.get(1)?;
+        let online: u64 = row.get(2)?;
+        write!(
+            body,
+            "<tr><td>{email}</td><td>{count}</td><td>{online}</td></tr>"
+        )?;
+    }
+    body.push_str("</table></div><p class=\"muted\">每张表最多显示 100 条记录。</p>");
+    Ok(body)
+}

@@ -1,0 +1,550 @@
+use std::{
+    sync::{Arc, Mutex},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{Context, Result, ensure};
+use argon2::{
+    Argon2, PasswordHash, PasswordHasher, PasswordVerifier,
+    password_hash::{SaltString, rand_core::OsRng},
+};
+use axum::{
+    Json, Router,
+    extract::{DefaultBodyLimit, State},
+    http::{HeaderMap, StatusCode},
+    routing::post,
+};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use hmac::{Hmac, Mac};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
+use sha1::Sha1;
+use sha2::{Digest, Sha256};
+use snow_rc::protocol::{AssistanceCode, Credentials, Device, IceServer, Request, Session, Status};
+use uuid::Uuid;
+
+#[path = "snowrc-server/admin.rs"]
+mod admin;
+
+type Reply = Result<Json<Value>, Failure>;
+
+struct Failure(StatusCode, &'static str);
+
+impl From<rusqlite::Error> for Failure {
+    fn from(error: rusqlite::Error) -> Self {
+        eprintln!("Database error: {error}");
+        Self(StatusCode::INTERNAL_SERVER_ERROR, "database error")
+    }
+}
+
+impl axum::response::IntoResponse for Failure {
+    fn into_response(self) -> axum::response::Response {
+        (self.0, Json(json!({"error": self.1}))).into_response()
+    }
+}
+
+const DENIED: Failure = Failure(StatusCode::FORBIDDEN, "device or session not authorized");
+const BAD: Failure = Failure(StatusCode::BAD_REQUEST, "invalid request");
+const LOGIN: Failure = Failure(
+    StatusCode::UNAUTHORIZED,
+    "invalid login or expired device credentials",
+);
+const CONFLICT: Failure = Failure(StatusCode::CONFLICT, "request conflicts with current state");
+const INTERNAL: Failure = Failure(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
+const BUSY: Failure = Failure(StatusCode::TOO_MANY_REQUESTS, "guest capacity reached");
+const GUEST_PREFIX: &str = "guest:";
+
+struct Config {
+    stun: Option<String>,
+    turn: Option<(Vec<String>, String)>,
+}
+
+struct Store {
+    db: Connection,
+    config: Config,
+}
+
+fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
+fn token_hash(token: &str) -> Vec<u8> {
+    Sha256::digest(token.as_bytes()).to_vec()
+}
+
+fn read_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
+    Ok(Session {
+        id: row.get(0)?,
+        caller: row.get(1)?,
+        target: row.get(2)?,
+        unattended: row.get(3)?,
+        status: match row.get::<_, i64>(4)? {
+            0 => Status::Pending,
+            1 => Status::Approved,
+            _ => Status::Closed,
+        },
+        offer: row.get(5)?,
+        answer: row.get(6)?,
+    })
+}
+
+impl Store {
+    fn new(db: Connection, config: Config) -> Result<Self> {
+        db.execute_batch("PRAGMA foreign_keys = ON;
+            CREATE TABLE IF NOT EXISTS accounts(email TEXT PRIMARY KEY, password TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS devices(id TEXT PRIMARY KEY, email TEXT NOT NULL REFERENCES accounts(email),
+                name TEXT NOT NULL, token BLOB NOT NULL UNIQUE, expires INTEGER NOT NULL, seen INTEGER NOT NULL);
+            CREATE INDEX IF NOT EXISTS devices_email ON devices(email);
+            CREATE TABLE IF NOT EXISTS trust(target TEXT NOT NULL REFERENCES devices(id), caller TEXT NOT NULL REFERENCES devices(id), PRIMARY KEY(target,caller));
+            CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, caller TEXT NOT NULL REFERENCES devices(id),
+                target TEXT NOT NULL REFERENCES devices(id), unattended INTEGER NOT NULL, status INTEGER NOT NULL,
+                expires INTEGER NOT NULL, offer TEXT, answer TEXT);
+            CREATE INDEX IF NOT EXISTS sessions_target ON sessions(target,status,expires);
+            CREATE TABLE IF NOT EXISTS assistance_codes(device TEXT PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE,
+                digest BLOB NOT NULL UNIQUE, expires INTEGER NOT NULL);")?;
+        Ok(Self { db, config })
+    }
+
+    fn call(&self, request: Request, bearer: Option<&str>) -> Reply {
+        let time = now();
+        match request {
+            Request::Guest { name } => self.guest(&name, time),
+            Request::Register { email, password } => {
+                let email = email.trim().to_ascii_lowercase();
+                if !email.split_once('@').is_some_and(|(local, domain)| {
+                    !local.is_empty() && domain.contains('.') && !domain.contains('@')
+                }) || email.starts_with(GUEST_PREFIX)
+                    || email.len() > 254
+                    || email.chars().any(char::is_whitespace)
+                    || !(12..=128).contains(&password.len())
+                {
+                    return Err(BAD);
+                }
+                let password = Argon2::default()
+                    .hash_password(password.as_bytes(), &SaltString::generate(&mut OsRng))
+                    .map_err(|_| INTERNAL)?
+                    .to_string();
+                if self.db.execute(
+                    "INSERT OR IGNORE INTO accounts VALUES (?,?)",
+                    params![email, password],
+                )? == 0
+                {
+                    return Err(CONFLICT);
+                }
+                Ok(Json(json!({})))
+            }
+            Request::Login {
+                email,
+                password,
+                name,
+            } => {
+                if email.trim().to_ascii_lowercase().starts_with(GUEST_PREFIX) {
+                    return Err(LOGIN);
+                }
+                let name = name.trim();
+                if name.is_empty()
+                    || name.len() > 80
+                    || name.chars().any(char::is_control)
+                    || password.len() > 128
+                {
+                    return Err(BAD);
+                }
+                let stored: String = self
+                    .db
+                    .query_row(
+                        "SELECT password FROM accounts WHERE email=?",
+                        [email.trim().to_ascii_lowercase()],
+                        |row| row.get(0),
+                    )
+                    .optional()?
+                    .ok_or(LOGIN)?;
+                Argon2::default()
+                    .verify_password(
+                        password.as_bytes(),
+                        &PasswordHash::new(&stored).map_err(|_| INTERNAL)?,
+                    )
+                    .map_err(|_| LOGIN)?;
+                let device = Uuid::new_v4().to_string();
+                let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+                self.db.execute(
+                    "INSERT INTO devices VALUES (?,?,?,?,?,?)",
+                    params![
+                        device,
+                        email.trim().to_ascii_lowercase(),
+                        name,
+                        token_hash(&token),
+                        time + 30 * 86400,
+                        time
+                    ],
+                )?;
+                Ok(Json(json!(Credentials { device, token })))
+            }
+            request => {
+                let bearer = bearer.filter(|value| value.len() == 64).ok_or(LOGIN)?;
+                let (device, email): (String, String) = self
+                    .db
+                    .query_row(
+                        "SELECT id,email FROM devices WHERE token=? AND expires>?",
+                        params![token_hash(bearer), time],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()?
+                    .ok_or(LOGIN)?;
+                self.db.execute(
+                    "UPDATE devices SET seen=? WHERE id=?",
+                    params![time, device],
+                )?;
+                self.authorized(request, &device, &email, time)
+            }
+        }
+    }
+
+    fn guest(&self, name: &str, time: i64) -> Reply {
+        let name = name.trim();
+        if name.is_empty() || name.len() > 80 || name.chars().any(char::is_control) {
+            return Err(BAD);
+        }
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute("DELETE FROM sessions WHERE caller IN (SELECT id FROM devices WHERE email LIKE 'guest:%' AND expires<=?1)
+            OR target IN (SELECT id FROM devices WHERE email LIKE 'guest:%' AND expires<=?1)", [time])?;
+        tx.execute(
+            "DELETE FROM devices WHERE email LIKE 'guest:%' AND expires<=?",
+            [time],
+        )?;
+        tx.execute("DELETE FROM accounts WHERE email LIKE 'guest:%' AND NOT EXISTS (SELECT 1 FROM devices WHERE devices.email=accounts.email)", [])?;
+        let count: u32 = tx.query_row(
+            "SELECT COUNT(*) FROM devices WHERE email LIKE 'guest:%'",
+            [],
+            |row| row.get(0),
+        )?;
+        if count >= 128 {
+            tx.commit()?;
+            return Err(BUSY);
+        }
+        let device = Uuid::new_v4().to_string();
+        let email = format!("{GUEST_PREFIX}{device}");
+        let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        tx.execute("INSERT INTO accounts VALUES (?,'!')", [&email])?;
+        tx.execute(
+            "INSERT INTO devices VALUES (?,?,?,?,?,?)",
+            params![device, email, name, token_hash(&token), time + 3600, time],
+        )?;
+        tx.commit()?;
+        Ok(Json(json!(Credentials { device, token })))
+    }
+
+    fn session(&self, id: &str, device: &str, time: i64) -> Result<Session, Failure> {
+        self.db.query_row("SELECT id,caller,target,unattended,CASE WHEN expires<=? THEN 2 ELSE status END,
+            CASE WHEN expires>? AND status=1 THEN offer END, CASE WHEN expires>? AND status=1 THEN answer END
+            FROM sessions WHERE id=? AND (caller=? OR target=?)", params![time,time,time,id,device,device], read_session)
+            .optional()?.ok_or(DENIED)
+    }
+
+    fn same_account(&self, id: &str, email: &str, time: i64) -> Result<(), Failure> {
+        if self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM devices WHERE id=? AND email=? AND expires>?)",
+            params![id, email, time],
+            |row| row.get(0),
+        )? {
+            Ok(())
+        } else {
+            Err(DENIED)
+        }
+    }
+
+    fn authorized(&self, request: Request, device: &str, email: &str, time: i64) -> Reply {
+        let guest = email.starts_with(GUEST_PREFIX);
+        match request {
+            Request::IssueCode if guest => {
+                let code = Uuid::new_v4().simple().to_string()[..20].to_uppercase();
+                self.db.execute(
+                    "INSERT INTO assistance_codes VALUES (?,?,?) ON CONFLICT(device)
+                    DO UPDATE SET digest=excluded.digest, expires=excluded.expires",
+                    params![device, token_hash(&code), time + 300],
+                )?;
+                Ok(Json(json!(AssistanceCode {
+                    code,
+                    valid_for: 300
+                })))
+            }
+            Request::CancelCode if guest => {
+                self.db
+                    .execute("DELETE FROM assistance_codes WHERE device=?", [device])?;
+                self.db.execute(
+                    "UPDATE sessions SET status=2 WHERE target=? AND status=0",
+                    [device],
+                )?;
+                Ok(Json(json!({})))
+            }
+            Request::JoinCode { code } if guest => {
+                let code: String = code
+                    .chars()
+                    .filter(|value| !value.is_ascii_whitespace() && *value != '-')
+                    .collect::<String>()
+                    .to_ascii_uppercase();
+                if code.len() != 20 || !code.bytes().all(|value| value.is_ascii_hexdigit()) {
+                    return Err(BAD);
+                }
+                let tx = self.db.unchecked_transaction()?;
+                let target: String = tx
+                    .query_row(
+                        "SELECT c.device FROM assistance_codes c JOIN devices d ON d.id=c.device
+                    WHERE c.digest=? AND c.expires>?2 AND d.expires>?2 AND c.device<>?3",
+                        params![token_hash(&code), time, device],
+                        |row| row.get(0),
+                    )
+                    .optional()?
+                    .ok_or(DENIED)?;
+                let busy: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sessions WHERE status<2 AND expires>?1
+                    AND (caller IN (?2,?3) OR target IN (?2,?3)))",
+                    params![time, device, target],
+                    |row| row.get(0),
+                )?;
+                if busy {
+                    return Err(CONFLICT);
+                }
+                tx.execute("DELETE FROM assistance_codes WHERE device=?", [&target])?;
+                let id = Uuid::new_v4().to_string();
+                tx.execute(
+                    "INSERT INTO sessions VALUES (?,?,?,0,0,?,NULL,NULL)",
+                    params![id, device, target, time + 90],
+                )?;
+                tx.commit()?;
+                Ok(Json(json!(self.session(&id, device, time)?)))
+            }
+            Request::Trust { .. } | Request::Begin { .. } if guest => Err(DENIED),
+            Request::Devices => {
+                let mut statement = self.db.prepare("SELECT id,name,seen>? FROM devices WHERE email=? AND expires>? ORDER BY name,id")?;
+                let devices = statement
+                    .query_map(params![time - 10, email, time], |row| {
+                        Ok(Device {
+                            id: row.get(0)?,
+                            name: row.get(1)?,
+                            online: row.get(2)?,
+                        })
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(Json(json!(devices)))
+            }
+            Request::Trust {
+                device: caller,
+                enabled,
+            } => {
+                if device == caller {
+                    return Err(BAD);
+                }
+                if enabled {
+                    self.same_account(&caller, email, time)?;
+                    self.db.execute(
+                        "INSERT OR IGNORE INTO trust VALUES (?,?)",
+                        params![device, caller],
+                    )?;
+                } else {
+                    self.db.execute(
+                        "DELETE FROM trust WHERE target=? AND caller=?",
+                        params![device, caller],
+                    )?;
+                    self.db.execute("UPDATE sessions SET status=2,offer=NULL,answer=NULL WHERE target=? AND caller=? AND unattended=1", params![device,caller])?;
+                }
+                Ok(Json(json!({})))
+            }
+            Request::Begin { target, unattended } => {
+                if target == device {
+                    return Err(BAD);
+                }
+                self.same_account(&target, email, time)?;
+                if unattended
+                    && !self.db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM trust WHERE target=? AND caller=?)",
+                        params![target, device],
+                        |row| row.get(0),
+                    )?
+                {
+                    return Err(DENIED);
+                }
+                if self.db.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE target=? AND caller=? AND status<2 AND expires>?)", params![target,device,time], |row| row.get(0))? { return Err(CONFLICT); }
+                self.db
+                    .execute("DELETE FROM sessions WHERE expires<?", [time - 86400])?;
+                let id = Uuid::new_v4().to_string();
+                self.db.execute(
+                    "INSERT INTO sessions VALUES (?,?,?,?,0,?,NULL,NULL)",
+                    params![id, device, target, unattended, time + 90],
+                )?;
+                Ok(Json(json!(self.session(&id, device, time)?)))
+            }
+            Request::Pending => {
+                let mut statement = self.db.prepare("SELECT id,caller,target,unattended,status,NULL,NULL FROM sessions WHERE target=? AND status=0 AND expires>? ORDER BY expires LIMIT 20")?;
+                let sessions = statement
+                    .query_map(params![device, time], read_session)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(Json(json!(sessions)))
+            }
+            Request::Decide { id, accept } => {
+                let session = self.session(&id, device, time)?;
+                if session.target != device {
+                    return Err(DENIED);
+                }
+                if session.status != Status::Pending {
+                    return Err(CONFLICT);
+                }
+                self.db.execute(
+                    "UPDATE sessions SET status=?,expires=? WHERE id=?",
+                    params![if accept { 1 } else { 2 }, time + 180, id],
+                )?;
+                Ok(Json(json!(self.session(&id, device, time)?)))
+            }
+            Request::Session { id } => Ok(Json(json!(self.session(&id, device, time)?))),
+            Request::Offer { id, sdp } => self.signal(id, sdp, device, time, true),
+            Request::Answer { id, sdp } => self.signal(id, sdp, device, time, false),
+            Request::End { id } => {
+                self.session(&id, device, time)?;
+                self.db.execute(
+                    "UPDATE sessions SET status=2,offer=NULL,answer=NULL WHERE id=?",
+                    [&id],
+                )?;
+                Ok(Json(json!({})))
+            }
+            Request::Ice { id } => {
+                if self.session(&id, device, time)?.status != Status::Approved {
+                    return Err(DENIED);
+                }
+                let mut servers = Vec::new();
+                if let Some(stun) = &self.config.stun {
+                    servers.push(IceServer {
+                        urls: vec![stun.clone()],
+                        username: String::new(),
+                        credential: String::new(),
+                    });
+                }
+                if let Some((urls, secret)) = &self.config.turn {
+                    let username = format!("{}:{device}", time + 300);
+                    let mut mac =
+                        Hmac::<Sha1>::new_from_slice(secret.as_bytes()).map_err(|_| INTERNAL)?;
+                    mac.update(username.as_bytes());
+                    servers.push(IceServer {
+                        urls: urls.clone(),
+                        username,
+                        credential: STANDARD.encode(mac.finalize().into_bytes()),
+                    });
+                }
+                Ok(Json(json!(servers)))
+            }
+            _ => Err(BAD),
+        }
+    }
+
+    fn signal(&self, id: String, sdp: String, device: &str, time: i64, offer: bool) -> Reply {
+        let session = self.session(&id, device, time)?;
+        if session.status != Status::Approved
+            || if offer {
+                session.caller != device
+            } else {
+                session.target != device
+            }
+        {
+            return Err(DENIED);
+        }
+        if sdp.len() > 48 * 1024 || !sdp.starts_with("v=0") {
+            return Err(BAD);
+        }
+        let sql = if offer {
+            "UPDATE sessions SET offer=? WHERE id=? AND offer IS NULL"
+        } else {
+            "UPDATE sessions SET answer=? WHERE id=? AND answer IS NULL AND offer IS NOT NULL"
+        };
+        if self.db.execute(sql, params![sdp, id])? == 0 {
+            return Err(CONFLICT);
+        }
+        Ok(Json(json!({})))
+    }
+}
+
+async fn handle(
+    State(store): State<Arc<Mutex<Store>>>,
+    headers: HeaderMap,
+    Json(request): Json<Request>,
+) -> Reply {
+    let bearer = headers
+        .get("authorization")
+        .and_then(|header| header.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .map(str::to_owned);
+    tokio::task::spawn_blocking(move || {
+        store
+            .lock()
+            .map_err(|_| INTERNAL)?
+            .call(request, bearer.as_deref())
+    })
+    .await
+    .map_err(|_| INTERNAL)?
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("hash-admin-password") {
+        let password = if std::env::args().nth(2).as_deref() == Some("--stdin") {
+            std::io::stdin()
+                .lines()
+                .next()
+                .context("missing password")??
+        } else {
+            rpassword::prompt_password("Administrator password (at least 16 bytes): ")?
+        };
+        ensure!(
+            password.len() >= 16 && password.len() <= 128,
+            "invalid administrator password length"
+        );
+        println!(
+            "{}",
+            Argon2::default()
+                .hash_password(password.as_bytes(), &SaltString::generate(&mut OsRng))
+                .map_err(|_| anyhow::anyhow!("could not hash administrator password"))?
+        );
+        return Ok(());
+    }
+    let value = |name| std::env::var(name).ok().filter(|value| !value.is_empty());
+    let turn = match (value("SNOWRC_TURN_URLS"), value("SNOWRC_TURN_SECRET")) {
+        (Some(urls), Some(secret)) => {
+            ensure!(
+                secret.len() >= 32,
+                "TURN shared secret must have at least 32 bytes"
+            );
+            let urls: Vec<_> = urls.split(',').map(str::trim).map(str::to_owned).collect();
+            ensure!(
+                urls.iter()
+                    .all(|url| url.starts_with("turn:") || url.starts_with("turns:")),
+                "invalid TURN URL"
+            );
+            Some((urls, secret))
+        }
+        (None, None) => None,
+        _ => anyhow::bail!("configure both TURN URLs and TURN secret"),
+    };
+    let stun = value("SNOWRC_STUN_URL");
+    ensure!(
+        stun.as_ref().is_none_or(|url| url.starts_with("stun:")),
+        "invalid STUN URL"
+    );
+    let database = Connection::open(value("SNOWRC_DB").unwrap_or_else(|| "snowrc.sqlite3".into()))?;
+    let store = Arc::new(Mutex::new(Store::new(database, Config { stun, turn })?));
+    let app = Router::new()
+        .route("/v1/rpc", post(handle))
+        .layer(DefaultBodyLimit::max(64 * 1024))
+        .with_state(store.clone());
+    let app = match admin::init(store)? {
+        Some(admin) => app.merge(admin),
+        None => app,
+    };
+    let listener = tokio::net::TcpListener::bind(
+        value("SNOWRC_LISTEN").unwrap_or_else(|| "127.0.0.1:8380".into()),
+    )
+    .await
+    .context("failed to bind Snow_RC server")?;
+    println!("Snow_RC server listening on {}", listener.local_addr()?);
+    axum::serve(listener, app).await?;
+    Ok(())
+}

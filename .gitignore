@@ -1,0 +1,17 @@
+/target/
+*.sqlite3*
+snowrc-device.json
+*.device.json
+*.diagnostics.log
+.env
+.env.*
+!.env.example
+*.dpapi
+*.pem
+*.key
+*.pfx
+*.p12
+*.db
+*.db-*
+*.log
+/.ssh/

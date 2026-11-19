@@ -1,0 +1,65 @@
+# Snow_RC
+
+Rust 远控项目的第一阶段：**自建账号与信令、WebRTC P2P 优先、TURN 中继兜底**。无需安装 Tailscale。同一个 `snowrc` 客户端可发起或接收连接，`snowrc-server` 是部署在服务器上的独立程序。
+
+当前交付是联网内测版：Windows 桌面和命令行均支持注册、同账号设备列表、逐次确认、按设备授权无人值守、撤销授权和数据通道延迟测量。**还不能看屏或控制键鼠**，也没有邮箱验证、找回密码、开机接收服务或跨账号协助。
+
+## Windows 桌面版
+
+不想注册时，点「免登录使用」。接收方生成一次性协助码，发起方输入后发起连接，接收方再点「接受」。协助码五分钟有效，访客身份一小时有效，只用于有人值守。免登录不是绕过封闭内测访问码；其他电脑首次使用仍需在「设置 → 网络」配置内测访问码。
+
+运行 `cargo build --locked --features desktop --bin snowrc`，双击 `target\debug\snowrc.exe` 打开桌面界面。左侧可切换「远程协助」「我的设备」「设置」。首次注册和登录使用客户端账号，不使用管理员账号。服务器地址和内测访问码只在「设置 → 网络」显示，默认连接本机服务；也可通过环境变量 `SNOWRC_SERVER` 指定初始地址。修改并保存后需重新登录。网络配置及登录后的设备凭证通过 Windows DPAPI 加密保存；应用不保存账号密码。
+
+两台电脑以同账号登录。接收端打开「接收连接请求」，发起端在「我的设备」选择对方并点击「连接测试」。无人值守模式仍需接收端先授权发起设备，并开启免确认。关闭应用后不会在后台继续接收。直连或中继只记录在本机诊断日志。
+
+## 管理后台
+
+在部署域名下访问 `/admin`。使用独立管理员账号，登录后可查看账号、在线设备统计和活动会话，并结束会话。管理员密码由 HTTPS 传输，服务器只保存带随机盐的 Argon2id 散列。管理员会话最长 30 分钟；退出后失效。不要提交管理员凭证或散列。
+
+自建部署时，在服务器运行 `snowrc-server hash-admin-password` 生成散列，在仅 root 可读的服务环境文件配置 `SNOWRC_ADMIN_USER`、`SNOWRC_ADMIN_HASH` 和 `SNOWRC_ADMIN_ORIGIN`；让 HTTPS 代理转发 `/admin` 和 `/admin/*` 到后台。更换散列后重启后台会清除现有管理员会话。
+
+## Windows 本机试跑
+
+需要 Rust 工具链及 Visual Studio C++ Build Tools。构建和验证：
+
+```powershell
+cargo build --locked
+cargo test --locked
+```
+
+终端一启动后台（默认只监听本机，数据库默认保存在当前目录）：
+
+```powershell
+.\target\debug\snowrc-server.exe
+```
+
+用同一个测试账号登录成两个不同设备。在提示时输入密码，最少 12 字节：
+
+```powershell
+$client = '.\target\debug\snowrc.exe'
+& $client register owner@example.test
+& $client --profile A.device.json login owner@example.test 'PC A'
+& $client --profile B.device.json login owner@example.test 'PC B'
+& $client --profile A.device.json devices
+```
+
+终端二运行 `snowrc --profile B.device.json host`，终端三运行 `snowrc --profile A.device.json connect <B设备ID>`。收到请求后在 B 输入 `yes`。A 输出 20 次数据通道往返测量的中位数和 P95。命令里用实际可执行文件路径替换 `snowrc`，用 `devices` 列出的 ID 替换占位符。
+
+无人值守需在 B 执行 `snowrc --profile B.device.json trust <A设备ID>`，再重新运行 `snowrc --profile B.device.json host --unattended`。A 连接时加 `--unattended`。授权是单向的；B 可用 `revoke <A设备ID>` 终止与该设备的无人值守会话，并禁止它再次发起无人值守连接。有值守请求始终要求接受。
+
+直连或中继仅记录在对应设备配置旁的 `*.diagnostics.log`。该数据通道 RTT 不含采集、编码、解码和显示时间，不等于点击到画面延迟。
+
+## 公网双机验证
+
+封闭内测部署可在 HTTPS 入口要求访问码。向管理员单独领取后，在启动客户端的终端中设置 `SNOWRC_ACCESS_CODE`；它不替代账号密码或被控端授权。不要把访问码保存到仓库或发到公开群组。
+
+内测部署可由 Caddy（HTTPS）、`snowrc.service`（账号和信令）、`coturn.service`（STUN/TURN）组成。云端需要允许 TCP 80/443、UDP 3478 及实际配置的 UDP 中继端口；API 的 8380 端口只在服务器本机监听。
+
+在配有内测访问码的终端里，用 `snowrc --server https://rc.example.com register <邮箱>` 创建账号，然后用同一账号分别在两台电脑执行 `login <邮箱> <设备名>`。各命令都加上同一个 `--server` 参数。运维可运行 `scripts/test-pilot.ps1 -Origin https://rc.example.com` 测试账号和数据通道（会创建一个随机测试账号）。使用时替换为自己的部署域名。
+
+1. 在一台有公网地址的服务器上运行按服务器系统编译的 `snowrc-server`。让 HTTPS 反向代理将 API 请求转发到 `127.0.0.1:8380`，不要公开此 HTTP 端口。通过 `SNOWRC_DB` 指定持久数据库路径。
+2. 同一台公网服务器可以运行 coturn。设置 `realm`、`use-auth-secret` 和随机 `static-auth-secret`（至少 32 字节）；在云防火墙放行 UDP 3478 和实际配置的 UDP 中继端口范围。如果云主机绑定的是私有网卡地址，按实际映射配置 coturn `external-ip`。用出站防火墙或 TURN 对端规则拒绝访问服务器本身、环回、私网、链路本地及云元数据地址，并限制并发与带宽；不要把开发用的 TURN 配置直接用于公网。
+3. 在 API 服务环境配置 `SNOWRC_STUN_URL=stun:turn.example.com:3478`、`SNOWRC_TURN_URLS=turn:turn.example.com:3478?transport=udp` 与 `SNOWRC_TURN_SECRET`。最后一项与 coturn 的 `static-auth-secret` 相同，不分发给客户端。通过会话授权后，客户端才拿到短时 TURN 凭证。先验证 UDP；受限网络的 TCP/TLS 中继另行做兼容性验证。
+4. 在两台 Windows 电脑使用 `--server https://你的API域名`，用同账号登录成两台设备。分别接家宽和手机热点，从诊断日志确认是否直连。再在两端都把 `SNOWRC_TEST_RELAY_ONLY` 设为 `1`，重复验证中继；正常使用时清掉该变量。
+
+当前仅适合封闭内测。设备凭证保存在本机配置文件，勿分享或提交。开放注册前应补上系统凭证存储、账号验证与找回、设备注销与令牌更新、登录与注册限速、TURN 配额以及运维监控。下一阶段才接 Windows 屏幕采集、低延迟编码和独立键鼠通道；跨网打洞率和实际操作延迟须另外测试。
