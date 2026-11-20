@@ -85,6 +85,7 @@ impl Drop for TestDir {
 struct Api {
     client: Client,
     origin: String,
+    path: &'static str,
 }
 
 impl Api {
@@ -95,7 +96,7 @@ impl Api {
     ) -> Result<(StatusCode, Value)> {
         let mut builder = self
             .client
-            .post(format!("{}/v1/rpc", self.origin))
+            .post(format!("{}{}", self.origin, self.path))
             .json(&request);
         if let Some(credentials) = credentials {
             builder = builder.bearer_auth(&credentials.token);
@@ -256,6 +257,7 @@ async fn same_account_authorization_and_data_channel() -> Result<()> {
     let api = Api {
         client: Client::builder().timeout(Duration::from_secs(5)).build()?,
         origin: format!("http://{address}"),
+        path: "/v1/rpc",
     };
     timeout(Duration::from_secs(5), async {
         while tokio::net::TcpStream::connect(&address).await.is_err() {
@@ -265,8 +267,46 @@ async fn same_account_authorization_and_data_channel() -> Result<()> {
     .await?;
     api.register("owner@example.test").await?;
     api.register("other@example.test").await?;
-    verify_guest_flow(&api).await?;
     let caller = api.login("owner@example.test", "Caller", &source).await?;
+    let guest_api = Api {
+        client: api.client.clone(),
+        origin: api.origin.clone(),
+        path: "/v1/guest",
+    };
+    verify_guest_flow(&guest_api).await?;
+    guest_api
+        .expect(Some(&caller), Request::Devices, StatusCode::FORBIDDEN)
+        .await?;
+    for _ in 0..10 {
+        guest_api
+            .expect(
+                None,
+                Request::Guest {
+                    name: "Quota test".into(),
+                },
+                StatusCode::OK,
+            )
+            .await?;
+    }
+    guest_api
+        .expect(
+            None,
+            Request::Guest {
+                name: "Over quota".into(),
+            },
+            StatusCode::TOO_MANY_REQUESTS,
+        )
+        .await?;
+    guest_api
+        .expect(
+            None,
+            Request::Register {
+                email: "blocked@example.test".into(),
+                password: "test-password-2026".into(),
+            },
+            StatusCode::FORBIDDEN,
+        )
+        .await?;
     let host = api.login("owner@example.test", "Host", &target).await?;
     let other = api.login("other@example.test", "Other", &stranger).await?;
     let mine: Vec<Device> = serde_json::from_value(

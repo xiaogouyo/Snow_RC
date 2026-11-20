@@ -10,7 +10,7 @@ use argon2::{
 };
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, State},
+    extract::{ConnectInfo, DefaultBodyLimit, State},
     http::{HeaderMap, StatusCode},
     routing::post,
 };
@@ -21,10 +21,13 @@ use serde_json::{Value, json};
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use snow_rc::protocol::{AssistanceCode, Credentials, Device, IceServer, Request, Session, Status};
+use std::net::SocketAddr;
 use uuid::Uuid;
 
 #[path = "snowrc-server/admin.rs"]
 mod admin;
+#[path = "snowrc-server/risk.rs"]
+mod risk;
 
 type Reply = Result<Json<Value>, Failure>;
 
@@ -104,14 +107,26 @@ impl Store {
                 expires INTEGER NOT NULL, offer TEXT, answer TEXT);
             CREATE INDEX IF NOT EXISTS sessions_target ON sessions(target,status,expires);
             CREATE TABLE IF NOT EXISTS assistance_codes(device TEXT PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE,
-                digest BLOB NOT NULL UNIQUE, expires INTEGER NOT NULL);")?;
+                digest BLOB NOT NULL UNIQUE, expires INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS guest_relay_leases(session TEXT PRIMARY KEY, expires INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS guest_origins(device TEXT PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE, network BLOB NOT NULL);
+            CREATE INDEX IF NOT EXISTS guest_origins_network ON guest_origins(network);")?;
         Ok(Self { db, config })
     }
 
-    fn call(&self, request: Request, bearer: Option<&str>) -> Reply {
+    fn call(
+        &self,
+        request: Request,
+        bearer: Option<&str>,
+        public_guest: bool,
+        address: std::net::IpAddr,
+    ) -> Reply {
         let time = now();
+        if public_guest && !risk::guest_operation(&request) {
+            return Err(DENIED);
+        }
         match request {
-            Request::Guest { name } => self.guest(&name, time),
+            Request::Guest { name } => self.guest(&name, time, address),
             Request::Register { email, password } => {
                 let email = email.trim().to_ascii_lowercase();
                 if !email.split_once('@').is_some_and(|(local, domain)| {
@@ -193,6 +208,9 @@ impl Store {
                     )
                     .optional()?
                     .ok_or(LOGIN)?;
+                if public_guest && !email.starts_with(GUEST_PREFIX) {
+                    return Err(DENIED);
+                }
                 self.db.execute(
                     "UPDATE devices SET seen=? WHERE id=?",
                     params![time, device],
@@ -202,7 +220,7 @@ impl Store {
         }
     }
 
-    fn guest(&self, name: &str, time: i64) -> Reply {
+    fn guest(&self, name: &str, time: i64, address: std::net::IpAddr) -> Reply {
         let name = name.trim();
         if name.is_empty() || name.len() > 80 || name.chars().any(char::is_control) {
             return Err(BAD);
@@ -220,7 +238,13 @@ impl Store {
             [],
             |row| row.get(0),
         )?;
-        if count >= 128 {
+        let network = token_hash(&risk::network(address).to_string());
+        let from_network: u32 = tx.query_row(
+            "SELECT COUNT(*) FROM guest_origins WHERE network=?",
+            [&network],
+            |row| row.get(0),
+        )?;
+        if count >= 128 || from_network >= 12 {
             tx.commit()?;
             return Err(BUSY);
         }
@@ -231,6 +255,10 @@ impl Store {
         tx.execute(
             "INSERT INTO devices VALUES (?,?,?,?,?,?)",
             params![device, email, name, token_hash(&token), time + 3600, time],
+        )?;
+        tx.execute(
+            "INSERT INTO guest_origins VALUES (?,?)",
+            params![device, network],
         )?;
         tx.commit()?;
         Ok(Json(json!(Credentials { device, token })))
@@ -421,7 +449,40 @@ impl Store {
                     });
                 }
                 if let Some((urls, secret)) = &self.config.turn {
-                    let username = format!("{}:{device}", time + 300);
+                    let expires = if guest {
+                        self.db
+                            .execute("DELETE FROM guest_relay_leases WHERE expires<=?", [time])?;
+                        let lease: Option<i64> = self
+                            .db
+                            .query_row(
+                                "SELECT expires FROM guest_relay_leases WHERE session=?",
+                                [&id],
+                                |row| row.get(0),
+                            )
+                            .optional()?;
+                        match lease {
+                            Some(expires) => expires,
+                            None => {
+                                let active: u32 = self.db.query_row(
+                                    "SELECT COUNT(*) FROM guest_relay_leases",
+                                    [],
+                                    |row| row.get(0),
+                                )?;
+                                if active >= 4 {
+                                    return Ok(Json(json!(servers)));
+                                }
+                                let expires = time + 300;
+                                self.db.execute(
+                                    "INSERT INTO guest_relay_leases VALUES (?,?)",
+                                    params![id, expires],
+                                )?;
+                                expires
+                            }
+                        }
+                    } else {
+                        time + 300
+                    };
+                    let username = format!("{expires}:{device}");
                     let mut mac =
                         Hmac::<Sha1>::new_from_slice(secret.as_bytes()).map_err(|_| INTERNAL)?;
                     mac.update(username.as_bytes());
@@ -463,21 +524,69 @@ impl Store {
     }
 }
 
+#[derive(Clone)]
+struct RpcState {
+    store: Arc<Mutex<Store>>,
+    risk: Arc<Mutex<risk::Limiter>>,
+    slots: Arc<tokio::sync::Semaphore>,
+    guest_slots: Arc<tokio::sync::Semaphore>,
+    trust_local_proxy: bool,
+}
+
 async fn handle(
-    State(store): State<Arc<Mutex<Store>>>,
+    State(state): State<RpcState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
     Json(request): Json<Request>,
 ) -> Reply {
+    let public_guest = uri.path() == "/v1/guest";
+    if public_guest && !risk::guest_operation(&request) {
+        return Err(DENIED);
+    }
     let bearer = headers
         .get("authorization")
         .and_then(|header| header.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
         .map(str::to_owned);
-    tokio::task::spawn_blocking(move || {
-        store
+    let address = risk::client_ip(peer.ip(), &headers, state.trust_local_proxy);
+    if (public_guest
+        || matches!(
+            request,
+            Request::Guest { .. } | Request::IssueCode | Request::JoinCode { .. }
+        ))
+        && !state
+            .risk
             .lock()
             .map_err(|_| INTERNAL)?
-            .call(request, bearer.as_deref())
+            .allow(address, &request, bearer.as_deref())
+    {
+        return Err(Failure(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many guest requests; try again later",
+        ));
+    }
+    let guest_permit = if public_guest {
+        Some(
+            state
+                .guest_slots
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| BUSY)?,
+        )
+    } else {
+        None
+    };
+    let permit = state.slots.try_acquire_owned().map_err(|_| BUSY)?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let _guest_permit = guest_permit;
+        state.store.lock().map_err(|_| INTERNAL)?.call(
+            request,
+            bearer.as_deref(),
+            public_guest,
+            address,
+        )
     })
     .await
     .map_err(|_| INTERNAL)?
@@ -531,20 +640,38 @@ async fn main() -> Result<()> {
     );
     let database = Connection::open(value("SNOWRC_DB").unwrap_or_else(|| "snowrc.sqlite3".into()))?;
     let store = Arc::new(Mutex::new(Store::new(database, Config { stun, turn })?));
+    let listen: SocketAddr = value("SNOWRC_LISTEN")
+        .unwrap_or_else(|| "127.0.0.1:8380".into())
+        .parse()?;
+    let trust_local_proxy = value("SNOWRC_TRUST_LOCAL_PROXY").as_deref() == Some("1");
+    ensure!(
+        !trust_local_proxy || listen.ip().is_loopback(),
+        "trusted local proxy requires a loopback listener"
+    );
+    let state = RpcState {
+        store: store.clone(),
+        risk: Default::default(),
+        slots: Arc::new(tokio::sync::Semaphore::new(32)),
+        guest_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+        trust_local_proxy,
+    };
     let app = Router::new()
         .route("/v1/rpc", post(handle))
+        .route("/v1/guest", post(handle))
         .layer(DefaultBodyLimit::max(64 * 1024))
-        .with_state(store.clone());
+        .with_state(state);
     let app = match admin::init(store)? {
         Some(admin) => app.merge(admin),
         None => app,
     };
-    let listener = tokio::net::TcpListener::bind(
-        value("SNOWRC_LISTEN").unwrap_or_else(|| "127.0.0.1:8380".into()),
-    )
-    .await
-    .context("failed to bind Snow_RC server")?;
+    let listener = tokio::net::TcpListener::bind(listen)
+        .await
+        .context("failed to bind Snow_RC server")?;
     println!("Snow_RC server listening on {}", listener.local_addr()?);
-    axum::serve(listener, app).await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await?;
     Ok(())
 }
