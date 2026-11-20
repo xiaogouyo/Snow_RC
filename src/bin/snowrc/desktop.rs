@@ -15,6 +15,7 @@ const ACCENT: Color32 = Color32::from_rgb(51, 119, 237);
 const INK: Color32 = Color32::from_rgb(38, 50, 70);
 const MUTED: Color32 = Color32::from_rgb(92, 108, 132);
 const LINE: Color32 = Color32::from_rgb(227, 234, 243);
+const FIELD_LINE: Color32 = Color32::from_rgb(193, 206, 224);
 const TINT: Color32 = Color32::from_rgb(234, 242, 255);
 const BACKGROUND: Color32 = Color32::from_rgb(246, 248, 251);
 const GOOD: Color32 = Color32::from_rgb(5, 123, 97);
@@ -24,6 +25,17 @@ enum Page {
     Assist,
     Devices,
     Settings,
+}
+
+enum GuestAction {
+    Generate,
+    Connect(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AccountForm {
+    Login,
+    Register,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -45,6 +57,55 @@ fn primary(label: &str) -> egui::Button<'_> {
         .fill(ACCENT)
         .min_size(egui::vec2(100.0, 35.0))
         .corner_radius(8)
+}
+
+fn action(ui: &mut egui::Ui, enabled: bool, label: &str, size: egui::Vec2) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    let fill = if !enabled {
+        Color32::from_rgb(166, 196, 245)
+    } else if response.hovered() {
+        Color32::from_rgb(33, 102, 222)
+    } else {
+        ACCENT
+    };
+    ui.painter().rect_filled(rect, 8.0, fill);
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        egui::FontId::proportional(17.0),
+        Color32::WHITE,
+    );
+    response
+}
+
+fn field(
+    ui: &mut egui::Ui,
+    value: &mut String,
+    hint: &str,
+    secret: bool,
+    size: egui::Vec2,
+) -> egui::Response {
+    let stroke = egui::Stroke::new(1.0_f32, FIELD_LINE);
+    let response = ui.scope(|ui| {
+        let visuals = ui.visuals_mut();
+        visuals.widgets.inactive.bg_stroke = stroke;
+        visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, ACCENT);
+        visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, ACCENT);
+        visuals.widgets.inactive.corner_radius = 8.into();
+        visuals.widgets.hovered.corner_radius = 8.into();
+        visuals.widgets.active.corner_radius = 8.into();
+        ui.add_sized(
+            [size.x, size.y],
+            egui::TextEdit::singleline(value)
+                .hint_text(RichText::new(hint).color(MUTED))
+                .font(egui::FontId::proportional(16.0))
+                .password(secret)
+                .background_color(Color32::WHITE)
+                .margin(egui::Margin::symmetric(13, 10)),
+        )
+    });
+    response.inner
 }
 
 fn compact(text: &str, limit: usize) -> String {
@@ -178,6 +239,8 @@ struct Desktop {
     page: Page,
     target: Option<String>,
     guest: bool,
+    guest_action: Option<GuestAction>,
+    account_form: Option<AccountForm>,
     remote_code: String,
     issued_code: Option<(String, Instant)>,
     issuing: Option<Inbox<AssistanceCode>>,
@@ -227,6 +290,8 @@ impl Desktop {
             page: Page::Assist,
             target: None,
             guest: false,
+            guest_action: None,
+            account_form: None,
             remote_code: String::new(),
             issued_code: None,
             issuing: None,
@@ -385,7 +450,12 @@ impl Desktop {
         self.activity = Some(self.runtime.spawn(task));
     }
 
-    fn enter_guest(&mut self) {
+    fn guest_action(&mut self, action: GuestAction) {
+        if let Some(backend) = self.backend.clone() {
+            self.perform_guest_action(backend, action);
+            return;
+        }
+        self.guest_action = Some(action);
         let server = self.server.clone();
         let name = self.name.clone();
         self.password.clear();
@@ -398,134 +468,170 @@ impl Desktop {
         }));
     }
 
-    fn guest_assist(&mut self, ui: &mut egui::Ui, backend: &Arc<Backend>) {
-        Self::heading(
-            ui,
-            "免登录协助",
-            "临时连接，无需注册。接收方必须在本机确认。",
-        );
-        let ready = self.activity.is_none() && self.issuing.is_none();
-        card().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(
-                RichText::new("01  /  接收协助")
-                    .size(11.0)
-                    .strong()
-                    .color(ACCENT),
-            );
-            ui.heading("允许连接本设备");
-            ui.label(
-                RichText::new("将一次性协助码发给对方，收到请求后仍需在本机确认。").color(MUTED),
-            );
-            ui.add_space(8.0);
-            let active = self
-                .issued_code
-                .as_ref()
-                .filter(|(_, until)| *until > Instant::now());
-            let code = active.map(|(code, _)| {
-                code.as_bytes()
-                    .chunks(4)
-                    .map(|part| std::str::from_utf8(part).unwrap_or_default())
-                    .collect::<Vec<_>>()
-                    .join("-")
-            });
-            egui::Frame::new()
-                .fill(TINT)
-                .inner_margin(12)
-                .corner_radius(8)
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            RichText::new(code.as_deref().unwrap_or("尚未生成协助码"))
-                                .size(if code.is_some() { 23.0 } else { 15.0 })
-                                .strong()
-                                .color(INK),
-                        );
-                        if let Some((raw, until)) = active {
-                            if ui.button("复制").clicked() {
-                                ui.ctx().copy_text(raw.clone());
-                            }
-                            ui.label(
-                                RichText::new(format!(
-                                    "剩余 {} 秒",
-                                    until.saturating_duration_since(Instant::now()).as_secs()
-                                ))
-                                .size(11.0)
-                                .color(MUTED),
-                            );
-                        }
-                    });
-                });
-            ui.add_space(7.0);
-            if active.is_some() {
-                if ui
-                    .add_enabled(ready, egui::Button::new("取消接收"))
-                    .clicked()
-                {
-                    let backend = backend.clone();
-                    self.start(
-                        async move {
-                            backend.change(Request::CancelCode).await?;
-                            Ok("已取消接收。".into())
-                        },
-                        "正在取消…",
-                    );
-                    self.issued_code = None;
-                    self.receive = false;
-                }
-            } else if ui
-                .add_enabled(
-                    ready,
-                    primary(if self.issuing.is_some() {
-                        "正在生成…"
-                    } else {
-                        "生成协助码"
-                    }),
-                )
-                .clicked()
-            {
-                let backend = backend.clone();
+    fn perform_guest_action(&mut self, backend: Arc<Backend>, action: GuestAction) {
+        match action {
+            GuestAction::Generate => {
                 self.issuing = Some(
                     self.runtime
                         .spawn(async move { backend.call(Request::IssueCode).await }),
                 );
+                self.message("正在生成协助码…", false);
             }
-        });
-        ui.add_space(14.0);
-        card().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(
-                RichText::new("02  /  发起协助")
-                    .size(11.0)
-                    .strong()
-                    .color(ACCENT),
-            );
-            ui.heading("远程连接设备");
-            ui.add_space(5.0);
-            ui.horizontal(|ui| {
-                let input = ui.add(
-                    egui::TextEdit::singleline(&mut self.remote_code)
-                        .hint_text("粘贴对方的一次性协助码")
-                        .margin(egui::Margin::symmetric(10, 8))
-                        .desired_width((ui.available_width() - 120.0).max(120.0)),
-                );
-                let valid = ready && !self.remote_code.trim().is_empty();
-                let clicked = ui.add_enabled(valid, primary("连接")).clicked();
-                if valid
-                    && (clicked
-                        || (input.lost_focus()
-                            && ui.input(|input| input.key_pressed(egui::Key::Enter))))
+            GuestAction::Connect(code) => self.connection(backend, None, code, None),
+        }
+    }
+
+    fn open_login(&mut self) {
+        if self.auth.is_none() && self.activity.is_none() && self.issuing.is_none() {
+            self.message("", false);
+            self.account_form = Some(AccountForm::Login);
+        }
+    }
+
+    fn guest_assist(&mut self, ui: &mut egui::Ui) {
+        let ready = self.auth.is_none() && self.activity.is_none() && self.issuing.is_none();
+        ui.add_space(57.0);
+        ui.label(
+            RichText::new("允许连接本设备")
+                .size(29.0)
+                .strong()
+                .color(INK),
+        );
+        ui.add_space(25.0);
+        let now = Instant::now();
+        let active = self.issued_code.clone().filter(|(_, until)| *until > now);
+        let code_width = ui.available_width() * 0.74;
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(code_width - 15.0);
+                ui.label(RichText::new("本机协助码").size(15.0).color(MUTED));
+                ui.add_space(4.0);
+                if let Some((code, _)) = &active {
+                    let grouped = code
+                        .as_bytes()
+                        .chunks(4)
+                        .map(|part| std::str::from_utf8(part).unwrap_or_default())
+                        .collect::<Vec<_>>()
+                        .join("-");
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(grouped)
+                                .size((code_width / 17.0).clamp(14.0, 30.0))
+                                .strong(),
+                        );
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("复制").color(ACCENT)).frame(false),
+                            )
+                            .clicked()
+                        {
+                            ui.ctx().copy_text(code.clone());
+                        }
+                    });
+                } else if ui
+                    .add_enabled(
+                        ready,
+                        primary(if self.issuing.is_some() || self.guest_action.is_some() {
+                            "正在生成…"
+                        } else {
+                            "生成协助码"
+                        }),
+                    )
+                    .clicked()
                 {
-                    let code = std::mem::take(&mut self.remote_code);
-                    self.connection(backend.clone(), None, code, None);
+                    self.guest_action(GuestAction::Generate);
                 }
             });
-            ui.label(
-                RichText::new("远程桌面  ·  访客不保存设备，不支持无人值守")
-                    .size(12.0)
-                    .color(MUTED),
+            let (divider, _) = ui.allocate_exact_size(egui::vec2(1.0, 48.0), egui::Sense::hover());
+            ui.painter().rect_filled(divider, 0.0, LINE);
+            ui.vertical(|ui| {
+                ui.label(RichText::new("一次性有效").size(15.0).color(MUTED));
+                if let Some((_, until)) = &active {
+                    let seconds = until.saturating_duration_since(now).as_secs();
+                    ui.label(
+                        RichText::new(format!("剩余 {:02}:{:02}", seconds / 60, seconds % 60))
+                            .size(17.0)
+                            .color(ACCENT)
+                            .strong(),
+                    );
+                } else {
+                    ui.label(RichText::new("有效期 5 分钟").color(MUTED));
+                }
+            });
+        });
+        ui.add_space(11.0);
+        ui.horizontal_wrapped(|ui| {
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
+            ui.painter()
+                .circle_stroke(rect.center(), 7.0, egui::Stroke::new(1.3_f32, MUTED));
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "i",
+                egui::FontId::proportional(12.0),
+                MUTED,
             );
+            ui.label(RichText::new("连接前需在本机确认").color(MUTED));
+            if active.is_some()
+                && ui
+                    .add_enabled(ready, egui::Button::new("取消接收"))
+                    .clicked()
+                && let Some(backend) = self.backend.clone()
+            {
+                self.start(
+                    async move {
+                        backend.change(Request::CancelCode).await?;
+                        Ok("已取消接收。".into())
+                    },
+                    "正在取消…",
+                );
+                self.issued_code = None;
+                self.receive = false;
+            }
+        });
+
+        ui.add_space(88.0);
+        ui.label(RichText::new("远程连接设备").size(29.0).strong().color(INK));
+        ui.add_space(26.0);
+        ui.horizontal(|ui| {
+            let width = (ui.available_width() * 0.75).max(120.0);
+            let input = field(
+                ui,
+                &mut self.remote_code,
+                "输入对方协助码",
+                false,
+                egui::vec2(width, 49.0),
+            );
+            ui.add_space(13.0);
+            let valid = ready && !self.remote_code.trim().is_empty();
+            let clicked = ui
+                .add_enabled_ui(valid, |ui| {
+                    action(
+                        ui,
+                        valid,
+                        "连接",
+                        egui::vec2(ui.available_width().max(86.0), 49.0),
+                    )
+                })
+                .inner
+                .clicked();
+            if valid
+                && (clicked
+                    || (input.lost_focus()
+                        && ui.input(|input| input.key_pressed(egui::Key::Enter))))
+            {
+                let code = std::mem::take(&mut self.remote_code);
+                self.guest_action(GuestAction::Connect(code));
+            }
+        });
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
+            ui.painter()
+                .circle_stroke(rect.center(), 7.5, egui::Stroke::new(1.5_f32, ACCENT));
+            ui.painter().circle_filled(rect.center(), 5.0, ACCENT);
+            ui.label(RichText::new("远程桌面").color(INK));
+            ui.label(RichText::new("│  临时协助无需登录").color(MUTED));
         });
     }
 
@@ -634,7 +740,8 @@ impl Desktop {
 
     fn navigation(&mut self, ctx: &egui::Context) {
         egui::SidePanel::left("navigation")
-            .exact_width(194.0)
+            .show_separator_line(false)
+            .exact_width((ctx.screen_rect().width() * 0.234).clamp(182.0, 255.0))
             .resizable(false)
             .frame(
                 egui::Frame::new()
@@ -662,15 +769,60 @@ impl Desktop {
                         4.0,
                         egui::Stroke::new(1.1_f32, Color32::WHITE),
                     );
-                    ui.label(RichText::new("SnowLuma").size(21.0).strong().color(INK));
+                    ui.label(RichText::new("SnowRC").size(26.0).strong().color(INK));
                 });
                 ui.add_space(29.0);
-                ui.label(RichText::new("我的工作空间").size(11.0).color(MUTED));
-                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(44.0, 44.0), egui::Sense::hover());
+                    let center = rect.center();
+                    let stroke = egui::Stroke::new(1.7_f32, MUTED);
+                    ui.painter().circle_filled(center, 22.0, TINT);
+                    ui.painter()
+                        .circle_stroke(center - egui::vec2(0.0, 5.0), 6.0, stroke);
+                    ui.painter()
+                        .add(egui::epaint::QuadraticBezierShape::from_points_stroke(
+                            [
+                                center + egui::vec2(-9.0, 11.0),
+                                center - egui::vec2(0.0, 4.0),
+                                center + egui::vec2(9.0, 11.0),
+                            ],
+                            false,
+                            Color32::TRANSPARENT,
+                            stroke,
+                        ));
+                    ui.vertical(|ui| {
+                        let signed_in = self.backend.is_some() && !self.guest;
+                        ui.label(
+                            RichText::new(if signed_in {
+                                compact(&self.email, 17)
+                            } else {
+                                "未登录".into()
+                            })
+                            .size(17.0)
+                            .strong(),
+                        );
+                        if signed_in {
+                            ui.label(RichText::new("同账号设备").color(MUTED));
+                        } else if ui
+                            .add(
+                                egui::Button::new(RichText::new("登录账号").color(ACCENT))
+                                    .frame(false),
+                            )
+                            .clicked()
+                        {
+                            self.open_login();
+                        }
+                    });
+                });
+                ui.add_space(23.0);
                 for (page, label) in [(Page::Assist, "远程协助"), (Page::Devices, "我的设备")]
                 {
                     let selected = self.page == page;
-                    let text = RichText::new(label).color(if selected { ACCENT } else { MUTED });
+                    let icon = if page == Page::Assist { "↔" } else { "▣" };
+                    let text = RichText::new(format!("{icon}   {label}"))
+                        .size(16.0)
+                        .color(if selected { ACCENT } else { MUTED });
                     if ui
                         .add_sized(
                             [ui.available_width(), 37.0],
@@ -685,49 +837,65 @@ impl Desktop {
                     }
                 }
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-                    let identity = if self.guest {
-                        "临时访客".into()
-                    } else if self.backend.is_some() {
-                        compact(&self.email, 19)
-                    } else {
-                        "未登录".into()
-                    };
-                    ui.label(RichText::new("Windows 桌面版").size(11.0).color(MUTED));
-                    ui.label(RichText::new(identity).strong().color(INK));
-                    ui.separator();
-                    if ui.button("设置").clicked() {
+                    ui.add_space(8.0);
+                    if ui
+                        .add(egui::Button::new(RichText::new("⚙   设置").size(16.0)).frame(false))
+                        .clicked()
+                    {
                         self.open_page(Page::Settings);
                     }
+                    ui.separator();
                 });
             });
     }
 
     fn topbar(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("workspace_header")
+            .show_separator_line(false)
             .frame(
                 egui::Frame::new()
                     .fill(Color32::WHITE)
                     .stroke(egui::Stroke::new(1.0_f32, LINE))
-                    .inner_margin(egui::Margin::symmetric(28, 10)),
+                    .inner_margin(egui::Margin::symmetric(14, 7)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    let page = if self.viewer.is_some() {
-                        "远程桌面"
-                    } else {
-                        match self.page {
-                            Page::Assist => "远程协助",
-                            Page::Devices => "我的设备",
-                            Page::Settings => "设置",
-                        }
-                    };
-                    ui.label(
-                        RichText::new(format!("工作空间  /  {page}"))
-                            .color(MUTED)
-                            .size(12.0),
+                    let controls_width = 188.0;
+                    let (_, drag) = ui.allocate_exact_size(
+                        egui::vec2((ui.available_width() - controls_width).max(0.0), 32.0),
+                        egui::Sense::click_and_drag(),
                     );
+                    let maximized = ctx.input(|input| input.viewport().maximized.unwrap_or(false));
+                    if drag.double_clicked() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+                    } else if drag.drag_started() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.menu_button("菜单  ▾", |ui| {
+                        for (symbol, hint, command) in [
+                            ("×", "关闭", egui::ViewportCommand::Close),
+                            (
+                                "□",
+                                "最大化 / 还原",
+                                egui::ViewportCommand::Maximized(!maximized),
+                            ),
+                            ("—", "最小化", egui::ViewportCommand::Minimized(true)),
+                        ] {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(symbol).size(18.0).color(MUTED),
+                                    )
+                                    .frame(false)
+                                    .min_size(egui::vec2(30.0, 30.0)),
+                                )
+                                .on_hover_text(hint)
+                                .clicked()
+                            {
+                                ctx.send_viewport_cmd(command);
+                            }
+                        }
+                        ui.menu_button("☰", |ui| {
                             if ui.button("设置").clicked() {
                                 self.open_page(Page::Settings);
                                 ui.close_menu();
@@ -748,9 +916,8 @@ impl Desktop {
                                 ui.close_menu();
                             }
                             ui.separator();
-                            ui.label(format!("SnowLuma · v{}", env!("CARGO_PKG_VERSION")));
+                            ui.label(format!("SnowRC · v{}", env!("CARGO_PKG_VERSION")));
                         });
-                        ui.label(RichText::new("Windows 桌面版").size(11.0).color(MUTED));
                     });
                 });
             });
@@ -771,66 +938,149 @@ impl Desktop {
         ui.add_space(17.0);
     }
 
-    fn login(&mut self, ui: &mut egui::Ui) {
-        Self::heading(
-            ui,
-            "远程协助",
-            "无需登录即可临时协助，也可以登录管理自己的设备。",
+    fn login_modal(&mut self, ctx: &egui::Context) {
+        let Some(form) = self.account_form else {
+            return;
+        };
+        let register = form == AccountForm::Register;
+        let title = if register {
+            "注册 SnowRC"
+        } else {
+            "登录 SnowRC"
+        };
+        let mut close = false;
+        let id = egui::Id::new("snowrc_account");
+        let viewport = ctx.screen_rect().size();
+        let offset = egui::vec2(
+            viewport.x * 0.094,
+            (viewport.y * 0.133).min((viewport.y - 352.0) * 0.5 - 12.0),
         );
-        if self.page == Page::Assist {
-            card().show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.heading("临时协助");
-                ui.label(RichText::new("用一次性协助码连接 · 接收方需在本机确认").color(MUTED));
-                ui.add_space(6.0);
-                if ui
-                    .add_enabled(
-                        self.auth.is_none() && !self.name.trim().is_empty(),
-                        primary("免登录使用"),
-                    )
-                    .clicked()
-                {
-                    self.enter_guest();
-                }
-            });
-            ui.add_space(14.0);
-        }
-        card().show(ui, |ui| {
-            ui.set_width(ui.available_width().min(410.0));
-            ui.heading("账号登录");
-            ui.add_space(10.0);
-            for (label, value, secret) in [
-                ("邮箱", &mut self.email, false),
-                ("密码", &mut self.password, true),
-                ("设备名称", &mut self.name, false),
-            ] {
-                ui.label(label);
-                ui.add(
-                    egui::TextEdit::singleline(value)
-                        .password(secret)
-                        .desired_width(f32::INFINITY)
-                        .margin(egui::Margin::symmetric(10, 8)),
+        let modal = egui::Modal::new(id)
+            .area(egui::Modal::default_area(id).anchor(egui::Align2::CENTER_CENTER, offset))
+            .frame(
+                egui::Frame::new()
+                    .fill(Color32::WHITE)
+                    .corner_radius(12)
+                    .inner_margin(egui::Margin::symmetric(28, 24))
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, 7],
+                        blur: 25,
+                        spread: 0,
+                        color: Color32::from_black_alpha(37),
+                    }),
+            )
+            .backdrop_color(Color32::from_rgba_unmultiplied(66, 90, 126, 91))
+            .show(ctx, |ui| {
+                ui.set_width(352.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(title).size(25.0).strong());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        close = ui
+                            .add_enabled(
+                                self.auth.is_none(),
+                                egui::Button::new(RichText::new("×").size(21.0).color(INK))
+                                    .frame(false),
+                            )
+                            .clicked();
+                    });
+                });
+                ui.label(
+                    RichText::new(if register {
+                        "创建账号后可登录管理设备"
+                    } else {
+                        "登录后可管理同账号设备"
+                    })
+                    .size(16.0)
+                    .color(MUTED),
                 );
-                ui.add_space(7.0);
-            }
-            ui.horizontal(|ui| {
+                ui.add_space(14.0);
+                for (hint, value, secret) in [
+                    ("邮箱", &mut self.email, false),
+                    ("密码", &mut self.password, true),
+                ] {
+                    field(
+                        ui,
+                        value,
+                        hint,
+                        secret,
+                        egui::vec2(ui.available_width(), 40.0),
+                    );
+                    ui.add_space(9.0);
+                }
                 let ready = self.auth.is_none()
                     && !self.email.trim().is_empty()
                     && !self.password.is_empty()
                     && !self.name.trim().is_empty();
-                if ui.add_enabled(ready, primary("登录")).clicked() {
-                    self.authenticate(false);
-                }
                 if ui
-                    .add_enabled(ready, egui::Button::new("注册账号"))
+                    .add_enabled_ui(ready, |ui| {
+                        action(
+                            ui,
+                            ready,
+                            if register { "注册" } else { "登录" },
+                            egui::vec2(ui.available_width(), 40.0),
+                        )
+                    })
+                    .inner
                     .clicked()
                 {
-                    self.authenticate(true);
+                    self.authenticate(register);
                 }
+                if !self.status.is_empty()
+                    && (self.error || self.auth.is_some() || self.status.starts_with("注册成功"))
+                {
+                    ui.colored_label(
+                        if self.error {
+                            Color32::from_rgb(172, 46, 56)
+                        } else {
+                            MUTED
+                        },
+                        &self.status,
+                    );
+                }
+                ui.add_space(13.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(((ui.available_width() - 205.0) / 2.0).max(0.0));
+                    if ui
+                        .add_enabled(
+                            self.auth.is_none(),
+                            egui::Button::new(
+                                RichText::new(if register {
+                                    "返回登录"
+                                } else {
+                                    "注册账号"
+                                })
+                                .color(ACCENT)
+                                .size(15.0),
+                            )
+                            .frame(false),
+                        )
+                        .clicked()
+                    {
+                        self.password.clear();
+                        self.account_form = Some(if register {
+                            AccountForm::Login
+                        } else {
+                            AccountForm::Register
+                        });
+                    }
+                    ui.label(RichText::new("│").color(FIELD_LINE));
+                    if ui
+                        .add_enabled(
+                            self.auth.is_none(),
+                            egui::Button::new(RichText::new("继续免登录").color(ACCENT).size(15.0))
+                                .frame(false),
+                        )
+                        .clicked()
+                    {
+                        close = true;
+                        self.page = Page::Assist;
+                    }
+                });
             });
-            ui.add_space(7.0);
-            ui.label(RichText::new("同账号设备需登录；临时协助可选择免登录使用。").color(MUTED));
-        });
+        if self.auth.is_none() && (close || modal.should_close()) {
+            self.account_form = None;
+            self.password.clear();
+        }
     }
 
     fn settings(&mut self, ui: &mut egui::Ui) {
@@ -1185,6 +1435,23 @@ impl eframe::App for Desktop {
         if let Some(result) = Self::collect(&self.runtime, &mut self.auth) {
             match result {
                 Ok(Some((email, backend))) => {
+                    if let Some(task) = self.refresh.take() {
+                        task.abort();
+                    }
+                    if !email.is_empty() {
+                        if self.guest
+                            && let Some(previous) = self.backend.clone()
+                        {
+                            self.runtime.spawn(async move {
+                                let _ = previous.change(Request::CancelCode).await;
+                            });
+                        }
+                        self.snapshot = Snapshot::default();
+                        self.receive = false;
+                        self.issued_code = None;
+                        self.remote_code.clear();
+                        self.account_form = None;
+                    }
                     self.guest = email.is_empty();
                     self.email = email;
                     self.server = backend.url.origin().ascii_serialization();
@@ -1206,9 +1473,21 @@ impl eframe::App for Desktop {
                         },
                         false,
                     );
+                    if self.guest
+                        && let Some(action) = self.guest_action.take()
+                        && let Some(backend) = self.backend.clone()
+                    {
+                        self.perform_guest_action(backend, action);
+                    }
                 }
-                Ok(None) => self.message("注册成功，请重新输入密码登录。", false),
-                Err(error) => self.message(error.to_string(), true),
+                Ok(None) => {
+                    self.account_form = Some(AccountForm::Login);
+                    self.message("注册成功，请重新输入密码登录。", false);
+                }
+                Err(error) => {
+                    self.guest_action = None;
+                    self.message(error.to_string(), true);
+                }
             }
         }
         if let Some(result) = Self::collect(&self.runtime, &mut self.issuing) {
@@ -1264,36 +1543,43 @@ impl eframe::App for Desktop {
 
         self.navigation(ctx);
         self.topbar(ctx);
-        egui::TopBottomPanel::bottom("status")
+        if !self.status.is_empty() || self.stop.is_some() {
+            egui::TopBottomPanel::bottom("status")
+                .show_separator_line(false)
+                .frame(
+                    egui::Frame::new()
+                        .fill(Color32::WHITE)
+                        .stroke(egui::Stroke::new(1.0_f32, LINE))
+                        .inner_margin(egui::Margin::symmetric(20, 9)),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.colored_label(
+                            if self.error {
+                                Color32::from_rgb(172, 46, 56)
+                            } else {
+                                GOOD
+                            },
+                            if self.status.is_empty() {
+                                "就绪"
+                            } else {
+                                &self.status
+                            },
+                        );
+                        if let Some(stop) = &self.stop
+                            && ui.button("停止连接").clicked()
+                        {
+                            let _ = stop.send(true);
+                        }
+                    });
+                });
+        }
+        egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(Color32::WHITE)
-                    .stroke(egui::Stroke::new(1.0_f32, LINE))
-                    .inner_margin(egui::Margin::symmetric(20, 9)),
+                    .fill(BACKGROUND)
+                    .inner_margin(egui::Margin::symmetric(43, 24)),
             )
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.colored_label(
-                        if self.error {
-                            Color32::from_rgb(172, 46, 56)
-                        } else {
-                            GOOD
-                        },
-                        if self.status.is_empty() {
-                            "就绪"
-                        } else {
-                            &self.status
-                        },
-                    );
-                    if let Some(stop) = &self.stop
-                        && ui.button("停止连接").clicked()
-                    {
-                        let _ = stop.send(true);
-                    }
-                });
-            });
-        egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(BACKGROUND).inner_margin(28))
             .show(ctx, |ui| {
                 if let Some(viewer) = &mut self.viewer {
                     viewer.show(ui);
@@ -1307,24 +1593,24 @@ impl eframe::App for Desktop {
                         }
                         if self.page == Page::Settings {
                             self.settings(ui);
-                        } else if let Some(backend) = self.backend.clone() {
+                        } else if let Some(backend) = self.backend.clone().filter(|_| !self.guest) {
                             match self.page {
-                                Page::Assist if self.guest => self.guest_assist(ui, &backend),
-                                Page::Devices if self.guest => Self::heading(
-                                    ui,
-                                    "我的设备",
-                                    "免登录模式不保存设备。退出访客模式后可登录账号。",
-                                ),
                                 Page::Assist => self.assist(ui, &backend),
                                 Page::Devices => self.devices(ui, &backend),
                                 Page::Settings => unreachable!(),
                             }
+                        } else if self.page == Page::Assist {
+                            self.guest_assist(ui);
                         } else {
-                            self.login(ui);
+                            Self::heading(ui, "我的设备", "登录后可查看和管理同账号设备。");
+                            if ui.button("登录账号").clicked() {
+                                self.open_login();
+                            }
                         }
                     });
             });
         self.confirm_trust(ctx);
+        self.login_modal(ctx);
         ctx.request_repaint_after(Duration::from_millis(if self.viewer.is_some() {
             25
         } else {
@@ -1336,12 +1622,13 @@ impl eframe::App for Desktop {
 pub fn run(runtime: tokio::runtime::Handle) -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1000.0, 655.0])
-            .with_min_inner_size([790.0, 485.0]),
+            .with_decorations(false)
+            .with_inner_size([1040.0, 710.0])
+            .with_min_inner_size([830.0, 525.0]),
         ..Default::default()
     };
     eframe::run_native(
-        "SnowLuma",
+        "SnowRC",
         options,
         Box::new(move |context| {
             let mut fonts = egui::FontDefinitions::default();
