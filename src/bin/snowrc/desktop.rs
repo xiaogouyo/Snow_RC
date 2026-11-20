@@ -7,10 +7,35 @@ use std::future::Future;
 type Inbox<T> = tokio::task::JoinHandle<Result<T>>;
 type DesktopLogin = (String, Arc<Backend>);
 
-const DEFAULT_SERVER: &str = match option_env!("SNOWRC_BUILD_SERVER") {
-    Some(server) => server,
-    None => "http://127.0.0.1:8380",
-};
+const DEFAULT_SERVER: &str = "https://rc.snoweven.com";
+const DEVELOPER_NETWORK_FILE: &str = "developer-network.dpapi";
+const DEVELOPER_TAPS: u8 = 10;
+const DEVELOPER_TAP_TIMEOUT: Duration = Duration::from_secs(3);
+
+#[derive(Default)]
+struct DeveloperUnlock {
+    taps: u8,
+    last_tap: Option<Instant>,
+    unlocked: bool,
+}
+
+impl DeveloperUnlock {
+    fn tap(&mut self, now: Instant) -> bool {
+        if self.unlocked {
+            return false;
+        }
+        if self
+            .last_tap
+            .is_some_and(|last| now.duration_since(last) >= DEVELOPER_TAP_TIMEOUT)
+        {
+            self.taps = 0;
+        }
+        self.last_tap = Some(now);
+        self.taps += 1;
+        self.unlocked = self.taps == DEVELOPER_TAPS;
+        self.unlocked
+    }
+}
 const ACCENT: Color32 = Color32::from_rgb(51, 119, 237);
 const INK: Color32 = Color32::from_rgb(38, 50, 70);
 const MUTED: Color32 = Color32::from_rgb(92, 108, 132);
@@ -75,6 +100,48 @@ fn action(ui: &mut egui::Ui, enabled: bool, label: &str, size: egui::Vec2) -> eg
         label,
         egui::FontId::proportional(17.0),
         Color32::WHITE,
+    );
+    response
+}
+
+fn nav_row(ui: &mut egui::Ui, page: Page, label: &str, selected: bool) -> egui::Response {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 48.0), egui::Sense::click());
+    if selected || response.hovered() {
+        ui.painter().rect_filled(rect, 9.0, TINT);
+    }
+    let color = if selected { ACCENT } else { INK };
+    let icon = rect.left_center() + egui::vec2(28.0, 0.0);
+    let stroke = egui::Stroke::new(1.7_f32, if selected { ACCENT } else { MUTED });
+    if page == Page::Assist {
+        for (offset, direction) in [(-3.0, -1.0), (3.0, 1.0)] {
+            let center = icon + egui::vec2(0.0, offset);
+            let tip = center + egui::vec2(11.0 * direction, 0.0);
+            ui.painter()
+                .line_segment([center - egui::vec2(6.0 * direction, 0.0), tip], stroke);
+            for rise in [-4.0, 4.0] {
+                ui.painter()
+                    .line_segment([tip, tip + egui::vec2(-4.0 * direction, rise)], stroke);
+            }
+        }
+    } else {
+        ui.painter().rect_stroke(
+            egui::Rect::from_center_size(icon - egui::vec2(0.0, 2.0), egui::vec2(22.0, 16.0)),
+            2,
+            stroke,
+            egui::StrokeKind::Inside,
+        );
+        ui.painter().line_segment(
+            [icon + egui::vec2(-5.0, 9.0), icon + egui::vec2(5.0, 9.0)],
+            stroke,
+        );
+    }
+    ui.painter().text(
+        rect.left_center() + egui::vec2(59.0, 0.0),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(18.0),
+        color,
     );
     response
 }
@@ -236,6 +303,7 @@ struct Desktop {
     name: String,
     code: String,
     draft: NetworkSettings,
+    developer: DeveloperUnlock,
     page: Page,
     target: Option<String>,
     guest: bool,
@@ -264,24 +332,24 @@ impl Desktop {
     fn new(runtime: tokio::runtime::Handle) -> Self {
         let saved_network = data_folder()
             .ok()
-            .and_then(|folder| fs::read(folder.join("network.dpapi")).ok())
+            .and_then(|folder| fs::read(folder.join(DEVELOPER_NETWORK_FILE)).ok())
             .and_then(|bytes| dpapi(&bytes, false).ok())
-            .and_then(|bytes| serde_json::from_slice::<NetworkSettings>(&bytes).ok());
-        let server = saved_network.as_ref().map_or_else(
-            || std::env::var("SNOWRC_SERVER").unwrap_or_else(|_| DEFAULT_SERVER.into()),
-            |settings| settings.server.clone(),
+            .and_then(|bytes| serde_json::from_slice::<NetworkSettings>(&bytes).ok())
+            .filter(|settings| endpoint(&settings.server).is_ok());
+        let server = saved_network
+            .as_ref()
+            .map_or_else(|| DEFAULT_SERVER.into(), |settings| settings.server.clone());
+        let code = saved_network.map_or_else(
+            || saved_access_code().unwrap_or_default(),
+            |settings| settings.code,
         );
-        let code = std::env::var("SNOWRC_ACCESS_CODE")
-            .ok()
-            .or_else(|| saved_network.map(|settings| settings.code))
-            .or_else(saved_access_code)
-            .unwrap_or_default();
         let mut desktop = Self {
             runtime,
             draft: NetworkSettings {
                 server: server.clone(),
                 code: code.clone(),
             },
+            developer: DeveloperUnlock::default(),
             server,
             email: String::new(),
             password: String::new(),
@@ -311,11 +379,13 @@ impl Desktop {
             error: false,
         };
         if let Ok(path) = data_folder().map(|folder| folder.join("desktop-device.dpapi"))
-            && path.is_file()
+            && let Ok(bytes) = fs::read(path)
+            && let Ok(clear) = dpapi(&bytes, false)
+            && let Ok(saved) = serde_json::from_slice::<SavedDevice>(&clear)
+            && saved.origin == desktop.server
         {
             desktop.message("正在恢复设备登录…", false);
             desktop.auth = Some(desktop.runtime.spawn(async move {
-                let saved: SavedDevice = serde_json::from_slice(&dpapi(&fs::read(path)?, false)?)?;
                 let backend = client(&saved.origin, Some(saved.credentials), saved.access_code)?;
                 backend
                     .call::<Vec<Device>>(Request::Devices)
@@ -330,7 +400,7 @@ impl Desktop {
     fn message(&mut self, status: impl Into<String>, error: bool) {
         let status = status.into();
         self.status = if error && status == "cannot reach Snow_RC server" {
-            "无法连接服务器。请检查网络，或到「设置 → 网络」核对服务器地址。".into()
+            "无法连接服务器。请检查网络后重试。".into()
         } else {
             status.replace(&self.server, "服务器")
         };
@@ -368,6 +438,7 @@ impl Desktop {
     }
 
     fn save_network(&mut self) -> Result<()> {
+        ensure!(self.developer.unlocked, "开发者设置尚未解锁");
         let server = endpoint(self.draft.server.trim())
             .context("请输入有效的 HTTPS 服务器地址")?
             .origin()
@@ -383,7 +454,7 @@ impl Desktop {
         fs::create_dir_all(&folder)?;
         let settings = NetworkSettings { server, code };
         fs::write(
-            folder.join("network.dpapi"),
+            folder.join(DEVELOPER_NETWORK_FILE),
             dpapi(&serde_json::to_vec(&settings)?, true)?,
         )?;
         self.server.clone_from(&settings.server);
@@ -516,7 +587,8 @@ impl Desktop {
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new(grouped)
-                                .size((code_width / 17.0).clamp(14.0, 30.0))
+                                .monospace()
+                                .size(((code_width - 78.0) / 15.0).clamp(13.0, 30.0))
                                 .strong(),
                         );
                         if ui
@@ -590,9 +662,9 @@ impl Desktop {
             }
         });
 
-        ui.add_space(88.0);
+        ui.add_space(108.0);
         ui.label(RichText::new("远程连接设备").size(29.0).strong().color(INK));
-        ui.add_space(26.0);
+        ui.add_space(33.0);
         ui.horizontal(|ui| {
             let width = (ui.available_width() * 0.75).max(120.0);
             let input = field(
@@ -819,20 +891,7 @@ impl Desktop {
                 for (page, label) in [(Page::Assist, "远程协助"), (Page::Devices, "我的设备")]
                 {
                     let selected = self.page == page;
-                    let icon = if page == Page::Assist { "↔" } else { "▣" };
-                    let text = RichText::new(format!("{icon}   {label}"))
-                        .size(16.0)
-                        .color(if selected { ACCENT } else { MUTED });
-                    if ui
-                        .add_sized(
-                            [ui.available_width(), 37.0],
-                            egui::Button::new(text)
-                                .fill(if selected { TINT } else { Color32::TRANSPARENT })
-                                .stroke(egui::Stroke::NONE)
-                                .corner_radius(8),
-                        )
-                        .clicked()
-                    {
+                    if nav_row(ui, page, label, selected).clicked() {
                         self.open_page(page);
                     }
                 }
@@ -854,13 +913,13 @@ impl Desktop {
             .show_separator_line(false)
             .frame(
                 egui::Frame::new()
-                    .fill(Color32::WHITE)
+                    .fill(BACKGROUND)
                     .stroke(egui::Stroke::new(1.0_f32, LINE))
-                    .inner_margin(egui::Margin::symmetric(14, 7)),
+                    .inner_margin(egui::Margin::symmetric(14, 12)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    let controls_width = 188.0;
+                    let controls_width = 221.0;
                     let (_, drag) = ui.allocate_exact_size(
                         egui::vec2((ui.available_width() - controls_width).max(0.0), 32.0),
                         egui::Sense::click_and_drag(),
@@ -872,6 +931,7 @@ impl Desktop {
                         ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 24.0;
                         for (symbol, hint, command) in [
                             ("×", "关闭", egui::ViewportCommand::Close),
                             (
@@ -1084,10 +1144,31 @@ impl Desktop {
     }
 
     fn settings(&mut self, ui: &mut egui::Ui) {
-        Self::heading(ui, "设置", "管理本机的网络连接配置。");
+        Self::heading(ui, "设置", "查看应用版本和本机设置。");
         card().show(ui, |ui| {
             ui.set_width(ui.available_width().min(530.0));
-            ui.heading("网络");
+            ui.heading("关于 SnowRC");
+            ui.label("Windows 桌面版");
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new(format!("v{}", env!("CARGO_PKG_VERSION"))).color(MUTED),
+                    )
+                    .frame(false),
+                )
+                .clicked()
+                && self.developer.tap(Instant::now())
+            {
+                self.message("已解锁开发者设置。", false);
+            }
+        });
+        if !self.developer.unlocked {
+            return;
+        }
+        ui.add_space(14.0);
+        card().show(ui, |ui| {
+            ui.set_width(ui.available_width().min(530.0));
+            ui.heading("开发者设置 · 网络");
             ui.add_space(10.0);
             ui.label("服务器地址");
             ui.add(
@@ -1118,8 +1199,9 @@ impl Desktop {
                         Err(error) => self.message(format!("无法保存设置：{error}"), true),
                     }
                 }
-                if ui.button("填入默认地址").clicked() {
+                if ui.button("填入官方地址").clicked() {
                     self.draft.server = DEFAULT_SERVER.into();
+                    self.draft.code = saved_access_code().unwrap_or_default();
                 }
             });
         });
@@ -1661,4 +1743,33 @@ pub fn run(runtime: tokio::runtime::Handle) -> Result<()> {
         }),
     )
     .map_err(|error| anyhow!("{error}"))
+}
+
+#[cfg(test)]
+mod developer_tests {
+    use super::*;
+
+    #[test]
+    fn developer_settings_unlock_on_tenth_consecutive_tap() {
+        let mut lock = DeveloperUnlock::default();
+        let start = Instant::now();
+        for step in 0..9 {
+            assert!(!lock.tap(start + Duration::from_millis(step * 100)));
+        }
+        assert!(!lock.unlocked);
+        assert!(lock.tap(start + Duration::from_millis(900)));
+        assert!(lock.unlocked);
+        assert!(!lock.tap(start + Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn developer_tap_sequence_resets_after_pause() {
+        let mut lock = DeveloperUnlock::default();
+        let start = Instant::now();
+        for _ in 0..9 {
+            assert!(!lock.tap(start));
+        }
+        assert!(!lock.tap(start + DEVELOPER_TAP_TIMEOUT));
+        assert_eq!(lock.taps, 1);
+    }
 }
