@@ -757,6 +757,11 @@ impl Desktop {
             self.perform_guest_action(backend, action);
             return;
         }
+        if matches!(&action, GuestAction::Connect(_)) {
+            let (stop, _) = watch::channel(false);
+            let (viewer, _) = remote::Viewer::new(stop);
+            self.viewer = Some(viewer);
+        }
         self.guest_action = Some(action);
         let server = self.server.clone();
         let name = self.name.clone();
@@ -817,6 +822,7 @@ impl Desktop {
             None
         };
         let (stop, mut stopped) = watch::channel(false);
+        let mut connection_status = None;
         let viewer = if session.is_none() && !self.outgoing_unattended {
             let (mut viewer, io) = remote::Viewer::new(stop.clone());
             viewer.set_title(
@@ -826,6 +832,7 @@ impl Desktop {
                     .find(|d| d.id == target)
                     .map_or_else(|| "远程设备".into(), |d| d.name.clone()),
             );
+            connection_status = Some(viewer.status_sender());
             self.viewer = Some(viewer);
             Some(io)
         } else {
@@ -844,6 +851,8 @@ impl Desktop {
                 if hosting {
                     backend.change(Request::Decide { id: id.clone(), accept: true }).await?;
                 } else {
+                    if let Some(status)=&connection_status{status.send_replace(remote::ConnectionStatus::phase(remote::ConnectionStage::Approval));}
+                    timeout(Duration::from_secs(90),async {
                     loop {
                         match backend.session(&id).await?.status {
                             Status::Approved => break,
@@ -851,12 +860,15 @@ impl Desktop {
                             Status::Closed => bail!("对方拒绝了请求，或请求已过期"),
                         }
                     }
+                    Ok::<(),anyhow::Error>(())
+                    }).await.context("等待确认超时")??;
                 }
+                if let Some(status)=&connection_status{status.send_replace(remote::ConnectionStatus::phase(remote::ConnectionStage::Negotiating));}
                 backend.peer(&id).await
             };
             let ready = tokio::select! {
                 _ = stopped.wait_for(|value| *value) => None,
-                result = result => Some(result),
+                result = timeout(Duration::from_secs(120),result) => Some(result.context("连接协商超时").and_then(|result|result)),
             };
             let result = match ready {
                 None => Ok("连接已停止。".into()),
@@ -1126,6 +1138,11 @@ impl eframe::App for Desktop {
                     self.message("注册成功，请重新输入密码登录。", false);
                 }
                 Err(error) => {
+                    if matches!(&self.guest_action, Some(GuestAction::Connect(_)))
+                        && let Some(viewer) = &mut self.viewer
+                    {
+                        viewer.finish(&Err(anyhow!("{error:#}")));
+                    }
                     self.guest_action = None;
                     self.message(error.to_string(), true);
                 }
@@ -1150,7 +1167,11 @@ impl eframe::App for Desktop {
             }
         }
         if let Some(result) = Self::collect(&self.runtime, &mut self.activity) {
-            self.viewer = None;
+            if let Some(viewer) = &mut self.viewer
+                && viewer.is_active()
+            {
+                viewer.finish(&result);
+            }
             self.stop = None;
             self.next_refresh = Instant::now();
             match result {
@@ -1254,11 +1275,39 @@ impl eframe::App for Desktop {
         if let Some(viewer) = &mut self.viewer {
             viewer.show_window(ctx);
         }
+        if matches!(&self.guest_action, Some(GuestAction::Connect(_)))
+            && self
+                .viewer
+                .as_ref()
+                .is_some_and(|viewer| viewer.stop_requested() || viewer.is_closed())
+        {
+            self.guest_action = None;
+            if let Some(task) = self.auth.take() {
+                task.abort();
+            }
+            if let Some(viewer) = &mut self.viewer
+                && viewer.is_active()
+            {
+                viewer.finish(&Ok("连接已停止。".into()));
+            }
+        }
+        if self
+            .viewer
+            .as_ref()
+            .is_some_and(|viewer| viewer.is_closed())
+        {
+            self.viewer = None;
+            self.guest_action = None;
+        }
         self.reference_mirrors(ctx);
         self.confirm_trust(ctx);
         self.login_modal(ctx);
         // Network jobs are polled promptly; a disconnected idle window has no timer.
-        let interval = if self.viewer.is_some() {
+        let interval = if self
+            .viewer
+            .as_ref()
+            .is_some_and(|viewer| viewer.is_active())
+        {
             Some(Duration::from_millis(25))
         } else if self.auth.is_some()
             || self.issuing.is_some()

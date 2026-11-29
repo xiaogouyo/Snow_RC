@@ -10,6 +10,9 @@ use webrtc::data_channel::data_channel_state::RTCDataChannelState;
 #[path = "snowrc_windows.rs"]
 mod windows;
 use windows::Event;
+#[path = "connection_status.rs"]
+mod connection_status;
+pub use connection_status::{Stage as ConnectionStage, Status as ConnectionStatus};
 
 const VIDEO: &str = "snowrc-video-v1";
 const CONTROL: &str = "snowrc-control-v1";
@@ -106,6 +109,9 @@ fn decode(bytes: Vec<u8>, control: bool) -> Result<Picture> {
 }
 
 pub struct Viewer {
+    status: watch::Sender<ConnectionStatus>,
+    closed: bool,
+    started: Instant,
     frames: watch::Receiver<Option<Picture>>,
     input: mpsc::Sender<Event>,
     move_input: watch::Sender<Option<Event>>,
@@ -125,6 +131,7 @@ pub struct Viewer {
 }
 
 pub struct ViewerIo {
+    status: watch::Sender<ConnectionStatus>,
     frames: watch::Sender<Option<Picture>>,
     input: mpsc::Receiver<Event>,
     move_input: watch::Receiver<Option<Event>>,
@@ -139,8 +146,12 @@ impl Viewer {
         let (moves, move_rx) = watch::channel(None);
         let (settings, settings_rx) = watch::channel(DisplaySettings::default());
         let (capabilities, capabilities_rx) = watch::channel(false);
+        let (status, _) = watch::channel(ConnectionStatus::phase(ConnectionStage::Requesting));
         (
             Self {
+                status: status.clone(),
+                closed: false,
+                started: Instant::now(),
                 frames: frame_rx,
                 input,
                 move_input: moves,
@@ -159,6 +170,7 @@ impl Viewer {
                 keyboard: true,
             },
             ViewerIo {
+                status,
                 frames,
                 input: input_rx,
                 move_input: move_rx,
@@ -176,6 +188,35 @@ impl Viewer {
 
     pub fn set_title(&mut self, title: String) {
         self.title = title;
+    }
+
+    pub fn status_sender(&self) -> watch::Sender<ConnectionStatus> {
+        self.status.clone()
+    }
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+    pub fn is_active(&self) -> bool {
+        !matches!(
+            self.status.borrow().stage,
+            ConnectionStage::Failed | ConnectionStage::Ended
+        )
+    }
+    pub fn stop_requested(&self) -> bool {
+        *self.stop.borrow()
+    }
+    pub fn finish(&mut self, result: &Result<String>) {
+        let stage = self.status.borrow().stage;
+        self.release();
+        let status = match result {
+            Err(error) => ConnectionStatus::failure(error, stage),
+            Ok(message) => {
+                let mut status = ConnectionStatus::phase(ConnectionStage::Ended);
+                status.stopped_by_user = message == "连接已停止。";
+                status
+            }
+        };
+        self.status.send_replace(status);
     }
 
     fn release(&mut self) {
@@ -197,6 +238,7 @@ impl Viewer {
                 .with_min_inner_size([640.0, 420.0]),
             |ctx, class| {
                 if ctx.input(|i| i.viewport().close_requested()) {
+                    self.closed = true;
                     self.release();
                     let _ = self.stop.send(true);
                     return;
@@ -295,9 +337,27 @@ impl Viewer {
                                         this.fullscreen,
                                     ));
                                 }
-                                if ui.button("断开连接").clicked() {
+                                if ui
+                                    .button(
+                                        if matches!(
+                                            this.status.borrow().stage,
+                                            ConnectionStage::Failed | ConnectionStage::Ended
+                                        ) {
+                                            "关闭窗口"
+                                        } else {
+                                            "断开连接"
+                                        },
+                                    )
+                                    .clicked()
+                                {
                                     this.release();
                                     let _ = this.stop.send(true);
+                                    if matches!(
+                                        this.status.borrow().stage,
+                                        ConnectionStage::Failed | ConnectionStage::Ended
+                                    ) {
+                                        this.closed = true;
+                                    }
                                 }
                             });
                         });
@@ -322,7 +382,10 @@ impl Viewer {
                                 .inner_margin(0),
                         )
                         .show(ctx, |ui| {
-                            if this.fit {
+                            let central_status = this.texture.is_none()
+                                || !this.is_active()
+                                || this.last_frame.elapsed() > Duration::from_secs(5);
+                            if this.fit || central_status {
                                 this.show(ui);
                             } else {
                                 egui::ScrollArea::both()
@@ -340,7 +403,11 @@ impl Viewer {
                 } else {
                     content(self, ctx);
                 }
-                ctx.request_repaint_after(Duration::from_millis(25));
+                ctx.request_repaint_after(if self.is_active() {
+                    Duration::from_millis(25)
+                } else {
+                    Duration::from_secs(1)
+                });
                 ctx.set_visuals(previous_visuals);
             },
         );
@@ -364,12 +431,94 @@ impl Viewer {
                 }
             }
         }
-        let Some(texture) = &self.texture else {
-            ui.centered_and_justified(|ui| {
-                ui.label("正在连接远程桌面…");
+        let status = self.status.borrow().clone();
+        let stalled = self.texture.is_some() && self.last_frame.elapsed() > Duration::from_secs(5);
+        if self.texture.is_none()
+            || matches!(
+                status.stage,
+                ConnectionStage::Failed | ConnectionStage::Ended
+            )
+            || stalled
+        {
+            self.release();
+            let area = ui.available_rect_before_wrap();
+            let width = area.width().min(560.0) - 40.0;
+            let panel = egui::Rect::from_center_size(area.center(), egui::vec2(width, 310.0));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(panel), |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(8.0);
+                    if let Some(error) = &status.diagnostic {
+                        ui.label(
+                            egui::RichText::new(error.code)
+                                .size(14.0)
+                                .color(egui::Color32::from_rgb(240, 151, 117)),
+                        );
+                        ui.add_space(12.0);
+                        ui.heading(error.title);
+                        ui.add_space(14.0);
+                        ui.label(error.reason);
+                        ui.add_space(14.0);
+                        ui.label(
+                            egui::RichText::new(error.suggestion)
+                                .color(egui::Color32::from_rgb(165, 182, 204)),
+                        );
+                        ui.add_space(16.0);
+                        ui.small(format!("失败阶段：{}", error.stage.label()));
+                        if ui.button("复制错误信息").clicked() {
+                            ui.ctx().copy_text(format!(
+                                "SnowRC {}\n{}：{}\n失败阶段：{}\n{}",
+                                env!("CARGO_PKG_VERSION"),
+                                error.code,
+                                error.title,
+                                error.stage.label(),
+                                error.reason
+                            ));
+                        }
+                    } else if status.stage == ConnectionStage::Ended {
+                        ui.heading(if status.stopped_by_user {
+                            "连接已停止"
+                        } else {
+                            "远程会话已结束"
+                        });
+                        ui.add_space(16.0);
+                        ui.label(if status.stopped_by_user {
+                            "你已停止本次连接。"
+                        } else {
+                            "对方已结束共享，或会话已过期。"
+                        });
+                        ui.label("主窗口仍可使用；请关闭此窗口后重新连接。");
+                    } else if stalled {
+                        ui.spinner();
+                        ui.heading("画面暂时中断");
+                        ui.add_space(12.0);
+                        ui.label("超过 5 秒未收到新画面，键鼠已暂停。");
+                        ui.label("正在等待恢复，请检查对方是否锁屏或网络不稳定。");
+                    } else {
+                        ui.spinner();
+                        ui.add_space(12.0);
+                        ui.heading(status.stage.label());
+                        ui.add_space(14.0);
+                        ui.label(match status.stage {
+                            ConnectionStage::Requesting => "正在验证识别信息并创建协助请求。",
+                            ConnectionStage::Approval => {
+                                "请让对方在 SnowRC 中选择仅观看或允许键鼠。"
+                            }
+                            ConnectionStage::Negotiating => {
+                                "双方正在协商连接，请保持两端程序运行。"
+                            }
+                            _ => "连接准备完成，等待第一帧远程画面。",
+                        });
+                    }
+                    ui.add_space(12.0);
+                    ui.small(format!(
+                        "本次连接已用时 {} 秒",
+                        self.started.elapsed().as_secs()
+                    ));
+                });
             });
             return;
-        };
+        }
+        let texture = self.texture.as_ref().unwrap();
         let size = texture.size_vec2();
         let scale = if self.fit {
             (ui.available_width() / size.x).min(ui.available_height().max(1.0) / size.y)
@@ -575,7 +724,7 @@ async fn monitor(backend: &Backend, id: &str, peer: &RTCPeerConnection) -> Resul
             return Ok(());
         }
         if matches!(peer.connection_state(), Disconnected | Failed | Closed) {
-            return Ok(());
+            bail!("远程连接已断开");
         }
         let _ = backend.record_path(id, peer, &mut previous).await;
         sleep(POLL).await;
@@ -605,12 +754,17 @@ pub async fn view(
     let video = peer.create_data_channel(VIDEO, None).await?;
     let control = peer.create_data_channel(CONTROL, None).await?;
     let assembly = Arc::new(std::sync::Mutex::new(Assembly::default()));
+    let last_picture = Arc::new(std::sync::Mutex::new(Instant::now()));
+    let picture_clock = last_picture.clone();
+    let frame_status = io.status.clone();
     let weak = Arc::downgrade(&video);
     video.on_message(Box::new(move |message| {
         let assembly = assembly.clone();
         let frames = io.frames.clone();
         let video = weak.clone();
         let capabilities = io.capabilities.clone();
+        let status = frame_status.clone();
+        let clock = picture_clock.clone();
         Box::pin(async move {
             if message.is_string {
                 if message.data.as_ref() == b"snowrc-display-v2" {
@@ -627,6 +781,13 @@ pub async fn view(
                     tokio::task::spawn_blocking(move || decode(jpeg, control)).await
                 {
                     frames.send_replace(Some(frame));
+                    *clock.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+                    if !matches!(
+                        status.borrow().stage,
+                        ConnectionStage::Failed | ConnectionStage::Ended
+                    ) {
+                        status.send_replace(ConnectionStatus::phase(ConnectionStage::Connected));
+                    }
                 }
                 if let Some(video) = video.upgrade() {
                     let _ = video.send_text("ack").await;
@@ -639,14 +800,19 @@ pub async fn view(
         .change(Request::Offer { id: id.into(), sdp })
         .await?;
     peer.set_remote_description(RTCSessionDescription::answer(
-        wait_for_signal(backend, id, true).await?,
+        timeout(Duration::from_secs(30), wait_for_signal(backend, id, true))
+            .await
+            .context("连接协商超时")??,
     )?)
     .await?;
+    io.status
+        .send_replace(ConnectionStatus::phase(ConnectionStage::Picture));
     tokio::select! {
         result = monitor(backend,id,peer) => result,
         result = async {
             wait_open(&video).await?;
             wait_open(&control).await?;
+            *last_picture.lock().unwrap_or_else(|e|e.into_inner())=Instant::now();
             video.send_text("snowrc-display-query").await?;
             let mut interval = tokio::time::interval(Duration::from_millis(32));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -661,6 +827,7 @@ pub async fn view(
                     },
                     event = io.input.recv() => event,
                     _ = interval.tick() => {
+                        ensure!(last_picture.lock().unwrap_or_else(|e|e.into_inner()).elapsed()<Duration::from_secs(20),"画面接收超时");
                         if control.buffered_amount().await > 2048 || !io.move_input.has_changed().unwrap_or(false) { continue; }
                         io.move_input.borrow_and_update().clone()
                     },
@@ -873,6 +1040,26 @@ mod tests {
                 quality: 50
             }
             .valid()
+        );
+    }
+
+    #[test]
+    fn connection_failure_is_retained_until_window_is_closed() {
+        let (stop, _) = watch::channel(false);
+        let (mut viewer, _) = Viewer::new(stop);
+        viewer
+            .status
+            .send_replace(ConnectionStatus::phase(ConnectionStage::Approval));
+        viewer.finish(&Err(anyhow!("对方拒绝了请求，或请求已过期")));
+        assert!(!viewer.is_active());
+        assert!(!viewer.is_closed());
+        assert_eq!(
+            viewer.status.borrow().diagnostic.as_ref().unwrap().code,
+            "RC-107"
+        );
+        assert_eq!(
+            viewer.status.borrow().diagnostic.as_ref().unwrap().stage,
+            ConnectionStage::Approval
         );
     }
 
