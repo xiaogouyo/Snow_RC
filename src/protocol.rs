@@ -10,10 +10,14 @@ pub enum Request {
     CancelCode,
     JoinCode {
         code: String,
+        #[serde(default)]
+        camera: bool,
     },
     Register {
         email: String,
         password: String,
+        #[serde(default)]
+        code: String,
     },
     Login {
         email: String,
@@ -28,6 +32,8 @@ pub enum Request {
     Begin {
         target: String,
         unattended: bool,
+        #[serde(default)]
+        camera: bool,
     },
     Pending,
     Decide {
@@ -86,6 +92,8 @@ pub struct Session {
     pub caller: String,
     pub target: String,
     pub unattended: bool,
+    #[serde(default)]
+    pub camera: bool,
     pub status: Status,
     pub offer: Option<String>,
     pub answer: Option<String>,

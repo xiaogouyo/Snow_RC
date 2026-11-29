@@ -1,0 +1,447 @@
+//! Lightweight session chrome shared with the main application's native design.
+use super::*;
+use crate::desktop::design::{
+    self, ACCENT, BACKGROUND, GOOD, INK, Icon, LINE, MUTED, SIDEBAR, TINT,
+};
+
+pub(super) fn visuals() -> egui::Visuals {
+    let mut visuals = egui::Visuals::light();
+    visuals.panel_fill = BACKGROUND;
+    visuals.window_fill = BACKGROUND;
+    visuals.override_text_color = Some(INK);
+    visuals.selection.bg_fill = TINT;
+    visuals.selection.stroke.color = ACCENT;
+    visuals.widgets.hovered.bg_fill = TINT;
+    visuals.widgets.active.bg_fill = TINT;
+    visuals.widgets.inactive.weak_bg_fill = BACKGROUND;
+    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, LINE);
+    visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(6);
+    visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(6);
+    visuals.widgets.active.corner_radius = egui::CornerRadius::same(6);
+    visuals
+}
+
+impl Viewer {
+    pub(super) fn window_chrome(&mut self, ctx: &egui::Context) {
+        if !self.fullscreen {
+            egui::TopBottomPanel::top("remote_title")
+                .exact_height(44.0)
+                .show_separator_line(false)
+                .frame(egui::Frame::new().fill(SIDEBAR))
+                .show(ctx, |ui| {
+                    let r = ui.max_rect();
+                    let drag = ui.interact(
+                        egui::Rect::from_min_max(r.min, r.right_bottom() - egui::vec2(138.0, 0.0)),
+                        ui.id().with("session_drag"),
+                        egui::Sense::click_and_drag(),
+                    );
+                    let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                    if drag.double_clicked() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+                    } else if drag.drag_started() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                    }
+                    design::brand(
+                        ui,
+                        egui::Rect::from_min_size(
+                            r.min + egui::vec2(14.0, 10.0),
+                            egui::vec2(24.0, 24.0),
+                        ),
+                    );
+                    design::text(
+                        ui,
+                        r.min + egui::vec2(48.0, 12.0),
+                        "SnowRC",
+                        17.0,
+                        INK,
+                        true,
+                    );
+                    let title_rect = egui::Rect::from_min_max(
+                        r.min + egui::vec2(145.0, 0.0),
+                        r.right_bottom() - egui::vec2(142.0, 0.0),
+                    );
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(title_rect), |ui| {
+                        ui.set_clip_rect(title_rect);
+                        design::text(
+                            ui,
+                            title_rect.min + egui::vec2(0.0, 14.0),
+                            &self.title,
+                            13.0,
+                            MUTED,
+                            false,
+                        );
+                    });
+                    for (index, icon, hint, command) in [
+                        (
+                            0,
+                            Icon::Minimize,
+                            "最小化",
+                            egui::ViewportCommand::Minimized(true),
+                        ),
+                        (
+                            1,
+                            Icon::Maximize,
+                            "最大化 / 还原",
+                            egui::ViewportCommand::Maximized(!maximized),
+                        ),
+                        (2, Icon::Close, "关闭远控窗口", egui::ViewportCommand::Close),
+                    ] {
+                        let rect = egui::Rect::from_min_size(
+                            egui::pos2(r.right() - 132.0 + index as f32 * 44.0, r.top() + 6.0),
+                            egui::vec2(32.0, 32.0),
+                        );
+                        if design::icon_button(ui, ("session_window", index), rect, icon, hint)
+                            .clicked()
+                        {
+                            if index == 2 {
+                                self.release();
+                                self.closed = true;
+                                let _ = self.stop.send(true);
+                            }
+                            ctx.send_viewport_cmd(command);
+                        }
+                    }
+                });
+        }
+        if self.camera {
+            self.camera_chrome(ctx);
+            return;
+        }
+        egui::TopBottomPanel::top("remote_tools")
+            .show_separator_line(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(BACKGROUND)
+                    .inner_margin(egui::Margin::symmetric(16, 10)),
+            )
+            .show(ctx, |ui| {
+                ui.spacing_mut().button_padding = egui::vec2(12.0, 8.0);
+                ui.spacing_mut().item_spacing.x = 10.0;
+                // At narrow sizes, wrap controls instead of clipping the disconnect action.
+                ui.horizontal_wrapped(|ui| {
+                    let stage = self.status.borrow().stage;
+                    let active = self.is_active();
+                    let (color, label) = match stage {
+                        ConnectionStage::Connected
+                            if self.last_frame.elapsed() <= Duration::from_secs(5) =>
+                        {
+                            (GOOD, "已连接")
+                        }
+                        ConnectionStage::Failed => {
+                            (egui::Color32::from_rgb(196, 65, 65), "连接失败")
+                        }
+                        ConnectionStage::Ended => (MUTED, "已结束"),
+                        ConnectionStage::Connected => (MUTED, "等待画面恢复"),
+                        _ => (ACCENT, stage.label()),
+                    };
+                    let (dot, _) =
+                        ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                    ui.painter().circle_filled(dot.center(), 3.5, color);
+                    ui.label(egui::RichText::new(label).size(13.0));
+                    ui.add_space(10.0);
+                    let desktop = ui.menu_button("     桌面 ▾", |ui| {
+                        ui.set_min_width(205.0);
+                        ui.label(egui::RichText::new("画面缩放").color(MUTED));
+                        ui.radio_value(&mut self.fit, true, "自适应窗口");
+                        ui.radio_value(&mut self.fit, false, "原始比例 1:1");
+                        ui.separator();
+                        self.resolution_menu(ui);
+                        ui.separator();
+                        self.quality_menu(ui);
+                        ui.separator();
+                        ui.small("调整传输画面，不改变对方系统分辨率。");
+                    });
+                    design::icon(
+                        ui,
+                        egui::Rect::from_center_size(
+                            desktop.response.rect.left_center() + egui::vec2(19.0, 0.0),
+                            egui::vec2(18.0, 18.0),
+                        ),
+                        Icon::Monitor,
+                        ACCENT,
+                    );
+                    if ui
+                        .selectable_label(self.keyboard, "键鼠")
+                        .on_hover_text("允许 / 暂停发送键鼠输入")
+                        .clicked()
+                    {
+                        self.keyboard = !self.keyboard;
+                        self.release();
+                    }
+                    ui.menu_button(if self.fit { "自适应 ▾" } else { "1:1 ▾" }, |ui| {
+                        ui.selectable_value(&mut self.fit, true, "自适应窗口");
+                        ui.selectable_value(&mut self.fit, false, "原始比例 1:1");
+                    });
+                    let settings = *self.settings.borrow();
+                    let supported = *self.capabilities.borrow() && active;
+                    ui.add_enabled_ui(supported, |ui| {
+                        ui.menu_button(
+                            format!("{} × {} ▾", settings.width, settings.height),
+                            |ui| self.resolution_menu(ui),
+                        );
+                        ui.menu_button(format!("{} ▾", quality_label(settings.quality)), |ui| {
+                            self.quality_menu(ui)
+                        });
+                    });
+                    ui.add_space((ui.available_width() - 174.0).max(0.0));
+                    if ui
+                        .button(if self.fullscreen {
+                            "退出全屏"
+                        } else {
+                            "全屏"
+                        })
+                        .clicked()
+                    {
+                        self.fullscreen = !self.fullscreen;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new(if active {
+                                    "断开连接"
+                                } else {
+                                    "关闭窗口"
+                                })
+                                .color(egui::Color32::from_rgb(196, 65, 65)),
+                            )
+                            .fill(BACKGROUND)
+                            .stroke(egui::Stroke::new(
+                                1.0_f32,
+                                egui::Color32::from_rgb(234, 196, 196),
+                            )),
+                        )
+                        .clicked()
+                    {
+                        self.release();
+                        let _ = self.stop.send(true);
+                        if !active {
+                            self.closed = true;
+                        }
+                    }
+                });
+            });
+        egui::TopBottomPanel::bottom("remote_hint")
+            .show_separator_line(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(SIDEBAR)
+                    .inner_margin(egui::Margin::symmetric(16, 7)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.small(
+                        egui::RichText::new(if self.texture.is_some() && self.is_active() {
+                            "会话已加密"
+                        } else {
+                            "SnowRC 远程协助"
+                        })
+                        .color(MUTED),
+                    );
+                    ui.separator();
+                    if let Some(texture) = &self.texture {
+                        ui.small(format!("{} × {}", texture.size()[0], texture.size()[1]));
+                    }
+                    ui.small(if self.focused {
+                        "正在控制 · Shift + Esc 释放键鼠"
+                    } else if !self.keyboard {
+                        "键鼠已暂停"
+                    } else if self.control {
+                        "点击画面控制 · Shift + Esc 释放键鼠"
+                    } else {
+                        "仅观看 / 等待共享画面"
+                    });
+                });
+            });
+    }
+
+    fn resolution_menu(&mut self, ui: &mut egui::Ui) {
+        ui.label(egui::RichText::new("分辨率").color(MUTED));
+        let supported = *self.capabilities.borrow() && self.is_active();
+        let mut settings = *self.settings.borrow();
+        let before = settings;
+        ui.add_enabled_ui(supported, |ui| {
+            for (width, height) in [(1920, 1080), (1600, 900), (1280, 720), (960, 540)] {
+                if ui
+                    .selectable_label(
+                        (settings.width, settings.height) == (width, height),
+                        format!("{width} × {height}"),
+                    )
+                    .clicked()
+                {
+                    settings.width = width;
+                    settings.height = height;
+                    ui.close_menu();
+                }
+            }
+        });
+        if !supported {
+            ui.small("等待对方支持画面设置；旧版请升级。");
+        }
+        if settings != before {
+            self.settings.send_replace(settings);
+        }
+    }
+
+    fn camera_chrome(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::top("camera_tools")
+            .show_separator_line(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(BACKGROUND)
+                    .inner_margin(egui::Margin::symmetric(16, 10)),
+            )
+            .show(ctx, |ui| {
+                ui.spacing_mut().button_padding = egui::vec2(12.0, 8.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new("设备摄像头").strong().color(ACCENT));
+                    let stage = self.status.borrow().stage;
+                    ui.label(
+                        egui::RichText::new(if stage == ConnectionStage::Connected {
+                            "已连接"
+                        } else {
+                            stage.label()
+                        })
+                        .color(if stage == ConnectionStage::Connected {
+                            GOOD
+                        } else {
+                            MUTED
+                        }),
+                    );
+                    ui.separator();
+                    ui.label("最高原生画质");
+                    ui.menu_button(
+                        if self.fit {
+                            "自适应 ▾"
+                        } else {
+                            "原始比例 ▾"
+                        },
+                        |ui| {
+                            ui.selectable_value(&mut self.fit, true, "自适应窗口");
+                            ui.selectable_value(&mut self.fit, false, "原始比例 1:1");
+                        },
+                    );
+                    ui.add_space((ui.available_width() - 185.0).max(0.0));
+                    if ui
+                        .button(if self.fullscreen {
+                            "退出全屏"
+                        } else {
+                            "全屏"
+                        })
+                        .clicked()
+                    {
+                        self.fullscreen = !self.fullscreen;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+                    }
+                    if ui
+                        .button(
+                            egui::RichText::new(if self.is_active() {
+                                "断开摄像头"
+                            } else {
+                                "关闭窗口"
+                            })
+                            .color(egui::Color32::from_rgb(196, 65, 65)),
+                        )
+                        .clicked()
+                    {
+                        let _ = self.stop.send(true);
+                        if !self.is_active() {
+                            self.closed = true;
+                        }
+                    }
+                });
+            });
+        egui::TopBottomPanel::bottom("camera_hint")
+            .show_separator_line(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(SIDEBAR)
+                    .inner_margin(egui::Margin::symmetric(16, 7)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.small("经对方确认共享 · 不含声音");
+                    ui.separator();
+                    if let Some(texture) = &self.texture {
+                        ui.small(format!(
+                            "{} × {} · 原生分辨率",
+                            texture.size()[0],
+                            texture.size()[1]
+                        ));
+                    }
+                    ui.small("JPEG 质量 100 · 帧率取决于摄像头与带宽");
+                });
+            });
+    }
+
+    fn quality_menu(&mut self, ui: &mut egui::Ui) {
+        ui.label(egui::RichText::new("画面质量").color(MUTED));
+        let supported = *self.capabilities.borrow() && self.is_active();
+        let mut settings = *self.settings.borrow();
+        let before = settings;
+        ui.add_enabled_ui(supported, |ui| {
+            for quality in [40, 50, 85] {
+                if ui
+                    .selectable_value(&mut settings.quality, quality, quality_label(quality))
+                    .clicked()
+                {
+                    ui.close_menu();
+                }
+            }
+        });
+        if settings != before {
+            self.settings.send_replace(settings);
+        }
+    }
+}
+
+fn quality_label(quality: u8) -> &'static str {
+    match quality {
+        0..=40 => "流畅",
+        41..=50 => "均衡",
+        _ => "清晰",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chrome_preserves_session_settings_at_narrow_and_wide_sizes() {
+        let context = egui::Context::default();
+        crate::desktop::configure_context(&context);
+        let (stop, _) = watch::channel(false);
+        let (mut viewer, io) = Viewer::new(stop);
+        io.capabilities.send_replace(true);
+        viewer
+            .status
+            .send_replace(ConnectionStatus::phase(ConnectionStage::Connected));
+        let original = *viewer.settings.borrow();
+        for width in [640.0, 1120.0, 1536.0] {
+            let output = context.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 720.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    ctx.set_visuals(visuals());
+                    viewer.window_chrome(ctx);
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        assert!(
+                            ui.available_height() > 420.0,
+                            "Chrome must leave room for the desktop"
+                        );
+                    });
+                },
+            );
+            assert_eq!(output.viewport_output.len(), 1);
+            assert_eq!(*viewer.settings.borrow(), original);
+            assert!(!viewer.is_closed());
+            assert!(!viewer.stop_requested());
+        }
+    }
+}

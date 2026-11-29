@@ -26,11 +26,14 @@ use uuid::Uuid;
 
 #[path = "snowrc-server/admin.rs"]
 mod admin;
+#[path = "snowrc-server/auth.rs"]
+mod auth;
 #[path = "snowrc-server/risk.rs"]
 mod risk;
 
 type Reply = Result<Json<Value>, Failure>;
 
+#[derive(Debug)]
 struct Failure(StatusCode, &'static str);
 
 impl From<rusqlite::Error> for Failure {
@@ -84,6 +87,7 @@ fn read_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
         caller: row.get(1)?,
         target: row.get(2)?,
         unattended: row.get(3)?,
+        camera: row.get(7)?,
         status: match row.get::<_, i64>(4)? {
             0 => Status::Pending,
             1 => Status::Approved,
@@ -111,6 +115,8 @@ impl Store {
             CREATE TABLE IF NOT EXISTS guest_relay_leases(session TEXT PRIMARY KEY, expires INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS guest_origins(device TEXT PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE, network BLOB NOT NULL);
             CREATE INDEX IF NOT EXISTS guest_origins_network ON guest_origins(network);")?;
+        db.execute_batch("CREATE TABLE IF NOT EXISTS session_media(session TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,camera INTEGER NOT NULL CHECK(camera IN (0,1)));")?;
+        auth::schema(&db)?;
         Ok(Self { db, config })
     }
 
@@ -127,7 +133,11 @@ impl Store {
         }
         match request {
             Request::Guest { name } => self.guest(&name, time, address),
-            Request::Register { email, password } => {
+            Request::Register {
+                email,
+                password,
+                code,
+            } => {
                 let email = email.trim().to_ascii_lowercase();
                 if !email.split_once('@').is_some_and(|(local, domain)| {
                     !local.is_empty() && domain.contains('.') && !domain.contains('@')
@@ -138,17 +148,21 @@ impl Store {
                 {
                     return Err(BAD);
                 }
+                auth::verify_code(&self.db, &email, "register", &[], &code)?;
                 let password = Argon2::default()
                     .hash_password(password.as_bytes(), &SaltString::generate(&mut OsRng))
                     .map_err(|_| INTERNAL)?
                     .to_string();
-                if self.db.execute(
+                let tx = self.db.unchecked_transaction()?;
+                if tx.execute(
                     "INSERT OR IGNORE INTO accounts VALUES (?,?)",
                     params![email, password],
                 )? == 0
                 {
                     return Err(CONFLICT);
                 }
+                auth::consume_code(&tx, &email, "register", &[])?;
+                tx.commit()?;
                 Ok(Json(json!({})))
             }
             Request::Login {
@@ -179,7 +193,7 @@ impl Store {
                 Argon2::default()
                     .verify_password(
                         password.as_bytes(),
-                        &PasswordHash::new(&stored).map_err(|_| INTERNAL)?,
+                        &PasswordHash::new(&stored).map_err(|_| LOGIN)?,
                     )
                     .map_err(|_| LOGIN)?;
                 let device = Uuid::new_v4().to_string();
@@ -266,7 +280,8 @@ impl Store {
 
     fn session(&self, id: &str, device: &str, time: i64) -> Result<Session, Failure> {
         self.db.query_row("SELECT id,caller,target,unattended,CASE WHEN expires<=? THEN 2 ELSE status END,
-            CASE WHEN expires>? AND status=1 THEN offer END, CASE WHEN expires>? AND status=1 THEN answer END
+            CASE WHEN expires>? AND status=1 THEN offer END, CASE WHEN expires>? AND status=1 THEN answer END,
+            COALESCE((SELECT camera FROM session_media WHERE session=sessions.id),0)
             FROM sessions WHERE id=? AND (caller=? OR target=?)", params![time,time,time,id,device,device], read_session)
             .optional()?.ok_or(DENIED)
     }
@@ -307,7 +322,7 @@ impl Store {
                 )?;
                 Ok(Json(json!({})))
             }
-            Request::JoinCode { code } if guest => {
+            Request::JoinCode { code, camera } if guest => {
                 let code: String = code
                     .chars()
                     .filter(|value| !value.is_ascii_whitespace() && *value != '-')
@@ -340,6 +355,10 @@ impl Store {
                 tx.execute(
                     "INSERT INTO sessions VALUES (?,?,?,0,0,?,NULL,NULL)",
                     params![id, device, target, time + 90],
+                )?;
+                tx.execute(
+                    "INSERT INTO session_media VALUES (?,?)",
+                    params![id, camera],
                 )?;
                 tx.commit()?;
                 Ok(Json(json!(self.session(&id, device, time)?)))
@@ -380,8 +399,12 @@ impl Store {
                 }
                 Ok(Json(json!({})))
             }
-            Request::Begin { target, unattended } => {
-                if target == device {
+            Request::Begin {
+                target,
+                unattended,
+                camera,
+            } => {
+                if target == device || (camera && unattended) {
                     return Err(BAD);
                 }
                 self.same_account(&target, email, time)?;
@@ -398,14 +421,20 @@ impl Store {
                 self.db
                     .execute("DELETE FROM sessions WHERE expires<?", [time - 86400])?;
                 let id = Uuid::new_v4().to_string();
-                self.db.execute(
+                let tx = self.db.unchecked_transaction()?;
+                tx.execute(
                     "INSERT INTO sessions VALUES (?,?,?,?,0,?,NULL,NULL)",
                     params![id, device, target, unattended, time + 90],
                 )?;
+                tx.execute(
+                    "INSERT INTO session_media VALUES (?,?)",
+                    params![id, camera],
+                )?;
+                tx.commit()?;
                 Ok(Json(json!(self.session(&id, device, time)?)))
             }
             Request::Pending => {
-                let mut statement = self.db.prepare("SELECT id,caller,target,unattended,status,NULL,NULL FROM sessions WHERE target=? AND status=0 AND expires>? ORDER BY expires LIMIT 20")?;
+                let mut statement = self.db.prepare("SELECT id,caller,target,unattended,status,NULL,NULL,COALESCE((SELECT camera FROM session_media WHERE session=sessions.id),0) FROM sessions WHERE target=? AND status=0 AND expires>? ORDER BY expires LIMIT 20")?;
                 let sessions = statement
                     .query_map(params![device, time], read_session)?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -425,7 +454,20 @@ impl Store {
                 )?;
                 Ok(Json(json!(self.session(&id, device, time)?)))
             }
-            Request::Session { id } => Ok(Json(json!(self.session(&id, device, time)?))),
+            Request::Session { id } => {
+                let session = self.session(&id, device, time)?;
+                // Only the live, explicitly approved sharing device can renew a camera
+                // lease after negotiation. The viewer cannot keep a missing host alive.
+                if session.camera
+                    && session.target == device
+                    && session.status == Status::Approved
+                    && session.offer.is_some()
+                    && session.answer.is_some()
+                {
+                    self.db.execute("UPDATE sessions SET expires=? WHERE id=? AND status=1 AND expires>? AND expires<?",params![time+180,id,time,time+120])?;
+                }
+                Ok(Json(json!(session)))
+            }
             Request::Offer { id, sdp } => self.signal(id, sdp, device, time, true),
             Request::Answer { id, sdp } => self.signal(id, sdp, device, time, false),
             Request::End { id } => {
@@ -550,6 +592,9 @@ async fn handle(
         .and_then(|value| value.strip_prefix("Bearer "))
         .map(str::to_owned);
     let address = risk::client_ip(peer.ip(), &headers, state.trust_local_proxy);
+    if matches!(request, Request::Register { .. } | Request::Login { .. }) {
+        auth::limit_account(&state.store.lock().map_err(|_| INTERNAL)?.db, address)?;
+    }
     if (public_guest
         || matches!(
             request,
@@ -656,10 +701,17 @@ async fn main() -> Result<()> {
         trust_local_proxy,
     };
     let app = Router::new()
+        .route(
+            "/health",
+            axum::routing::get(|| async {
+                axum::Json(serde_json::json!({"service": "snowrc-coordination", "status": "ok"}))
+            }),
+        )
         .route("/v1/rpc", post(handle))
         .route("/v1/guest", post(handle))
         .layer(DefaultBodyLimit::max(64 * 1024))
         .with_state(state);
+    let app = app.merge(auth::init(store.clone(), trust_local_proxy)?);
     let app = match admin::init(store)? {
         Some(admin) => app.merge(admin),
         None => app,
@@ -674,4 +726,146 @@ async fn main() -> Result<()> {
     )
     .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod camera_session_tests {
+    use super::*;
+    #[test]
+    fn camera_is_explicitly_approved_and_never_unattended() -> Result<()> {
+        let store = Store::new(
+            Connection::open_in_memory()?,
+            Config {
+                stun: None,
+                turn: None,
+            },
+        )?;
+        store.db.execute(
+            "INSERT INTO accounts VALUES ('camera@example.test','!')",
+            [],
+        )?;
+        let caller = "a".repeat(64);
+        let host = "b".repeat(64);
+        for (id, token) in [("caller", &caller), ("host", &host)] {
+            store.db.execute(
+                "INSERT INTO devices VALUES (?, 'camera@example.test', ?, ?, ?, ?)",
+                params![id, id, token_hash(token), now() + 3600, now()],
+            )?;
+        }
+        store
+            .db
+            .execute("INSERT INTO trust VALUES ('host','caller')", [])?;
+        let ip = "127.0.0.1".parse()?;
+        let denied = store.call(
+            Request::Begin {
+                target: "host".into(),
+                unattended: true,
+                camera: true,
+            },
+            Some(&caller),
+            false,
+            ip,
+        );
+        assert_eq!(
+            denied.unwrap_err().0,
+            StatusCode::BAD_REQUEST,
+            "Even trusted devices cannot request an unattended camera"
+        );
+        let pending = store
+            .call(
+                Request::Begin {
+                    target: "host".into(),
+                    unattended: false,
+                    camera: true,
+                },
+                Some(&caller),
+                false,
+                ip,
+            )
+            .unwrap()
+            .0;
+        let pending: Session = serde_json::from_value(pending)?;
+        assert!(pending.camera);
+        assert_eq!(pending.status, Status::Pending);
+        let inbox = store
+            .call(Request::Pending, Some(&host), false, ip)
+            .unwrap()
+            .0;
+        assert_eq!(inbox[0]["camera"], true);
+        assert_eq!(
+            store
+                .call(
+                    Request::Decide {
+                        id: pending.id.clone(),
+                        accept: true
+                    },
+                    Some(&caller),
+                    false,
+                    ip
+                )
+                .unwrap_err()
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        let _ = store
+            .call(
+                Request::Decide {
+                    id: pending.id.clone(),
+                    accept: true,
+                },
+                Some(&host),
+                false,
+                ip,
+            )
+            .unwrap();
+        let session = store.session(&pending.id, "caller", now()).unwrap();
+        assert!(session.camera);
+        assert_eq!(session.status, Status::Approved);
+        store.db.execute(
+            "UPDATE sessions SET offer='v=0',answer='v=0',expires=? WHERE id=?",
+            params![now() + 20, pending.id],
+        )?;
+        let _ = store
+            .call(
+                Request::Session {
+                    id: pending.id.clone(),
+                },
+                Some(&caller),
+                false,
+                ip,
+            )
+            .unwrap();
+        let expires: i64 = store.db.query_row(
+            "SELECT expires FROM sessions WHERE id=?",
+            [&pending.id],
+            |r| r.get(0),
+        )?;
+        assert!(
+            expires < now() + 30,
+            "The viewer must not renew camera permission"
+        );
+        let _ = store
+            .call(
+                Request::Session {
+                    id: pending.id.clone(),
+                },
+                Some(&host),
+                false,
+                ip,
+            )
+            .unwrap();
+        let expires: i64 = store.db.query_row(
+            "SELECT expires FROM sessions WHERE id=?",
+            [&pending.id],
+            |r| r.get(0),
+        )?;
+        assert!(
+            expires >= now() + 170,
+            "An active sharing device renews its negotiated camera lease"
+        );
+        let legacy: Request =
+            serde_json::from_value(json!({"op":"begin","target":"host","unattended":false}))?;
+        assert!(matches!(legacy, Request::Begin { camera: false, .. }));
+        Ok(())
+    }
 }

@@ -12,10 +12,16 @@ mod windows;
 use windows::Event;
 #[path = "connection_status.rs"]
 mod connection_status;
+#[path = "remote_ui.rs"]
+mod window_ui;
 pub use connection_status::{Stage as ConnectionStage, Status as ConnectionStatus};
 
 const VIDEO: &str = "snowrc-video-v1";
 const CONTROL: &str = "snowrc-control-v1";
+const CAMERA: &str = "snowrc-camera-v1";
+#[path = "camera_transport.rs"]
+mod camera_transport;
+pub use camera_transport::share as share_camera;
 const CHUNK: usize = 12 * 1024;
 const MAX_JPEG: usize = 2 * 1024 * 1024;
 
@@ -49,6 +55,7 @@ impl DisplaySettings {
 pub enum Access {
     View,
     Control,
+    Camera,
 }
 
 struct Picture {
@@ -60,6 +67,7 @@ struct Picture {
 struct Assembly {
     jpeg: Vec<u8>,
     next: u16,
+    camera: bool,
 }
 
 impl Assembly {
@@ -75,9 +83,15 @@ impl Assembly {
         if *mode > 1
             || *final_chunk > 1
             || index != self.next
+            || index == u16::MAX
             || payload.is_empty()
             || payload.len() > CHUNK
-            || self.jpeg.len() + payload.len() > MAX_JPEG
+            || self.jpeg.len() + payload.len()
+                > if self.camera {
+                    crate::camera::MAX_FRAME
+                } else {
+                    MAX_JPEG
+                }
         {
             self.jpeg.clear();
             self.next = 0;
@@ -95,20 +109,35 @@ impl Assembly {
 }
 
 fn decode(bytes: Vec<u8>, control: bool) -> Result<Picture> {
+    decode_mode(bytes, control, false)
+}
+
+fn decode_mode(bytes: Vec<u8>, control: bool, camera: bool) -> Result<Picture> {
     let reader = || ImageReader::with_format(Cursor::new(&bytes), ImageFormat::Jpeg);
     let (width, height) = reader().into_dimensions()?;
     ensure!(
-        (1..=1920).contains(&width) && (1..=1080).contains(&height),
+        if camera {
+            crate::camera::Mode {
+                width,
+                height,
+                fps_num: 0,
+                fps_den: 1,
+            }
+            .valid()
+        } else {
+            (1..=1920).contains(&width) && (1..=1080).contains(&height)
+        },
         "invalid frame dimensions"
     );
     let image = reader().decode()?.into_rgb8();
     Ok(Picture {
         image: egui::ColorImage::from_rgb([width as usize, height as usize], image.as_raw()),
-        control,
+        control: control && !camera,
     })
 }
 
 pub struct Viewer {
+    camera: bool,
     status: watch::Sender<ConnectionStatus>,
     closed: bool,
     started: Instant,
@@ -131,6 +160,7 @@ pub struct Viewer {
 }
 
 pub struct ViewerIo {
+    camera: bool,
     status: watch::Sender<ConnectionStatus>,
     frames: watch::Sender<Option<Picture>>,
     input: mpsc::Receiver<Event>,
@@ -149,6 +179,7 @@ impl Viewer {
         let (status, _) = watch::channel(ConnectionStatus::phase(ConnectionStage::Requesting));
         (
             Self {
+                camera: false,
                 status: status.clone(),
                 closed: false,
                 started: Instant::now(),
@@ -170,6 +201,7 @@ impl Viewer {
                 keyboard: true,
             },
             ViewerIo {
+                camera: false,
                 status,
                 frames,
                 input: input_rx,
@@ -188,6 +220,14 @@ impl Viewer {
 
     pub fn set_title(&mut self, title: String) {
         self.title = title;
+    }
+
+    pub fn new_camera(stop: watch::Sender<bool>) -> (Self, ViewerIo) {
+        let (mut viewer, mut io) = Self::new(stop);
+        viewer.camera = true;
+        viewer.keyboard = false;
+        io.camera = true;
+        (viewer, io)
     }
 
     pub fn status_sender(&self) -> watch::Sender<ConnectionStatus> {
@@ -228,14 +268,30 @@ impl Viewer {
         self.last_modifiers = egui::Modifiers::NONE;
     }
 
+    fn stale_after(&self) -> Duration {
+        Duration::from_secs(if self.camera { 30 } else { 5 })
+    }
+
     pub fn show_window(&mut self, ctx: &egui::Context) {
         let title = self.title.clone();
         ctx.show_viewport_immediate(
-            egui::ViewportId::from_hash_of("snowrc_remote"),
+            egui::ViewportId::from_hash_of(if self.camera {
+                "snowrc_camera"
+            } else {
+                "snowrc_remote"
+            }),
             egui::ViewportBuilder::default()
-                .with_title(format!("{title} · SnowRC"))
+                .with_title(format!(
+                    "{title} · {} · SnowRC",
+                    if self.camera {
+                        "设备摄像头"
+                    } else {
+                        "远程桌面"
+                    }
+                ))
                 .with_inner_size([1120.0, 720.0])
-                .with_min_inner_size([640.0, 420.0]),
+                .with_min_inner_size([640.0, 420.0])
+                .with_decorations(false),
             |ctx, class| {
                 if ctx.input(|i| i.viewport().close_requested()) {
                     self.closed = true;
@@ -244,147 +300,19 @@ impl Viewer {
                     return;
                 }
                 let previous_visuals = ctx.style().visuals.clone();
-                let mut visuals = egui::Visuals::dark();
-                visuals.panel_fill = egui::Color32::from_rgb(24, 25, 28);
-                ctx.set_visuals(visuals);
+                ctx.set_visuals(window_ui::visuals());
                 let content = |this: &mut Self, ctx: &egui::Context| {
-                    egui::TopBottomPanel::top("remote_tools")
-                        .frame(
-                            egui::Frame::new()
-                                .fill(egui::Color32::from_rgb(29, 30, 33))
-                                .inner_margin(10),
-                        )
-                        .show(ctx, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(&title);
-                                ui.separator();
-                                ui.menu_button("桌面", |ui| {
-                                    ui.label("画面尺寸");
-                                    ui.radio_value(&mut this.fit, true, "自适应窗口");
-                                    ui.radio_value(&mut this.fit, false, "原始比例（1:1）");
-                                    ui.separator();
-                                    let supported = *this.capabilities.borrow();
-                                    ui.add_enabled_ui(supported, |ui| {
-                                        let mut settings = *this.settings.borrow();
-                                        let previous = settings;
-                                        ui.menu_button(
-                                            format!(
-                                                "传输分辨率 {} × {}",
-                                                settings.width, settings.height
-                                            ),
-                                            |ui| {
-                                                for (width, height) in [
-                                                    (960, 540),
-                                                    (1280, 720),
-                                                    (1600, 900),
-                                                    (1920, 1080),
-                                                ] {
-                                                    let selected =
-                                                        (settings.width, settings.height)
-                                                            == (width, height);
-                                                    if ui
-                                                        .selectable_label(
-                                                            selected,
-                                                            format!("{width} × {height}"),
-                                                        )
-                                                        .clicked()
-                                                    {
-                                                        settings.width = width;
-                                                        settings.height = height;
-                                                        ui.close_menu();
-                                                    }
-                                                }
-                                            },
-                                        );
-                                        ui.menu_button("画面质量", |ui| {
-                                            for (quality, label) in
-                                                [(40, "流畅"), (50, "均衡"), (85, "清晰")]
-                                            {
-                                                ui.selectable_value(
-                                                    &mut settings.quality,
-                                                    quality,
-                                                    label,
-                                                );
-                                            }
-                                        });
-                                        if settings != previous {
-                                            this.settings.send_replace(settings);
-                                        }
-                                    });
-                                    if !supported {
-                                        ui.label("等待对方支持画面设置；旧版请升级。");
-                                    }
-                                    ui.small("调整共享画面，不改变对方系统显示设置。");
-                                });
-                                if ui
-                                    .selectable_label(this.keyboard, "键鼠")
-                                    .on_hover_text("允许 / 暂停发送键鼠输入")
-                                    .clicked()
-                                {
-                                    this.keyboard = !this.keyboard;
-                                    this.release();
-                                }
-                                if ui
-                                    .button(if this.fullscreen {
-                                        "退出全屏"
-                                    } else {
-                                        "全屏"
-                                    })
-                                    .clicked()
-                                {
-                                    this.fullscreen = !this.fullscreen;
-                                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(
-                                        this.fullscreen,
-                                    ));
-                                }
-                                if ui
-                                    .button(
-                                        if matches!(
-                                            this.status.borrow().stage,
-                                            ConnectionStage::Failed | ConnectionStage::Ended
-                                        ) {
-                                            "关闭窗口"
-                                        } else {
-                                            "断开连接"
-                                        },
-                                    )
-                                    .clicked()
-                                {
-                                    this.release();
-                                    let _ = this.stop.send(true);
-                                    if matches!(
-                                        this.status.borrow().stage,
-                                        ConnectionStage::Failed | ConnectionStage::Ended
-                                    ) {
-                                        this.closed = true;
-                                    }
-                                }
-                            });
-                        });
-                    egui::TopBottomPanel::bottom("remote_hint").show(ctx, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.small(if this.focused {
-                                "正在控制 · Shift+Esc 释放键鼠"
-                            } else if this.control {
-                                "点击画面控制 · Shift+Esc 释放键鼠"
-                            } else {
-                                "仅观看 / 等待共享画面"
-                            });
-                            if let Some(texture) = &this.texture {
-                                ui.small(format!("{} × {}", texture.size()[0], texture.size()[1]));
-                            }
-                        });
-                    });
+                    this.window_chrome(ctx);
                     egui::CentralPanel::default()
                         .frame(
                             egui::Frame::new()
-                                .fill(egui::Color32::from_rgb(16, 17, 19))
+                                .fill(crate::desktop::design::BACKGROUND)
                                 .inner_margin(0),
                         )
                         .show(ctx, |ui| {
                             let central_status = this.texture.is_none()
                                 || !this.is_active()
-                                || this.last_frame.elapsed() > Duration::from_secs(5);
+                                || this.last_frame.elapsed() > this.stale_after();
                             if this.fit || central_status {
                                 this.show(ui);
                             } else {
@@ -417,6 +345,16 @@ impl Viewer {
         if self.frames.has_changed().unwrap_or(false) {
             let latest = self.frames.borrow_and_update();
             if let Some(frame) = latest.as_ref() {
+                let limit = ui.input(|i| i.max_texture_side);
+                if self.camera && frame.image.size.iter().any(|side| *side > limit) {
+                    self.status.send_replace(ConnectionStatus::failure(
+                        &anyhow!("摄像头分辨率超出当前显卡纹理上限"),
+                        ConnectionStage::Picture,
+                    ));
+                    let _ = self.stop.send(true);
+                    ui.ctx().request_repaint();
+                    return;
+                }
                 self.control = frame.control;
                 self.last_frame = Instant::now();
                 match &mut self.texture {
@@ -432,7 +370,7 @@ impl Viewer {
             }
         }
         let status = self.status.borrow().clone();
-        let stalled = self.texture.is_some() && self.last_frame.elapsed() > Duration::from_secs(5);
+        let stalled = self.texture.is_some() && self.last_frame.elapsed() > self.stale_after();
         if self.texture.is_none()
             || matches!(
                 status.stage,
@@ -451,7 +389,7 @@ impl Viewer {
                         ui.label(
                             egui::RichText::new(error.code)
                                 .size(14.0)
-                                .color(egui::Color32::from_rgb(240, 151, 117)),
+                                .color(egui::Color32::from_rgb(196, 65, 65)),
                         );
                         ui.add_space(12.0);
                         ui.heading(error.title);
@@ -460,7 +398,7 @@ impl Viewer {
                         ui.add_space(14.0);
                         ui.label(
                             egui::RichText::new(error.suggestion)
-                                .color(egui::Color32::from_rgb(165, 182, 204)),
+                                .color(crate::desktop::design::MUTED),
                         );
                         ui.add_space(16.0);
                         ui.small(format!("失败阶段：{}", error.stage.label()));
@@ -491,8 +429,16 @@ impl Viewer {
                         ui.spinner();
                         ui.heading("画面暂时中断");
                         ui.add_space(12.0);
-                        ui.label("超过 5 秒未收到新画面，键鼠已暂停。");
-                        ui.label("正在等待恢复，请检查对方是否锁屏或网络不稳定。");
+                        ui.label(if self.camera {
+                            "超过 30 秒未收到摄像头画面，正在等待恢复。"
+                        } else {
+                            "超过 5 秒未收到新画面，键鼠已暂停。"
+                        });
+                        ui.label(if self.camera {
+                            "请检查对方摄像头、带宽及共享状态。"
+                        } else {
+                            "正在等待恢复，请检查对方是否锁屏或网络不稳定。"
+                        });
                     } else {
                         ui.spinner();
                         ui.add_space(12.0);
@@ -501,7 +447,11 @@ impl Viewer {
                         ui.label(match status.stage {
                             ConnectionStage::Requesting => "正在验证识别信息并创建协助请求。",
                             ConnectionStage::Approval => {
-                                "请让对方在 SnowRC 中选择仅观看或允许键鼠。"
+                                if self.camera {
+                                    "请让对方选择摄像头并确认允许共享。"
+                                } else {
+                                    "请让对方在 SnowRC 中选择仅观看或允许键鼠。"
+                                }
                             }
                             ConnectionStage::Negotiating => {
                                 "双方正在协商连接，请保持两端程序运行。"
@@ -544,8 +494,10 @@ impl Viewer {
                 )
             })
             .inner;
-        let can_control =
-            self.control && self.keyboard && self.last_frame.elapsed() < Duration::from_secs(5);
+        let can_control = !self.camera
+            && self.control
+            && self.keyboard
+            && self.last_frame.elapsed() < Duration::from_secs(5);
         let (events, window_focused, modifiers) =
             ui.input(|state| (state.events.clone(), state.focused, state.modifiers));
         let quit = events.iter().any(|event| matches!(event, egui::Event::Key {key: egui::Key::Escape, pressed: true, modifiers, ..} if modifiers.shift));
@@ -751,6 +703,9 @@ pub async fn view(
     peer: &RTCPeerConnection,
     mut io: ViewerIo,
 ) -> Result<()> {
+    if io.camera {
+        return camera_transport::view(backend, id, peer, io).await;
+    }
     let video = peer.create_data_channel(VIDEO, None).await?;
     let control = peer.create_data_channel(CONTROL, None).await?;
     let assembly = Arc::new(std::sync::Mutex::new(Assembly::default()));
@@ -847,6 +802,7 @@ pub async fn share(
     peer: &RTCPeerConnection,
     access: Access,
 ) -> Result<()> {
+    ensure!(access != Access::Camera, "摄像头必须使用独立通道");
     ensure!(windows::default_desktop(), "Windows 桌面已锁定或不可用");
     let (channels, mut received) = mpsc::channel(4);
     peer.on_data_channel(Box::new(move |channel| {
@@ -955,6 +911,7 @@ pub fn run_window_qa() -> Result<()> {
     struct Preview {
         viewer: Viewer,
         started: Instant,
+        duration: Duration,
         observed: Arc<AtomicBool>,
     }
     impl eframe::App for Preview {
@@ -962,21 +919,38 @@ pub fn run_window_qa() -> Result<()> {
             egui::CentralPanel::default().show(ctx, |ui| {
                 ui.label("SnowRC 独立窗口测试：主窗口保留");
             });
+            // This checks native layout, independently of screen-capture permissions.
+            self.viewer.last_frame = Instant::now();
             self.viewer.show_window(ctx);
             ctx.input(|i| {
                 if i.raw.viewports.len() >= 2 {
                     self.observed.store(true, Ordering::Relaxed);
                 }
             });
-            if self.started.elapsed() > Duration::from_secs(3) {
+            if self.started.elapsed() > self.duration {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             ctx.request_repaint_after(Duration::from_millis(30));
         }
     }
-    let frame = decode(windows::jpeg_with(DisplaySettings::default())?, false)?;
+    let pixels: Vec<u8> = (0..540)
+        .flat_map(|y| (0..960).flat_map(move |x| [30 + (x / 8) as u8, 80 + (y / 6) as u8, 180]))
+        .collect();
+    let frame = Picture {
+        image: egui::ColorImage::from_rgb([960, 540], &pixels),
+        control: false,
+    };
     let (stop, _) = watch::channel(false);
-    let (viewer, io) = Viewer::new(stop);
+    let (mut viewer, io) = if std::env::var("SNOWRC_WINDOW_QA_CAMERA").as_deref() == Ok("1") {
+        Viewer::new_camera(stop)
+    } else {
+        Viewer::new(stop)
+    };
+    viewer.set_title("DESKTOP · 界面验收".into());
+    viewer
+        .status
+        .send_replace(ConnectionStatus::phase(ConnectionStage::Connected));
+    io.capabilities.send_replace(true);
     io.frames.send_replace(Some(frame));
     let observed = Arc::new(AtomicBool::new(false));
     let result = observed.clone();
@@ -986,10 +960,18 @@ pub fn run_window_qa() -> Result<()> {
             viewport: egui::ViewportBuilder::default().with_inner_size([420.0, 240.0]),
             ..Default::default()
         },
-        Box::new(move |_| {
+        Box::new(move |context| {
+            crate::desktop::configure_context(&context.egui_ctx);
             Ok(Box::new(Preview {
                 viewer,
                 started: Instant::now(),
+                duration: Duration::from_secs(
+                    std::env::var("SNOWRC_WINDOW_QA_SECONDS")
+                        .ok()
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .unwrap_or(3)
+                        .clamp(1, 120),
+                ),
                 observed,
             }))
         }),
@@ -1087,6 +1069,67 @@ mod tests {
     }
 
     #[test]
+    fn camera_decoder_preserves_native_resolution_and_never_grants_input() -> Result<()> {
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 100).encode(
+            &vec![90; 2560 * 2 * 3],
+            2560,
+            2,
+            image::ExtendedColorType::Rgb8,
+        )?;
+        assert!(
+            decode(jpeg.clone(), true).is_err(),
+            "Desktop dimensions remain bounded"
+        );
+        let picture = decode_mode(jpeg, true, true)?;
+        assert_eq!(picture.image.size, [2560, 2]);
+        assert!(
+            !picture.control,
+            "Even a hostile control bit cannot enable input in camera mode"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn fragment_index_overflow_is_rejected_without_panicking() {
+        let mut assembly = Assembly {
+            next: u16::MAX,
+            camera: true,
+            ..Default::default()
+        };
+        assert!(assembly.push(&[0, 1, 255, 255, 1]).is_none());
+        assert!(assembly.jpeg.is_empty());
+        assert_eq!(assembly.next, 0);
+    }
+
+    #[test]
+    fn camera_frame_above_gpu_limit_stops_instead_of_downscaling() {
+        let context = egui::Context::default();
+        crate::desktop::configure_context(&context);
+        let (stop, _receiver) = watch::channel(false);
+        let (mut viewer, io) = Viewer::new_camera(stop);
+        io.frames.send_replace(Some(Picture {
+            image: egui::ColorImage::from_rgb([2560, 2], &vec![0; 2560 * 2 * 3]),
+            control: false,
+        }));
+        let _ = context.run(
+            egui::RawInput {
+                max_texture_side: Some(2048),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| viewer.show(ui));
+            },
+        );
+        assert_eq!(
+            viewer.status.borrow().diagnostic.as_ref().unwrap().code,
+            "CAM-105"
+        );
+        assert!(viewer.texture.is_none());
+        assert!(viewer.stop_requested());
+    }
+
+    #[test]
     #[ignore = "requires an unlocked Windows desktop"]
     fn captures_real_windows_desktop() -> Result<()> {
         let capture = windows::jpeg()?;
@@ -1106,6 +1149,7 @@ mod tests {
             caller: "viewer".into(),
             target: "host".into(),
             unattended: false,
+            camera: false,
             status: Status::Approved,
             offer: None,
             answer: None,

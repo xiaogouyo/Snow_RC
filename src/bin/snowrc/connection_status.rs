@@ -34,9 +34,62 @@ pub struct Diagnostic {
 
 pub fn diagnose(error: &anyhow::Error, stage: Stage) -> Diagnostic {
     let value = format!("{error:#}").to_lowercase();
-    let (code, title, reason, suggestion) = if value.contains("401")
-        || value.contains("expired device credentials")
-    {
+    let (code, title, reason, suggestion) = if value.contains("摄像头") {
+        if value.contains("未检测") || value.contains("未选择") {
+            (
+                "CAM-101",
+                "未找到摄像头",
+                "共享端未检测到所选摄像头，或设备已被拔出。",
+                "让对方重新连接摄像头并刷新设备列表。",
+            )
+        } else if value.contains("不支持") || value.contains("升级") {
+            (
+                "CAM-102",
+                "摄像头功能需要升级",
+                "客户端或协调服务器尚不支持摄像头会话。",
+                "两端升级到 v0.0.15 或更新版本后重试。",
+            )
+        } else if value.contains("权限") || value.contains("占用") || value.contains("打开") {
+            (
+                "CAM-103",
+                "摄像头无法打开",
+                "设备可能被其他应用占用，或 Windows 未允许摄像头访问。",
+                "让对方关闭占用程序并检查 Windows 摄像头权限，再重新授权。",
+            )
+        } else if value.contains("超时") {
+            (
+                "CAM-104",
+                "摄像头画面超时",
+                "未及时收到摄像头画面，可能是设备响应或带宽不足。",
+                "检查摄像头连接和网络；最高画质不会自动降低分辨率。",
+            )
+        } else if value.contains("格式")
+            || value.contains("缓冲")
+            || value.contains("分辨率")
+            || value.contains("32 mb")
+        {
+            (
+                "CAM-105",
+                "摄像头画面格式不可用",
+                "当前设备输出模式、尺寸或帧数据无法处理。",
+                "重新选择摄像头或重新插拔设备，当前最高支持 8K 原生模式。",
+            )
+        } else if value.contains("锁定") || value.contains("解锁") {
+            (
+                "CAM-106",
+                "摄像头共享已停止",
+                "共享端进入锁屏或安全桌面，摄像头已停止采集。",
+                "让对方解锁并重新确认摄像头共享。",
+            )
+        } else {
+            (
+                "CAM-199",
+                "摄像头连接已中断",
+                "摄像头设备或共享通道已停止。",
+                "检查对方设备状态，并重新请求摄像头共享。",
+            )
+        }
+    } else if value.contains("401") || value.contains("expired device credentials") {
         (
             "RC-101",
             "设备凭证已失效",

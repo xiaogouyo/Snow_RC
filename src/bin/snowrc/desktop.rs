@@ -4,10 +4,14 @@ use eframe::egui::{self, Color32, RichText};
 use snow_rc::protocol::AssistanceCode;
 use std::future::Future;
 
+#[path = "account_auth.rs"]
+mod account_auth;
 #[path = "ui.rs"]
-mod design;
+pub(super) mod design;
 #[path = "screens.rs"]
 mod screens;
+#[path = "service_status.rs"]
+mod service_status;
 #[path = "update_feed.rs"]
 mod update_feed;
 #[path = "update_mirrors.rs"]
@@ -137,6 +141,7 @@ enum GuestAction {
 enum AccountForm {
     Login,
     Register,
+    BindQQ,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -476,6 +481,13 @@ struct Snapshot {
 }
 
 struct Desktop {
+    outgoing_camera: bool,
+    camera_devices: Vec<crate::camera::DeviceInfo>,
+    camera_selected: usize,
+    camera_scanned: bool,
+    camera_enumeration: Option<Inbox<Vec<crate::camera::DeviceInfo>>>,
+    account: account_auth::Jobs,
+    service: service_status::Monitor,
     reduce_motion: bool,
     transition_page: Page,
     page_started: Instant,
@@ -546,6 +558,13 @@ impl Desktop {
             |settings| settings.code,
         );
         let mut desktop = Self {
+            outgoing_camera: false,
+            camera_devices: Vec::new(),
+            camera_selected: 0,
+            camera_scanned: false,
+            camera_enumeration: None,
+            account: account_auth::Jobs::default(),
+            service: service_status::Monitor::default(),
             reduce_motion: data_folder()
                 .ok()
                 .and_then(|folder| fs::read(folder.join("appearance.json")).ok())
@@ -710,6 +729,7 @@ impl Desktop {
     }
 
     fn authenticate(&mut self, register: bool) {
+        let verification = std::mem::take(&mut self.account.code);
         let server = self.server.trim().to_owned();
         let email = self.email.trim().to_owned();
         let password = std::mem::take(&mut self.password);
@@ -720,7 +740,11 @@ impl Desktop {
             let mut backend = client(&server, None, access_code.clone())?;
             if register {
                 backend
-                    .change(Request::Register { email, password })
+                    .change(Request::Register {
+                        email,
+                        password,
+                        code: verification,
+                    })
                     .await?;
                 Ok(None)
             } else {
@@ -759,7 +783,11 @@ impl Desktop {
         }
         if matches!(&action, GuestAction::Connect(_)) {
             let (stop, _) = watch::channel(false);
-            let (viewer, _) = remote::Viewer::new(stop);
+            let (viewer, _) = if self.outgoing_camera {
+                remote::Viewer::new_camera(stop)
+            } else {
+                remote::Viewer::new(stop)
+            };
             self.viewer = Some(viewer);
         }
         self.guest_action = Some(action);
@@ -806,6 +834,16 @@ impl Desktop {
         target: String,
         access: Option<Access>,
     ) {
+        let camera = access == Some(Access::Camera) || (session.is_none() && self.outgoing_camera);
+        let camera_device = if access == Some(Access::Camera) {
+            let Some(device) = self.camera_devices.get(self.camera_selected) else {
+                self.message("未检测到所选摄像头，请刷新设备列表。", true);
+                return;
+            };
+            Some(device.id.clone())
+        } else {
+            None
+        };
         self.pending_recent = if session.is_none() && !self.guest {
             Some(RecentDevice {
                 device: target.clone(),
@@ -823,8 +861,12 @@ impl Desktop {
         };
         let (stop, mut stopped) = watch::channel(false);
         let mut connection_status = None;
-        let viewer = if session.is_none() && !self.outgoing_unattended {
-            let (mut viewer, io) = remote::Viewer::new(stop.clone());
+        let viewer = if session.is_none() && (!self.outgoing_unattended || camera) {
+            let (mut viewer, io) = if camera {
+                remote::Viewer::new_camera(stop.clone())
+            } else {
+                remote::Viewer::new(stop.clone())
+            };
             viewer.set_title(
                 self.snapshot
                     .devices
@@ -839,13 +881,20 @@ impl Desktop {
             None
         };
         self.stop = Some(stop);
-        let unattended = self.outgoing_unattended;
+        let unattended = self.outgoing_unattended && !camera;
         let guest = self.guest;
         self.start(async move {
             let hosting = session.is_some();
             let id = match session {
                 Some(id) => id,
-                None => backend.call::<Session>(if guest { Request::JoinCode { code: target } } else { Request::Begin { target, unattended } }).await?.id,
+                None => {
+                    let created=backend.call::<Session>(if guest { Request::JoinCode { code: target, camera } } else { Request::Begin { target, unattended, camera } }).await?;
+                    if created.camera!=camera {
+                        let _=backend.change(Request::End{id:created.id.clone()}).await;
+                        bail!("服务端不支持摄像头请求，请升级服务端");
+                    }
+                    created.id
+                },
             };
             let result = async {
                 if hosting {
@@ -877,11 +926,16 @@ impl Desktop {
                 let result = tokio::select! {
                     result = async {
                         if let Some(access) = access {
-                            remote::share(&backend, &id, &peer, access).await?;
-                            Ok("屏幕共享已结束。".into())
+                            if access==Access::Camera {
+                                remote::share_camera(&backend,&id,&peer,camera_device.context("未选择摄像头")?).await?;
+                                Ok("摄像头共享已结束。".into())
+                            } else {
+                                remote::share(&backend, &id, &peer, access).await?;
+                                Ok("屏幕共享已结束。".into())
+                            }
                         } else if let Some(io) = viewer {
                             remote::view(&backend, &id, &peer, io).await?;
-                            Ok("远程桌面已结束。".into())
+                            Ok(if camera {"摄像头观看已结束。"}else{"远程桌面已结束。"}.into())
                         } else if hosting {
                             respond(&backend, &id, &peer).await?;
                             Ok("对方已结束连接。".into())
@@ -898,7 +952,7 @@ impl Desktop {
             };
             let _ = backend.change(Request::End { id }).await;
             result
-        }, if access.is_some() { "正在共享主屏幕；点击「停止连接」可立即结束。" } else { "正在建立连接…" });
+        }, if access==Some(Access::Camera) { "摄像头正在共享（不含声音）；点击「停止连接」可立即关闭摄像头。" } else if access.is_some() { "正在共享主屏幕；点击「停止连接」可立即结束。" } else { "正在建立连接…" });
     }
 }
 
@@ -964,12 +1018,21 @@ impl Desktop {
                 .snapshot
                 .pending
                 .iter()
-                .find(|session| session.unattended)
+                .find(|session| session.unattended && !session.camera)
         {
             let id = session.id.clone();
             self.snapshot.pending.retain(|session| session.id != id);
             self.connection(backend.clone(), Some(id), String::new(), None);
             return;
+        }
+        if self.snapshot.pending.iter().any(|session| session.camera)
+            && !self.camera_scanned
+            && self.camera_enumeration.is_none()
+        {
+            self.camera_enumeration = Some(
+                self.runtime
+                    .spawn(async { tokio::task::spawn_blocking(crate::camera::devices).await? }),
+            );
         }
         let mut choice = None;
         for session in self
@@ -986,11 +1049,60 @@ impl Desktop {
                 .map_or(&session.caller, |device| &device.name);
             card().show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(format!("{} 请求连接本机", compact(name, 27))).strong());
-                    if ui.button("仅观看").clicked() {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} 请求{}",
+                            compact(name, 27),
+                            if session.camera {
+                                "共享本机摄像头（不含声音）"
+                            } else {
+                                "连接本机"
+                            }
+                        ))
+                        .strong(),
+                    );
+                    if session.camera {
+                        egui::ComboBox::from_id_salt(("camera_device", &session.id))
+                            .selected_text(
+                                self.camera_devices
+                                    .get(self.camera_selected)
+                                    .map_or("请选择摄像头", |d| d.name.as_str()),
+                            )
+                            .show_ui(ui, |ui| {
+                                for (index, device) in self.camera_devices.iter().enumerate() {
+                                    ui.selectable_value(
+                                        &mut self.camera_selected,
+                                        index,
+                                        &device.name,
+                                    );
+                                }
+                            });
+                        if ui
+                            .add_enabled(
+                                self.camera_devices.get(self.camera_selected).is_some(),
+                                egui::Button::new("允许摄像头"),
+                            )
+                            .clicked()
+                        {
+                            choice = Some((session.id.clone(), Some(Access::Camera)));
+                        }
+                        if ui
+                            .add_enabled(
+                                self.camera_enumeration.is_none(),
+                                egui::Button::new("刷新设备"),
+                            )
+                            .clicked()
+                        {
+                            self.camera_scanned = false;
+                        }
+                        if self.camera_scanned && self.camera_devices.is_empty() {
+                            ui.label("未检测到摄像头，请检查设备及 Windows 权限。");
+                        }
+                    }
+                    if !session.camera && ui.button("仅观看").clicked() {
                         choice = Some((session.id.clone(), Some(Access::View)));
                     }
-                    if ui.button("允许键鼠").clicked() {
+                    if !session.camera && ui.button("允许键鼠").clicked() {
                         choice = Some((session.id.clone(), Some(Access::Control)));
                     }
                     if ui.button("拒绝").clicked() {
@@ -1059,6 +1171,22 @@ impl Desktop {
 
 impl eframe::App for Desktop {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        if let Some(result) = Self::collect(&self.runtime, &mut self.camera_enumeration) {
+            self.camera_scanned = true;
+            match result {
+                Ok(devices) => {
+                    self.camera_devices = devices;
+                    self.camera_selected = 0;
+                }
+                Err(error) => {
+                    self.camera_devices.clear();
+                    self.message(format!("摄像头枚举失败：{error}"), true);
+                }
+            }
+        }
+        self.tick_account(ctx);
+        self.service.tick(&self.runtime, &self.server);
+        ctx.request_repaint_after(self.service.wake_after());
         ctx.style_mut(|style| style.animation_time = if self.reduce_motion { 0.0 } else { 0.15 });
         if let Some(result) = Self::collect(&self.runtime, &mut self.update_check) {
             self.update_notice = match result {
@@ -1088,6 +1216,7 @@ impl eframe::App for Desktop {
                         task.abort();
                     }
                     if !email.is_empty() {
+                        self.cancel_qq();
                         if self.guest
                             && let Some(previous) = self.backend.clone()
                         {
@@ -1299,7 +1428,6 @@ impl eframe::App for Desktop {
             self.viewer = None;
             self.guest_action = None;
         }
-        self.reference_mirrors(ctx);
         self.confirm_trust(ctx);
         self.login_modal(ctx);
         // Network jobs are polled promptly; a disconnected idle window has no timer.
@@ -1315,6 +1443,7 @@ impl eframe::App for Desktop {
             || self.update_check.is_some()
             || self.update_download.is_some()
             || self.refresh.is_some()
+            || self.camera_enumeration.is_some()
         {
             Some(Duration::from_millis(80))
         } else if self.backend.is_some() || self.issued_code.is_some() {
@@ -1326,6 +1455,50 @@ impl eframe::App for Desktop {
             ctx.request_repaint_after(interval);
         }
     }
+}
+
+pub(super) fn configure_context(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    if let Some(root) = std::env::var_os("WINDIR") {
+        let folder = PathBuf::from(root).join("Fonts");
+        for (key, filename, family) in [
+            ("windows-ui", "segoeui.ttf", egui::FontFamily::Proportional),
+            ("windows-cjk", "msyh.ttc", egui::FontFamily::Proportional),
+            (
+                "windows-semibold",
+                "seguisb.ttf",
+                egui::FontFamily::Name("snowrc-semibold".into()),
+            ),
+            (
+                "windows-cjk-semibold",
+                "msyhbd.ttc",
+                egui::FontFamily::Name("snowrc-semibold".into()),
+            ),
+        ] {
+            if let Ok(bytes) = fs::read(folder.join(filename)) {
+                fonts
+                    .font_data
+                    .insert(key.into(), Arc::new(egui::FontData::from_owned(bytes)));
+                fonts.families.entry(family).or_default().push(key.into());
+            }
+        }
+        for family in [
+            egui::FontFamily::Proportional,
+            egui::FontFamily::Name("snowrc-semibold".into()),
+        ] {
+            if let Some(names) = fonts.families.get_mut(&family) {
+                names.sort_by_key(|name| !name.starts_with("windows"));
+            }
+        }
+    }
+    let fallback = fonts.families[&egui::FontFamily::Proportional].clone();
+    fonts
+        .families
+        .entry(egui::FontFamily::Name("snowrc-semibold".into()))
+        .or_default()
+        .extend(fallback);
+    ctx.set_fonts(fonts);
+    design::setup(ctx);
 }
 
 pub fn run(runtime: tokio::runtime::Handle) -> Result<()> {
@@ -1340,47 +1513,7 @@ pub fn run(runtime: tokio::runtime::Handle) -> Result<()> {
         "SnowRC",
         options,
         Box::new(move |context| {
-            let mut fonts = egui::FontDefinitions::default();
-            if let Some(root) = std::env::var_os("WINDIR") {
-                let folder = PathBuf::from(root).join("Fonts");
-                for (key, filename, family) in [
-                    ("windows-ui", "segoeui.ttf", egui::FontFamily::Proportional),
-                    ("windows-cjk", "msyh.ttc", egui::FontFamily::Proportional),
-                    (
-                        "windows-semibold",
-                        "seguisb.ttf",
-                        egui::FontFamily::Name("snowrc-semibold".into()),
-                    ),
-                    (
-                        "windows-cjk-semibold",
-                        "msyhbd.ttc",
-                        egui::FontFamily::Name("snowrc-semibold".into()),
-                    ),
-                ] {
-                    if let Ok(bytes) = fs::read(folder.join(filename)) {
-                        fonts
-                            .font_data
-                            .insert(key.into(), Arc::new(egui::FontData::from_owned(bytes)));
-                        fonts.families.entry(family).or_default().push(key.into());
-                    }
-                }
-                for family in [
-                    egui::FontFamily::Proportional,
-                    egui::FontFamily::Name("snowrc-semibold".into()),
-                ] {
-                    if let Some(names) = fonts.families.get_mut(&family) {
-                        names.sort_by_key(|name| !name.starts_with("windows"));
-                    }
-                }
-            }
-            let fallback = fonts.families[&egui::FontFamily::Proportional].clone();
-            fonts
-                .families
-                .entry(egui::FontFamily::Name("snowrc-semibold".into()))
-                .or_default()
-                .extend(fallback);
-            context.egui_ctx.set_fonts(fonts);
-            design::setup(&context.egui_ctx);
+            configure_context(&context.egui_ctx);
             Ok(Box::new(Desktop::new(runtime)))
         }),
     )

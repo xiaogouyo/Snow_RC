@@ -35,6 +35,9 @@ const PROBE: &str = "snowrc-latency-v1";
 mod desktop;
 
 #[cfg(all(windows, feature = "desktop"))]
+#[path = "snowrc/camera.rs"]
+mod camera;
+#[cfg(all(windows, feature = "desktop"))]
 #[path = "snowrc/remote.rs"]
 mod remote;
 
@@ -355,7 +358,13 @@ async fn probe(backend: &Backend, id: &str, peer: &RTCPeerConnection) -> Result<
 }
 
 async fn connect(backend: &Backend, target: String, unattended: bool) -> Result<(f64, f64)> {
-    let session: Session = backend.call(Request::Begin { target, unattended }).await?;
+    let session: Session = backend
+        .call(Request::Begin {
+            target,
+            unattended,
+            camera: false,
+        })
+        .await?;
     let id = session.id;
     println!("Waiting for the other device...");
     let result = async {
@@ -467,13 +476,29 @@ async fn cli(args: Args) -> Result<()> {
         #[cfg(all(windows, feature = "desktop"))]
         Command::Desktop => unreachable!(),
         Command::Register { email } => {
+            let response = backend
+                .http
+                .post(backend.url.join("/v1/auth/email-code")?)
+                .timeout(Duration::from_secs(15))
+                .json(&serde_json::json!({"email":email,"purpose":"register"}))
+                .send()
+                .await?;
+            ensure!(
+                response.status().is_success(),
+                "无法发送注册验证码，请检查服务端邮件配置"
+            );
+            println!("Verification code sent to your email.");
             let password = rpassword::prompt_password("Password (at least 12 bytes): ")?;
             ensure!(
                 password == rpassword::prompt_password("Repeat password: ")?,
                 "passwords do not match"
             );
             backend
-                .change(Request::Register { email, password })
+                .change(Request::Register {
+                    email,
+                    password,
+                    code: rpassword::prompt_password("Email verification code: ")?,
+                })
                 .await?;
             println!("Account created.");
         }

@@ -125,6 +125,7 @@ impl Api {
             Request::Register {
                 email: email.into(),
                 password: "test-password-2026".into(),
+                code: "123456".into(),
             },
             StatusCode::OK,
         )
@@ -247,7 +248,11 @@ async fn same_account_authorization_and_data_channel() -> Result<()> {
     let _server = Process(
         Command::new(env!("CARGO_BIN_EXE_snowrc-server"))
             .env("SNOWRC_LISTEN", &address)
-            .env("SNOWRC_DB", ":memory:")
+            .env("SNOWRC_DB", folder.0.join("server.sqlite3"))
+            .env_remove("SNOWRC_QQ_APP_ID")
+            .env_remove("SNOWRC_QQ_APP_KEY")
+            .env_remove("SNOWRC_MAIL_API_KEY")
+            .env_remove("SNOWRC_MAIL_FROM")
             .env("SNOWRC_TURN_SECRET", TURN_SECRET)
             .env("SNOWRC_TURN_URLS", turn_url)
             .env_remove("SNOWRC_STUN_URL")
@@ -265,6 +270,27 @@ async fn same_account_authorization_and_data_channel() -> Result<()> {
         }
     })
     .await?;
+    // Seed real one-time verification challenges directly in the isolated fixture DB.
+    // Production registration still requires the code; there is no test bypass flag.
+    {
+        use sha2::{Digest, Sha256};
+        let db = rusqlite::Connection::open(folder.0.join("server.sqlite3"))?;
+        let expires = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs() as i64
+            + 600;
+        for email in ["owner@example.test", "other@example.test"] {
+            db.execute(
+                "INSERT INTO email_codes VALUES (?, 'register', ?, ?, 'fixture-salt', ?, 0)",
+                rusqlite::params![
+                    email,
+                    Vec::<u8>::new(),
+                    Sha256::digest(b"fixture-salt:123456").to_vec(),
+                    expires
+                ],
+            )?;
+        }
+    }
     api.register("owner@example.test").await?;
     api.register("other@example.test").await?;
     let caller = api.login("owner@example.test", "Caller", &source).await?;
@@ -303,6 +329,7 @@ async fn same_account_authorization_and_data_channel() -> Result<()> {
             Request::Register {
                 email: "blocked@example.test".into(),
                 password: "test-password-2026".into(),
+                code: String::new(),
             },
             StatusCode::FORBIDDEN,
         )
@@ -319,6 +346,7 @@ async fn same_account_authorization_and_data_channel() -> Result<()> {
         Request::Begin {
             target: host.device.clone(),
             unattended: false,
+            camera: false,
         },
         StatusCode::FORBIDDEN,
     )
@@ -328,6 +356,7 @@ async fn same_account_authorization_and_data_channel() -> Result<()> {
         Request::Begin {
             target: host.device.clone(),
             unattended: true,
+            camera: false,
         },
         StatusCode::FORBIDDEN,
     )
@@ -338,6 +367,7 @@ async fn same_account_authorization_and_data_channel() -> Result<()> {
             Request::Begin {
                 target: host.device.clone(),
                 unattended: false,
+                camera: false,
             },
             StatusCode::OK,
         )
@@ -408,6 +438,7 @@ async fn same_account_authorization_and_data_channel() -> Result<()> {
             Request::Begin {
                 target: host.device.clone(),
                 unattended: true,
+                camera: false,
             },
             StatusCode::OK,
         )
@@ -499,6 +530,7 @@ async fn verify_guest_flow(api: &Api) -> Result<()> {
         Some(&receiver),
         Request::JoinCode {
             code: grant.code.clone(),
+            camera: false,
         },
         StatusCode::FORBIDDEN,
     )
@@ -517,17 +549,24 @@ async fn verify_guest_flow(api: &Api) -> Result<()> {
             Some(&caller),
             Request::JoinCode {
                 code: grant.code.clone(),
+                camera: true,
             },
             StatusCode::OK,
         )
         .await?,
     )?;
     ensure!(
-        joined.status == Status::Pending && !joined.unattended && joined.target == receiver.device
+        joined.status == Status::Pending
+            && joined.camera
+            && !joined.unattended
+            && joined.target == receiver.device
     );
     api.expect(
         Some(&caller),
-        Request::JoinCode { code: grant.code },
+        Request::JoinCode {
+            code: grant.code,
+            camera: false,
+        },
         StatusCode::FORBIDDEN,
     )
     .await?;
@@ -584,6 +623,7 @@ async fn verify_guest_flow(api: &Api) -> Result<()> {
         Some(&caller),
         Request::JoinCode {
             code: cancelled.code,
+            camera: false,
         },
         StatusCode::FORBIDDEN,
     )

@@ -1,0 +1,35 @@
+# Imported inside the existing rc.snoweven.com site. Existing RPC/admin routes stay intact.
+@snowrc_accounts path /v1/auth/* /auth/qq/* /health
+handle @snowrc_accounts {
+    request_body {
+        max_size 8KB
+    }
+    reverse_proxy 127.0.0.1:8380 {
+        header_up X-SnowRC-Client-IP {remote_host}
+    }
+}
+
+@snowrc_website path / /index.html /account /account/ /privacy /terms /assets/* /downloads/*
+handle @snowrc_website {
+    root * /var/www/snowrc/current
+    @snowrc_account_page path /account /account/
+    rewrite @snowrc_account_page /account.html
+    @snowrc_privacy_page path /privacy
+    rewrite @snowrc_privacy_page /privacy.html
+    @snowrc_terms_page path /terms
+    rewrite @snowrc_terms_page /terms.html
+    header {
+        X-Content-Type-Options nosniff
+        Referrer-Policy no-referrer
+        X-Frame-Options DENY
+        Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+        Permissions-Policy "camera=(), microphone=(), geolocation=()"
+    }
+    @snowrc_assets path /assets/*
+    header @snowrc_assets Cache-Control "public, max-age=3600"
+    @snowrc_pages path / /index.html /account.html /privacy.html /terms.html
+    header @snowrc_pages Cache-Control no-cache
+    @snowrc_download path /downloads/SnowRC-windows-x64.exe
+    header @snowrc_download Content-Disposition "attachment; filename=SnowRC.exe"
+    file_server
+}

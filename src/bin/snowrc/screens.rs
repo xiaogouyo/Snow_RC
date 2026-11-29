@@ -36,11 +36,18 @@ fn input(
     hint: &str,
     secret: bool,
 ) -> egui::Response {
-    let widget_id = ui.make_persistent_id(id);
+    // Account fields retain focus when the modal changes height or shows async notices.
+    let widget_id = if id.starts_with("account_") {
+        egui::Id::new(("snowrc_account_input", id))
+    } else {
+        ui.make_persistent_id(id)
+    };
     ui.put(
         rect,
         egui::TextEdit::singleline(value)
             .id(widget_id)
+            .desired_width(rect.width())
+            .clip_text(true)
             .hint_text(RichText::new(hint).color(MUTED))
             .font(egui::FontId::proportional(14.0))
             .password(secret)
@@ -148,7 +155,7 @@ impl Desktop {
                 icon(ui, avatar.shrink(7.0), Icon::User, MUTED);
                 let signed_in = self.backend.is_some() && !self.guest;
                 let name = if signed_in {
-                    compact(self.email.split('@').next().unwrap_or(&self.email), 11)
+                    if self.email.starts_with("qq:") { "QQ 用户".into() } else { compact(self.email.split('@').next().unwrap_or(&self.email), 11) }
                 } else {
                     "未登录".into()
                 };
@@ -211,27 +218,26 @@ impl Desktop {
                         self.open_page(page);
                     }
                 }
-                let connected = self.backend.is_some() && !self.error;
-                let busy = self.auth.is_some();
+                let status_color = match self.service.state {
+                    service_status::State::Connected | service_status::State::Reachable => GOOD,
+                    service_status::State::Checking => ACCENT,
+                    service_status::State::Failed => Color32::from_rgb(196, 65, 65),
+                };
                 ui.painter().circle_filled(
                     o + egui::vec2(31.0, rect.height() - 43.0),
                     3.0,
-                    if connected { GOOD } else { MUTED },
+                    status_color,
                 );
                 text(
                     ui,
                     o + egui::vec2(46.0, rect.height() - 52.0),
-                    if connected {
-                        "服务就绪"
-                    } else if busy {
-                        "正在连接"
-                    } else {
-                        "尚未连接"
-                    },
+                    self.service.label(),
                     12.0,
                     MUTED,
                     false,
                 );
+                ui.interact(at(o, 20.0, rect.height() - 58.0, rect.width() - 30.0, 30.0), ui.id().with("service_status"), egui::Sense::hover())
+                    .on_hover_text(format!("客户端 ↔ P2P 协调服务器\n{}\n此状态表示协调服务连通性，不代表与远端设备已建立连接。", self.service.detail));
             });
     }
 
@@ -643,30 +649,46 @@ impl Desktop {
                 }
             }
         }
-        ui.painter().circle_stroke(
-            o + egui::vec2(9.0, 427.0),
-            8.0,
-            egui::Stroke::new(1.5_f32, ACCENT),
-        );
-        ui.painter()
-            .circle_filled(o + egui::vec2(9.0, 427.0), 4.5, ACCENT);
+        for (camera, label, x) in [(false, "远程桌面", 0.0), (true, "设备摄像头", 126.0)] {
+            let row = at(o, x, 414.0, 120.0, 28.0);
+            if ui
+                .interact(
+                    row,
+                    ui.id().with(("connection_mode", camera)),
+                    egui::Sense::click(),
+                )
+                .clicked()
+                && self.activity.is_none()
+            {
+                self.outgoing_camera = camera;
+            }
+            ui.painter().circle_stroke(
+                row.min + egui::vec2(8.0, 12.0),
+                7.0,
+                egui::Stroke::new(
+                    1.5_f32,
+                    if self.outgoing_camera == camera {
+                        ACCENT
+                    } else {
+                        MUTED
+                    },
+                ),
+            );
+            if self.outgoing_camera == camera {
+                ui.painter()
+                    .circle_filled(row.min + egui::vec2(8.0, 12.0), 3.5, ACCENT);
+            }
+            text(ui, row.min + egui::vec2(24.0, 2.0), label, 13.0, INK, false);
+        }
         text(
             ui,
-            o + egui::vec2(30.0, 417.0),
-            "远程桌面",
-            14.0,
-            INK,
-            false,
-        );
-        text(
-            ui,
-            o + egui::vec2(112.0, 417.0),
-            if account.is_some() {
-                "同账号设备可直接选择连接"
+            o + egui::vec2(0.0, 450.0),
+            if self.outgoing_camera {
+                "对方确认后打开摄像头 · 最高原生画质 · 不含声音"
             } else {
-                "免登录即可使用"
+                "临时协助无需登录，对方确认后开始连接。"
             },
-            13.0,
+            11.0,
             MUTED,
             false,
         );
@@ -914,7 +936,21 @@ impl Desktop {
             )
             .clicked()
             {
-                connect = Some(device.id.clone());
+                connect = Some((device.id.clone(), false));
+            }
+            if !is_own
+                && device.online
+                && self.activity.is_none()
+                && link(
+                    ui,
+                    &format!("device_camera_{}", device.id),
+                    at(o, w - 145.0, y + 47.0, 76.0, 18.0),
+                    "摄像头",
+                    11.0,
+                )
+                .clicked()
+            {
+                connect = Some((device.id.clone(), true));
             }
             if icon_button(
                 ui,
@@ -942,7 +978,8 @@ impl Desktop {
             false,
         );
         ui.expand_to_include_rect(at(o, 0.0, footer_y, 1.0, 30.0));
-        if let Some(target) = connect {
+        if let Some((target, camera)) = connect {
+            self.outgoing_camera = camera;
             self.connection(backend.clone(), None, target, None);
         }
         if let Some(id) = details {
@@ -952,14 +989,7 @@ impl Desktop {
 
     pub(super) fn reference_settings(&mut self, ui: &mut egui::Ui) {
         let (area, _) = ui.allocate_exact_size(
-            egui::vec2(
-                ui.available_width(),
-                if self.update_download.is_some() || self.prepared_update.is_some() {
-                    755.0
-                } else {
-                    645.0
-                },
-            ),
+            egui::vec2(ui.available_width(), self.settings_footer_y() + 40.0),
             egui::Sense::hover(),
         );
         let o = area.min;
@@ -1092,7 +1122,13 @@ impl Desktop {
             if self.backend.is_some()
                 && button(
                     ui,
-                    at(o, 0.0, 365.0, 126.0, 36.0),
+                    at(
+                        o,
+                        0.0,
+                        (self.settings_footer_y() - 65.0).max(365.0),
+                        126.0,
+                        36.0,
+                    ),
                     self.activity.is_none() && self.issuing.is_none(),
                     if self.guest {
                         "退出访客模式"
@@ -1105,27 +1141,31 @@ impl Desktop {
                 self.leave_account();
             }
         }
+        if self.settings_about
+            && self.backend.is_some()
+            && !self.guest
+            && link(
+                ui,
+                "bind_qq_email",
+                at(o, 145.0, self.settings_footer_y() - 57.0, 150.0, 24.0),
+                "绑定 QQ / 邮箱",
+                13.0,
+            )
+            .clicked()
+        {
+            self.account_form = Some(AccountForm::Login);
+            self.start_qq();
+        }
         text(
             ui,
-            o + egui::vec2(
-                0.0,
-                if self.update_download.is_some() || self.prepared_update.is_some() {
-                    715.0
-                } else {
-                    614.0
-                },
-            ),
+            o + egui::vec2(0.0, self.settings_footer_y()),
             "更轻盈的连接体验。",
             11.0,
             MUTED,
             false,
         );
         if self.developer.unlocked {
-            let network_y = if self.update_download.is_some() || self.prepared_update.is_some() {
-                780.0
-            } else {
-                666.0
-            };
+            let network_y = self.settings_footer_y() + 60.0;
             ui.scope_builder(
                 egui::UiBuilder::new().max_rect(at(o, 0.0, network_y, w, 300.0)),
                 |ui| self.reference_developer(ui),
@@ -1240,100 +1280,14 @@ impl Desktop {
                     .spawn(updater::download(available, self.update_progress.clone())),
             );
             self.update_notice = "正在下载更新…".into();
-            self.mirror_panel = true;
+            self.mirror_panel = false;
         }
-        if self.update_download.is_some() {
-            use std::sync::atomic::Ordering;
-            let total = self.update_progress.total.load(Ordering::Relaxed);
-            let received = self.update_progress.received.load(Ordering::Relaxed);
-            let ratio = if total > 0 {
-                received as f32 / total as f32
-            } else {
-                0.0
-            };
-            let scan = self
-                .update_progress
-                .scan
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let scanning = scan.scanning;
-            let done = scan
-                .nodes
-                .iter()
-                .filter(|n| !matches!(n.status.as_str(), "等待检测" | "检测中"))
-                .count();
-            drop(scan);
-            let progress_rect = at(o, 0.0, y + 151.0, w - 80.0, 24.0);
-            ui.put(
-                progress_rect,
-                egui::ProgressBar::new(if scanning {
-                    done as f32 / update_mirrors::HOSTS.len() as f32
-                } else {
-                    ratio
-                })
-                .text(if scanning {
-                    format!("正在扫描镜像 {done}/{}", update_mirrors::HOSTS.len())
-                } else {
-                    format!(
-                        "{:.1} / {:.1} MB",
-                        received as f64 / 1048576.0,
-                        total as f64 / 1048576.0
-                    )
-                }),
-            );
-            if link(
-                ui,
-                "cancel_update",
-                at(o, w - 55.0, y + 153.0, 55.0, 20.0),
-                "取消下载",
-                12.0,
-            )
-            .clicked()
-            {
-                self.update_progress.cancel.store(true, Ordering::Relaxed);
-            }
-        }
-        let (mirror_count, source) = {
-            let scan = self
-                .update_progress
-                .scan
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            (scan.nodes.len(), scan.source.clone())
-        };
-        if mirror_count > 0 {
-            text(
-                ui,
-                o + egui::vec2(0.0, y + 185.0),
-                &format!(
-                    "下载源：{}",
-                    if source.is_empty() {
-                        "正在检测"
-                    } else {
-                        &source
-                    }
-                ),
-                11.0,
-                MUTED,
-                false,
-            );
-            if link(
-                ui,
-                "mirror_details",
-                at(o, w - 120.0, y + 184.0, 120.0, 20.0),
-                "查看镜像检测",
-                12.0,
-            )
-            .clicked()
-            {
-                self.mirror_panel = true;
-            }
-        }
+        self.reference_update_panel(ui, o, w, y + 150.0);
         if self.prepared_update.is_some()
             && link(
                 ui,
                 "install_update",
-                at(o, w - 150.0, y + 151.0, 150.0, 24.0),
+                at(o, w - 170.0, y + 165.0, 150.0, 24.0),
                 "立即重启并更新",
                 14.0,
             )
@@ -1350,11 +1304,39 @@ impl Desktop {
         }
     }
 
-    pub(super) fn reference_mirrors(&mut self, ctx: &egui::Context) {
-        if !self.mirror_panel {
+    fn update_panel_height(&self) -> f32 {
+        let scan = self
+            .update_progress
+            .scan
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if self.update_download.is_none() && self.prepared_update.is_none() && scan.nodes.is_empty()
+        {
+            return 0.0;
+        }
+        190.0
+            + if self.mirror_panel {
+                32.0 + scan.nodes.len() as f32 * 28.0
+            } else {
+                0.0
+            }
+    }
+
+    fn settings_footer_y(&self) -> f32 {
+        let panel_height = self.update_panel_height();
+        if panel_height == 0.0 {
+            return 614.0;
+        }
+        let about_y = if self.settings_about { 183.0 } else { 460.0 };
+        (about_y + 150.0 + panel_height + 110.0).max(614.0)
+    }
+
+    fn reference_update_panel(&mut self, ui: &mut egui::Ui, o: egui::Pos2, w: f32, y: f32) {
+        use std::sync::atomic::Ordering;
+        if self.update_panel_height() == 0.0 {
             return;
         }
-        let (nodes, source, scanning) = {
+        let (mut nodes, source, scanning) = {
             let scan = self
                 .update_progress
                 .scan
@@ -1362,56 +1344,226 @@ impl Desktop {
                 .unwrap_or_else(|e| e.into_inner());
             (scan.nodes.clone(), scan.source.clone(), scan.scanning)
         };
-        let mut open = true;
-        egui::Window::new("更新镜像检测")
-            .open(&mut open)
-            .resizable(true)
-            .default_width(600.0)
-            .default_height(450.0)
-            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-            .show(ctx, |ui| {
-                let done = nodes
-                    .iter()
-                    .filter(|n| !matches!(n.status.as_str(), "等待检测" | "检测中"))
-                    .count();
-                ui.label(format!(
-                    "{done}/{} 已检测 · 8 路并发 · 每站最多 5 秒",
-                    nodes.len()
-                ));
-                ui.label(if scanning {
-                    "正在检测当前更新包，按响应延迟选择下载源。".into()
+        // Available nodes lead in latency order; failures stay visible below them.
+        nodes.sort_by_key(|n| {
+            (
+                if n.status == "可用" {
+                    0
+                } else if matches!(n.status.as_str(), "检测中" | "等待检测") {
+                    1
                 } else {
-                    format!("当前下载源：{source}")
-                });
-                ui.label(
-                    RichText::new("镜像文件必须通过 GitHub 官方 SHA256 校验，失败自动切换。")
-                        .color(MUTED),
+                    2
+                },
+                n.latency.unwrap_or(u64::MAX),
+            )
+        });
+        let available = nodes.iter().filter(|n| n.status == "可用").count();
+        let done = nodes
+            .iter()
+            .filter(|n| !matches!(n.status.as_str(), "等待检测" | "检测中"))
+            .count();
+        let active = self.update_download.is_some();
+        let ready = self.prepared_update.is_some();
+        let disclosure = at(o, 16.0, y + 124.0, w - 32.0, 26.0);
+        if ui
+            .interact(
+                disclosure,
+                ui.id().with("mirror_details"),
+                egui::Sense::click(),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked()
+        {
+            self.mirror_panel = !self.mirror_panel;
+        }
+        let height = self.update_panel_height();
+        let panel = at(o, 0.0, y, w, height);
+        ui.painter()
+            .rect_filled(panel, 10.0, TINT.gamma_multiply(0.5));
+        let p = panel.min + egui::vec2(16.0, 16.0);
+        let inner = (w - 32.0).max(1.0);
+        text(
+            ui,
+            p,
+            if ready {
+                "更新已准备就绪"
+            } else if scanning && active {
+                "正在选择合适的下载源"
+            } else if active {
+                "正在下载更新"
+            } else {
+                "本次更新检测记录"
+            },
+            15.0,
+            INK,
+            true,
+        );
+        if active
+            && link(
+                ui,
+                "cancel_update",
+                at(p, inner - 72.0, 2.0, 72.0, 20.0),
+                "取消更新",
+                12.0,
+            )
+            .clicked()
+        {
+            self.update_progress.cancel.store(true, Ordering::Relaxed);
+        }
+        let received = self.update_progress.received.load(Ordering::Relaxed);
+        let total = self.update_progress.total.load(Ordering::Relaxed);
+        let ratio = if scanning && active {
+            done as f32 / nodes.len().max(1) as f32
+        } else if ready {
+            1.0
+        } else {
+            received as f32 / total.max(1) as f32
+        };
+        let track = at(p, 0.0, 38.0, inner, 6.0);
+        ui.painter().rect_filled(track, 3.0, LINE);
+        if ratio > 0.0 {
+            ui.painter().rect_filled(
+                egui::Rect::from_min_size(
+                    track.min,
+                    egui::vec2(inner * ratio.clamp(0.0, 1.0), 6.0),
+                ),
+                3.0,
+                ACCENT,
+            );
+        }
+        let summary = if ready {
+            "文件校验通过，可重启完成更新。".into()
+        } else if scanning && active {
+            format!("正在检测可用节点 · {done} / {}", nodes.len())
+        } else if active {
+            format!(
+                "{:.1} / {:.1} MB",
+                received as f64 / 1048576.0,
+                total as f64 / 1048576.0
+            )
+        } else {
+            format!("已检测 {done} 个节点 · {available} 个可用")
+        };
+        text(ui, p + egui::vec2(0.0, 51.0), &summary, 12.0, MUTED, false);
+        text(ui, p + egui::vec2(0.0, 80.0), "下载源", 12.0, INK, false);
+        text(
+            ui,
+            p + egui::vec2(70.0, 80.0),
+            &compact(
+                if source.is_empty() {
+                    "自动选择"
+                } else {
+                    &source
+                },
+                45,
+            ),
+            12.0,
+            MUTED,
+            false,
+        );
+        text(
+            ui,
+            p + egui::vec2(0.0, 108.0),
+            if self.mirror_panel {
+                "⌄  收起节点检测详情"
+            } else {
+                "›  展开节点检测详情"
+            },
+            12.0,
+            ACCENT,
+            false,
+        );
+        text(
+            ui,
+            p + egui::vec2((inner - 140.0).max(200.0), 109.0),
+            &format!("已找到 {available} 个可用节点"),
+            11.0,
+            MUTED,
+            false,
+        );
+        if self.mirror_panel {
+            let table = p + egui::vec2(0.0, 141.0);
+            ui.painter()
+                .rect_filled(at(table, 0.0, 0.0, inner, 26.0), 5.0, SIDEBAR);
+            for (x, label) in [
+                (10.0, "下载源"),
+                (inner * 0.53, "状态"),
+                (inner * 0.81, "响应时间"),
+            ] {
+                text(ui, table + egui::vec2(x, 6.0), label, 11.0, MUTED, false);
+            }
+            let best = nodes
+                .iter()
+                .find(|n| n.status == "可用")
+                .map(|n| n.host.as_str());
+            for (index, node) in nodes.iter().enumerate() {
+                let row = table + egui::vec2(0.0, 32.0 + index as f32 * 28.0);
+                let host = if Some(node.host.as_str()) == best {
+                    format!("{} · 推荐", node.host)
+                } else {
+                    node.host.clone()
+                };
+                text(
+                    ui,
+                    row + egui::vec2(10.0, 0.0),
+                    &compact(&host, 29),
+                    12.0,
+                    INK,
+                    false,
                 );
-                ui.separator();
-                egui::ScrollArea::vertical()
-                    .max_height(360.0)
-                    .show(ui, |ui| {
-                        egui::Grid::new("mirror_results")
-                            .striped(true)
-                            .min_col_width(150.0)
-                            .show(ui, |ui| {
-                                ui.strong("镜像站");
-                                ui.strong("状态");
-                                ui.strong("响应延迟");
-                                ui.end_row();
-                                for node in nodes {
-                                    ui.label(node.host);
-                                    ui.label(node.status);
-                                    ui.label(
-                                        node.latency
-                                            .map_or_else(|| "—".into(), |ms| format!("{ms} ms")),
-                                    );
-                                    ui.end_row();
-                                }
-                            });
-                    });
-            });
-        self.mirror_panel = open;
+                let color = if node.status == "可用" { GOOD } else { MUTED };
+                ui.painter()
+                    .circle_filled(row + egui::vec2(inner * 0.53 + 3.0, 8.0), 3.0, color);
+                let status = if matches!(
+                    node.status.as_str(),
+                    "可用" | "检测中" | "等待检测" | "超时"
+                ) {
+                    &node.status
+                } else {
+                    "不可用"
+                };
+                let response = ui.interact(
+                    at(row, inner * 0.53, 0.0, inner * 0.27, 23.0),
+                    ui.id().with(("mirror_status", &node.host)),
+                    egui::Sense::hover(),
+                );
+                response.on_hover_text(&node.status);
+                text(
+                    ui,
+                    row + egui::vec2(inner * 0.53 + 15.0, 0.0),
+                    status,
+                    12.0,
+                    color,
+                    false,
+                );
+                text(
+                    ui,
+                    row + egui::vec2(inner * 0.81, 0.0),
+                    &node
+                        .latency
+                        .map_or_else(|| "—".into(), |ms| format!("{ms} ms")),
+                    12.0,
+                    MUTED,
+                    false,
+                );
+            }
+        }
+        // Both details and the integrity note use the updated height on the click frame.
+        icon(
+            ui,
+            at(o, 16.0, y + height - 29.0, 16.0, 16.0),
+            Icon::Shield,
+            MUTED,
+        );
+        text(
+            ui,
+            o + egui::vec2(40.0, y + height - 28.0),
+            "下载完成后自动校验文件完整性",
+            11.0,
+            MUTED,
+            false,
+        );
+        ui.expand_to_include_rect(panel);
     }
 
     fn reference_developer(&mut self, ui: &mut egui::Ui) {
@@ -1456,9 +1608,10 @@ impl Desktop {
             self.modal_started = Instant::now();
             self.modal_visible = true;
         }
-        let register = form == AccountForm::Register;
+        let binding = form == AccountForm::BindQQ;
+        let register = form != AccountForm::Login;
         let progress = design::entrance(ctx, self.modal_started, self.reduce_motion);
-        let height = if register { 480.0 } else { 452.0 };
+        let height = if register { 566.0 } else { 560.0 };
         let id = egui::Id::new("snowrc_account");
         let modal = egui::Modal::new(id)
             .area(egui::Modal::default_area(id).anchor(
@@ -1507,7 +1660,9 @@ impl Desktop {
                 text(
                     ui,
                     o + egui::vec2(0.0, 43.0),
-                    if register {
+                    if binding {
+                        "绑定邮箱"
+                    } else if register {
                         "创建 SnowRC 账号"
                     } else {
                         "登录 SnowRC"
@@ -1519,7 +1674,9 @@ impl Desktop {
                 text(
                     ui,
                     o + egui::vec2(0.0, 80.0),
-                    if register {
+                    if binding {
+                        "绑定后，QQ 与邮箱登录使用同一账号"
+                    } else if register {
                         "一个账号，连接你的所有设备"
                     } else {
                         "登录后，即可连接同账号设备"
@@ -1554,7 +1711,9 @@ impl Desktop {
                     at(password.min, 46.0, 5.0, w - 89.0, 30.0),
                     "account_password",
                     &mut self.password,
-                    if register {
+                    if binding {
+                        "新邮箱可留空；已有账号填原密码"
+                    } else if register {
                         "设置登录密码"
                     } else {
                         "请输入密码"
@@ -1586,32 +1745,126 @@ impl Desktop {
                     text(
                         ui,
                         o + egui::vec2(0.0, 278.0),
-                        "至少 12 个字符",
+                        if binding {
+                            "可选；绑定已有邮箱需填写原账号密码"
+                        } else {
+                            "至少 12 个字符"
+                        },
                         11.0,
                         MUTED,
                         false,
                     );
                 }
-                let submit_y = if register { 318.0 } else { 296.0 };
+                if register {
+                    let verification = at(o, 0.0, 306.0, w - 112.0, 40.0);
+                    input_outline(ui, verification, false);
+                    input(
+                        ui,
+                        verification.shrink2(egui::vec2(12.0, 5.0)),
+                        "account_verification",
+                        &mut self.account.code,
+                        "6 位邮箱验证码",
+                        false,
+                    );
+                    let remaining = self
+                        .account
+                        .send_after
+                        .map_or(0, |v| v.saturating_duration_since(Instant::now()).as_secs());
+                    let sending = self.account.sending.is_some();
+                    if button(
+                        ui,
+                        at(o, w - 102.0, 306.0, 102.0, 40.0),
+                        !sending && remaining == 0 && self.email.contains('@'),
+                        &if sending {
+                            "发送中…".into()
+                        } else if remaining > 0 {
+                            format!("{remaining} 秒后重试")
+                        } else {
+                            "发送验证码".into()
+                        },
+                    )
+                    .clicked()
+                    {
+                        self.request_email_code();
+                    }
+                }
+                if !self.status.is_empty() {
+                    text(
+                        ui,
+                        o + egui::vec2(0.0, if register { 355.0 } else { 282.0 }),
+                        &compact(&self.status, 35),
+                        11.0,
+                        if self.error {
+                            Color32::from_rgb(196, 65, 65)
+                        } else {
+                            MUTED
+                        },
+                        false,
+                    );
+                }
+                let submit_y = if register { 382.0 } else { 320.0 };
                 let ready = self.auth.is_none()
                     && !self.email.trim().is_empty()
-                    && !self.password.is_empty();
+                    && (binding || !self.password.is_empty())
+                    && (!register
+                        || (self.account.code.len() == 6
+                            && self.account.code.bytes().all(|c| c.is_ascii_digit())));
                 let submit = button(
                     ui,
                     at(o, 0.0, submit_y, w, 40.0),
                     ready,
-                    if register { "注册账号" } else { "登录" },
+                    if binding {
+                        "绑定并登录"
+                    } else if register {
+                        "注册账号"
+                    } else {
+                        "登录"
+                    },
                 );
                 let enter = (email.lost_focus() || secret.lost_focus())
                     && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if ready && (submit.clicked() || enter) {
-                    if register && self.password.chars().count() < 12 {
+                    if register
+                        && (!binding || !self.password.is_empty())
+                        && self.password.chars().count() < 12
+                    {
                         self.message("密码至少需要 12 个字符。", true);
+                    } else if binding {
+                        self.bind_qq();
                     } else {
                         self.authenticate(register);
                     }
                 }
-                let prompt_y = submit_y + 58.0;
+                if !register {
+                    let qq_busy = self.account.starting.is_some() || self.account.ticket.is_some();
+                    if button(
+                        ui,
+                        at(o, 0.0, submit_y + 50.0, w, 34.0),
+                        self.auth.is_none() && !qq_busy,
+                        if qq_busy {
+                            "等待 QQ 授权…"
+                        } else {
+                            "QQ 账号登录"
+                        },
+                    )
+                    .clicked()
+                    {
+                        self.start_qq();
+                    }
+                    if qq_busy
+                        && link(
+                            ui,
+                            "cancel_qq",
+                            at(o, w - 72.0, submit_y + 88.0, 72.0, 18.0),
+                            "取消授权",
+                            12.0,
+                        )
+                        .clicked()
+                    {
+                        self.cancel_qq();
+                    }
+                }
+                let prompt_y = submit_y + if register { 58.0 } else { 100.0 };
                 text(
                     ui,
                     o + egui::vec2(94.0 - 24.0, prompt_y),
@@ -1638,6 +1891,7 @@ impl Desktop {
                 .clicked()
                     && self.auth.is_none()
                 {
+                    self.cancel_qq();
                     self.account_form = Some(if register {
                         AccountForm::Login
                     } else {
@@ -1651,22 +1905,32 @@ impl Desktop {
                     ui,
                     "continue_guest",
                     at(o, 116.0, prompt_y + 35.0, 105.0, 18.0),
-                    "继续免登录使用",
+                    if binding {
+                        "暂不绑定，QQ 登录"
+                    } else {
+                        "继续免登录使用"
+                    },
                     12.0,
                 )
                 .clicked()
                     && self.auth.is_none()
                 {
-                    close = true;
-                    self.page = Page::Assist;
+                    if binding {
+                        self.skip_qq_binding();
+                    } else {
+                        close = true;
+                        self.page = Page::Assist;
+                    }
                 }
                 if close {
+                    self.cancel_qq();
                     self.account_form = None;
                     self.password.clear();
                     self.show_password = false;
                 }
             });
         if modal.should_close() && self.auth.is_none() {
+            self.cancel_qq();
             self.account_form = None;
             self.password.clear();
             self.show_password = false;
@@ -1734,6 +1998,108 @@ impl Desktop {
 #[cfg(test)]
 mod paste_ui_tests {
     use super::*;
+    #[test]
+    fn email_typing_keeps_qq_domain_across_modal_layout_changes() {
+        let context = egui::Context::default();
+        configure_context(&context);
+        let mut email = String::new();
+        // Typed characters, not a single paste: includes repeated q and the period.
+        for (index, character) in "123456789@qq.com".chars().enumerate() {
+            let _ = context.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(600.0, 600.0),
+                    )),
+                    events: vec![egui::Event::Text(character.to_string())],
+                    ..Default::default()
+                },
+                |ctx| {
+                    ctx.memory_mut(|memory| {
+                        memory
+                            .request_focus(egui::Id::new(("snowrc_account_input", "account_email")))
+                    });
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        // A changed layout must not create a different TextEdit identity.
+                        for _ in 0..index % 3 {
+                            ui.label("async notice");
+                        }
+                        input(
+                            ui,
+                            egui::Rect::from_min_size(
+                                egui::pos2(20.0, 100.0),
+                                egui::vec2(180.0, 30.0),
+                            ),
+                            "account_email",
+                            &mut email,
+                            "请输入邮箱",
+                            false,
+                        );
+                    });
+                },
+            );
+        }
+        assert_eq!(email, "123456789@qq.com");
+    }
+
+    #[test]
+    fn mirror_details_expand_inline_without_creating_another_viewport() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let mut desktop = Desktop::new(runtime.handle().clone());
+        desktop.settings_about = true;
+        desktop.update_progress.scan.lock().unwrap().nodes = vec![
+            update_mirrors::Node {
+                host: "fast.example".into(),
+                status: "可用".into(),
+                latency: Some(120),
+            },
+            update_mirrors::Node {
+                host: "slow.example".into(),
+                status: "超时".into(),
+                latency: None,
+            },
+        ];
+        let context = egui::Context::default();
+        configure_context(&context);
+        let collapsed = desktop.update_panel_height();
+        // Native pointer press/release exercises the real disclosure hit target.
+        for (frame, pressed) in [None, Some(true), Some(false)].into_iter().enumerate() {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 900.0),
+                )),
+                time: Some(frame as f64 / 30.0),
+                ..Default::default()
+            };
+            if let Some(pressed) = pressed {
+                let pos = egui::pos2(80.0, 140.0);
+                raw.events.push(egui::Event::PointerMoved(pos));
+                raw.events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let output = context.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    desktop.reference_update_panel(ui, egui::pos2(8.0, 8.0), 650.0, 0.0);
+                });
+            });
+            assert_eq!(
+                output.viewport_output.len(),
+                1,
+                "Mirror detection must stay in the root page"
+            );
+        }
+        assert!(desktop.mirror_panel);
+        assert!(desktop.update_panel_height() > collapsed + 56.0);
+        assert!(desktop.settings_footer_y() > 183.0 + 150.0 + desktop.update_panel_height());
+        desktop.mirror_panel = false;
+        assert_eq!(desktop.update_panel_height(), collapsed);
+    }
+
     #[test]
     fn invitation_paste_fills_both_fields_before_text_edit_consumes_it() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
