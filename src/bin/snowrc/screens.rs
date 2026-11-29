@@ -373,12 +373,24 @@ impl Desktop {
         );
         let split = (width * 0.39).max(260.0);
         let copy = at(o, split - 36.0, 116.0, 28.0, 28.0);
-        if icon_button(ui, "copy_code", copy, Icon::Copy, "复制完整识别信息").clicked() {
+        if icon_button(
+            ui,
+            "copy_code",
+            copy,
+            Icon::Copy,
+            "复制协助邀请（含临时验证码）",
+        )
+        .clicked()
+        {
             if let Some(id) = signed_id {
-                ui.ctx().copy_text(id);
-            } else if let Some((code, _)) = &active {
-                ui.ctx()
-                    .copy_text(format!("{} {}", &code[..12], &code[12..]));
+                ui.ctx().copy_text(format!("我的识别码：{id}\n使用 SnowRC 登录同一账号，即可对我发起远程协助。\nSnowRC 下载地址：https://github.com/xiaogouyo/Snow_RC/releases/latest"));
+                self.message("已复制同账号协助邀请。", false);
+            } else if let Some((code, until)) = &active {
+                let seconds = until.saturating_duration_since(Instant::now()).as_secs();
+                ui.ctx().copy_text(format!("我的识别码：{}\n临时验证码：{}\n使用 SnowRC 即可对我发起远程协助，无需登录账号。\n验证码剩余有效时间：{:02}:{:02}，仅限本次协助，连接前需我确认。\nSnowRC 下载地址：https://github.com/xiaogouyo/Snow_RC/releases/latest",&code[..12],&code[12..],seconds/60,seconds%60));
+                self.message("已复制识别码、临时验证码和下载地址。", false);
+            } else {
+                self.message("请先生成有效的临时识别信息。", true);
             }
         }
         ui.painter().vline(
