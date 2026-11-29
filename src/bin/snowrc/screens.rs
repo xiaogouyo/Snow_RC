@@ -908,7 +908,14 @@ impl Desktop {
 
     pub(super) fn reference_settings(&mut self, ui: &mut egui::Ui) {
         let (area, _) = ui.allocate_exact_size(
-            egui::vec2(ui.available_width(), 645.0),
+            egui::vec2(
+                ui.available_width(),
+                if self.update_download.is_some() || self.prepared_update.is_some() {
+                    710.0
+                } else {
+                    645.0
+                },
+            ),
             egui::Sense::hover(),
         );
         let o = area.min;
@@ -1056,7 +1063,14 @@ impl Desktop {
         }
         text(
             ui,
-            o + egui::vec2(0.0, 614.0),
+            o + egui::vec2(
+                0.0,
+                if self.update_download.is_some() || self.prepared_update.is_some() {
+                    675.0
+                } else {
+                    614.0
+                },
+            ),
             "更轻盈的连接体验。",
             11.0,
             MUTED,
@@ -1115,8 +1129,11 @@ impl Desktop {
         )
         .clicked()
             && self.update_check.is_none()
+            && self.update_download.is_none()
+            && self.prepared_update.is_none()
         {
             self.update_version = None;
+            self.available_update = None;
             self.update_notice = "正在检查 GitHub 版本…".into();
             self.update_check = Some(self.runtime.spawn(check_release()));
         }
@@ -1155,18 +1172,74 @@ impl Desktop {
                 false,
             );
         }
-        if let Some(version) = &self.update_version
+        if let Some(version) = &self.update_version.clone()
+            && self.update_download.is_none()
+            && self.prepared_update.is_none()
             && link(
                 ui,
                 "download_update",
                 at(o, w - 125.0, y + 119.0, 125.0, 20.0),
-                &format!("下载 {version}"),
+                &format!("下载并更新 {version}"),
                 12.0,
             )
             .clicked()
+            && let Some(available) = self.available_update.clone()
         {
-            ui.ctx()
-                .open_url(egui::OpenUrl::new_tab(format!("{RELEASES}/tag/{version}")));
+            self.update_progress = Arc::new(updater::Progress::default());
+            self.update_download = Some(
+                self.runtime
+                    .spawn(updater::download(available, self.update_progress.clone())),
+            );
+            self.update_notice = "正在下载更新…".into();
+        }
+        if self.update_download.is_some() {
+            use std::sync::atomic::Ordering;
+            let total = self.update_progress.total.load(Ordering::Relaxed);
+            let received = self.update_progress.received.load(Ordering::Relaxed);
+            let ratio = if total > 0 {
+                received as f32 / total as f32
+            } else {
+                0.0
+            };
+            let progress_rect = at(o, 0.0, y + 151.0, w - 80.0, 24.0);
+            ui.put(
+                progress_rect,
+                egui::ProgressBar::new(ratio).text(format!(
+                    "{:.1} / {:.1} MB",
+                    received as f64 / 1048576.0,
+                    total as f64 / 1048576.0
+                )),
+            );
+            if link(
+                ui,
+                "cancel_update",
+                at(o, w - 55.0, y + 153.0, 55.0, 20.0),
+                "取消下载",
+                12.0,
+            )
+            .clicked()
+            {
+                self.update_progress.cancel.store(true, Ordering::Relaxed);
+            }
+        }
+        if self.prepared_update.is_some()
+            && link(
+                ui,
+                "install_update",
+                at(o, w - 150.0, y + 151.0, 150.0, 24.0),
+                "立即重启并更新",
+                14.0,
+            )
+            .clicked()
+        {
+            if self.activity.is_some() {
+                self.update_notice = "请先结束远程连接，再重启更新。".into();
+            } else if let Some(prepared) = &self.prepared_update {
+                match updater::install(prepared) {
+                    Ok(()) => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
+                    Err(error) => self.update_notice = format!("无法安装：{error}"),
+                }
+            }
         }
     }
 

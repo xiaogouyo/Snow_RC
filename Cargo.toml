@@ -1,6 +1,6 @@
 [package]
 name = "snow-rc"
-version = "0.0.5"
+version = "0.0.6"
 edition = "2024"
 
 [features]
@@ -27,4 +27,4 @@ webrtc = "0.14"
 
 [target.'cfg(windows)'.dependencies]
 image = { version = "0.25", optional = true, default-features = false, features = ["jpeg"] }
-windows-sys = { version = "0.61", optional = true, features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security_Cryptography", "Win32_System_StationsAndDesktops", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", optional = true, features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security_Cryptography", "Win32_System_StationsAndDesktops", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }

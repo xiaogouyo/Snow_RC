@@ -422,6 +422,10 @@ async fn host(backend: &Backend, unattended: bool) -> Result<()> {
 }
 
 fn main() -> Result<()> {
+    #[cfg(all(windows, feature = "desktop"))]
+    if desktop::updater::apply_if_requested()? {
+        return Ok(());
+    }
     let runtime = tokio::runtime::Runtime::new()?;
     #[cfg(all(windows, feature = "desktop"))]
     if std::env::args_os().len() == 1 {

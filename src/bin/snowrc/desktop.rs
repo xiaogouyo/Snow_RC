@@ -8,6 +8,8 @@ use std::future::Future;
 mod design;
 #[path = "screens.rs"]
 mod screens;
+#[path = "updater.rs"]
+pub(super) mod updater;
 use design::{ACCENT, BACKGROUND, FIELD_LINE, GOOD, INK, LINE, MUTED, TINT};
 
 type Inbox<T> = tokio::task::JoinHandle<Result<T>>;
@@ -20,6 +22,8 @@ struct GithubRelease {
     tag_name: String,
     draft: bool,
     prerelease: bool,
+    #[serde(default)]
+    assets: Vec<updater::Asset>,
 }
 
 fn release_version(tag: &str) -> Option<(u32, u32, u32)> {
@@ -32,7 +36,7 @@ fn release_version(tag: &str) -> Option<(u32, u32, u32)> {
     parts.next().is_none().then_some(version)
 }
 
-async fn check_release() -> Result<Option<String>> {
+async fn check_release() -> Result<Option<updater::Available>> {
     let releases: Vec<GithubRelease> = Client::builder()
         .timeout(Duration::from_secs(10))
         .user_agent(concat!("SnowRC/", env!("CARGO_PKG_VERSION")))
@@ -44,7 +48,29 @@ async fn check_release() -> Result<Option<String>> {
         .json()
         .await?;
     let current = release_version(env!("CARGO_PKG_VERSION")).context("invalid current version")?;
-    Ok(newer_release(releases, current))
+    let version = newer_release(
+        releases
+            .iter()
+            .map(|release| GithubRelease {
+                tag_name: release.tag_name.clone(),
+                draft: release.draft,
+                prerelease: release.prerelease,
+                assets: Vec::new(),
+            })
+            .collect(),
+        current,
+    );
+    let Some(version) = version else {
+        return Ok(None);
+    };
+    let release = releases
+        .into_iter()
+        .find(|r| release_version(&r.tag_name) == release_version(&version))
+        .context("版本信息已变化")?;
+    Ok(Some(
+        updater::select_assets(version, release.assets)
+            .context("此版本未提供应用内更新附件，请等待新版本")?,
+    ))
 }
 
 fn newer_release(releases: Vec<GithubRelease>, current: (u32, u32, u32)) -> Option<String> {
@@ -389,9 +415,13 @@ struct Desktop {
     page_started: Instant,
     modal_visible: bool,
     modal_started: Instant,
-    update_check: Option<Inbox<Option<String>>>,
+    update_check: Option<Inbox<Option<updater::Available>>>,
     update_notice: String,
     update_version: Option<String>,
+    available_update: Option<updater::Available>,
+    update_download: Option<Inbox<updater::Prepared>>,
+    update_progress: Arc<updater::Progress>,
+    prepared_update: Option<updater::Prepared>,
     runtime: tokio::runtime::Handle,
     server: String,
     email: String,
@@ -461,6 +491,10 @@ impl Desktop {
             update_check: None,
             update_notice: String::new(),
             update_version: None,
+            available_update: None,
+            update_download: None,
+            update_progress: Arc::new(updater::Progress::default()),
+            prepared_update: None,
             runtime,
             draft: NetworkSettings {
                 server: server.clone(),
@@ -941,13 +975,24 @@ impl eframe::App for Desktop {
         ctx.style_mut(|style| style.animation_time = if self.reduce_motion { 0.0 } else { 0.15 });
         if let Some(result) = Self::collect(&self.runtime, &mut self.update_check) {
             self.update_notice = match result {
-                Ok(Some(version)) => {
+                Ok(Some(available)) => {
+                    let version = available.version.clone();
+                    self.available_update = Some(available);
                     self.update_version = Some(version.clone());
                     format!("发现新版本 {version}。")
                 }
                 Ok(None) => "没有更新的正式版本。".into(),
-                Err(_) => "无法检查更新，请稍后重试。".into(),
+                Err(error) => format!("无法检查更新：{error}"),
             };
+        }
+        if let Some(result) = Self::collect(&self.runtime, &mut self.update_download) {
+            match result {
+                Ok(prepared) => {
+                    self.prepared_update = Some(prepared);
+                    self.update_notice = "下载完成，SHA256 校验通过。".into();
+                }
+                Err(error) => self.update_notice = format!("{error}；可重新下载。"),
+            }
         }
         if let Some(result) = Self::collect(&self.runtime, &mut self.auth) {
             match result {
@@ -1151,6 +1196,7 @@ impl eframe::App for Desktop {
             || self.issuing.is_some()
             || self.activity.is_some()
             || self.update_check.is_some()
+            || self.update_download.is_some()
             || self.refresh.is_some()
         {
             Some(Duration::from_millis(80))
@@ -1249,6 +1295,7 @@ mod developer_tests {
             tag_name: tag.into(),
             draft,
             prerelease,
+            assets: Vec::new(),
         };
         assert_eq!(
             newer_release(
