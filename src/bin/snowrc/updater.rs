@@ -9,6 +9,8 @@ const REPO_DOWNLOAD: &str = "https://github.com/xiaogouyo/Snow_RC/releases/downl
 
 #[derive(Clone, Deserialize)]
 pub struct Asset {
+    #[serde(default)]
+    pub id: u64,
     pub name: String,
     pub browser_download_url: String,
     pub size: u64,
@@ -96,7 +98,20 @@ async fn download_bytes(
     limit: u64,
     progress: Option<&Progress>,
 ) -> Result<Vec<u8>> {
-    let mut response = http.get(url).send().await?.error_for_status()?;
+    let mut response = http
+        .get(url)
+        .header("Accept", "application/octet-stream")
+        .send()
+        .await?
+        .error_for_status()?;
+    ensure!(
+        !response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.contains("application/json")),
+        "附件 API 返回了元数据，改用备用下载路径"
+    );
     ensure!(
         response.content_length().is_none_or(|n| n <= limit),
         "更新文件超出大小限制"
@@ -120,10 +135,39 @@ async fn download_bytes(
     Ok(bytes)
 }
 
+async fn download_asset(
+    http: &Client,
+    asset: &Asset,
+    limit: u64,
+    progress: Option<&Progress>,
+) -> Result<Vec<u8>> {
+    if asset.id > 0 {
+        let api = format!(
+            "https://api.github.com/repos/xiaogouyo/Snow_RC/releases/assets/{}",
+            asset.id
+        );
+        match download_bytes(http, &api, limit, progress).await {
+            Ok(bytes) => return Ok(bytes),
+            Err(error) => {
+                #[cfg(test)]
+                eprintln!("Official asset API failed: {error:#}");
+                #[cfg(not(test))]
+                let _ = error;
+            }
+        }
+        if let Some(progress) = progress {
+            ensure!(!progress.cancel.load(Ordering::Relaxed), "已取消下载");
+            progress.received.store(0, Ordering::Relaxed);
+        }
+    }
+    download_bytes(http, &asset.browser_download_url, limit, progress).await
+}
+
 pub async fn download(available: Available, progress: Arc<Progress>) -> Result<Prepared> {
     let http = Client::builder()
         .https_only(true)
         .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(20))
         .timeout(Duration::from_secs(300))
         .user_agent(concat!("SnowRC/", env!("CARGO_PKG_VERSION")))
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
@@ -146,21 +190,9 @@ pub async fn download(available: Available, progress: Arc<Progress>) -> Result<P
     progress
         .total
         .store(available.binary.size, Ordering::Relaxed);
-    let manifest = download_bytes(
-        &http,
-        &available.checksums.browser_download_url,
-        64 * 1024,
-        None,
-    )
-    .await?;
+    let manifest = download_asset(&http, &available.checksums, 64 * 1024, None).await?;
     let expected = checksum(std::str::from_utf8(&manifest)?, &available.binary.name)?;
-    let bytes = download_bytes(
-        &http,
-        &available.binary.browser_download_url,
-        MAX_BINARY,
-        Some(&progress),
-    )
-    .await?;
+    let bytes = download_asset(&http, &available.binary, MAX_BINARY, Some(&progress)).await?;
     ensure!(!progress.cancel.load(Ordering::Relaxed), "已取消下载");
     ensure!(
         bytes.len() as u64 == available.binary.size,
@@ -330,7 +362,9 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires the matching published GitHub release and downloads its executable"]
     async fn downloads_published_release_and_verifies_sha256() -> Result<()> {
-        let version = concat!("v", env!("CARGO_PKG_VERSION"));
+        let test_version = std::env::var("SNOWRC_QA_RELEASE_TAG")
+            .unwrap_or_else(|_| concat!("v", env!("CARGO_PKG_VERSION")).into());
+        let version = test_version.as_str();
         let release: GithubRelease = Client::builder()
             .timeout(Duration::from_secs(20))
             .user_agent("SnowRC-update-QA")
@@ -346,7 +380,14 @@ mod tests {
         let available = select_assets(version.into(), release.assets)
             .context("missing native update assets")?;
         let progress = Arc::new(Progress::default());
-        let prepared = download(available, progress.clone()).await?;
+        let download = download(available, progress.clone());
+        tokio::pin!(download);
+        let prepared = loop {
+            tokio::select! {
+                result=&mut download=>break result?,
+                _=tokio::time::sleep(Duration::from_secs(5))=>eprintln!("Update download: {}/{} bytes",progress.received.load(Ordering::Relaxed),progress.total.load(Ordering::Relaxed)),
+            }
+        };
         ensure!(file_hash(&prepared.staged)? == prepared.hash);
         ensure!(
             progress.received.load(Ordering::Relaxed) == progress.total.load(Ordering::Relaxed)
@@ -379,6 +420,7 @@ mod tests {
         let version = "v0.0.6".to_string();
         let assets = vec![
             Asset {
+                id: 0,
                 name: "SnowRC-v0.0.6-windows-x64.exe".into(),
                 browser_download_url: format!(
                     "{REPO_DOWNLOAD}v0.0.6/SnowRC-v0.0.6-windows-x64.exe"
@@ -386,6 +428,7 @@ mod tests {
                 size: 100,
             },
             Asset {
+                id: 0,
                 name: "SHA256SUMS.txt".into(),
                 browser_download_url: format!("{REPO_DOWNLOAD}v0.0.6/SHA256SUMS.txt"),
                 size: 173,
