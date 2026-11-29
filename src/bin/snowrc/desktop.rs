@@ -8,6 +8,8 @@ use std::future::Future;
 mod design;
 #[path = "screens.rs"]
 mod screens;
+#[path = "update_mirrors.rs"]
+mod update_mirrors;
 #[path = "updater.rs"]
 pub(super) mod updater;
 use design::{ACCENT, BACKGROUND, FIELD_LINE, GOOD, INK, LINE, MUTED, TINT};
@@ -422,6 +424,7 @@ struct Desktop {
     update_download: Option<Inbox<updater::Prepared>>,
     update_progress: Arc<updater::Progress>,
     prepared_update: Option<updater::Prepared>,
+    mirror_panel: bool,
     runtime: tokio::runtime::Handle,
     server: String,
     email: String,
@@ -495,6 +498,7 @@ impl Desktop {
             update_download: None,
             update_progress: Arc::new(updater::Progress::default()),
             prepared_update: None,
+            mirror_panel: false,
             runtime,
             draft: NetworkSettings {
                 server: server.clone(),
@@ -1187,6 +1191,7 @@ impl eframe::App for Desktop {
                     });
             });
         self.reference_details(ctx);
+        self.reference_mirrors(ctx);
         self.confirm_trust(ctx);
         self.login_modal(ctx);
         // Network jobs are polled promptly; a disconnected idle window has no timer.

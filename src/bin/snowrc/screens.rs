@@ -911,7 +911,7 @@ impl Desktop {
             egui::vec2(
                 ui.available_width(),
                 if self.update_download.is_some() || self.prepared_update.is_some() {
-                    710.0
+                    755.0
                 } else {
                     645.0
                 },
@@ -1066,7 +1066,7 @@ impl Desktop {
             o + egui::vec2(
                 0.0,
                 if self.update_download.is_some() || self.prepared_update.is_some() {
-                    675.0
+                    715.0
                 } else {
                     614.0
                 },
@@ -1077,11 +1077,16 @@ impl Desktop {
             false,
         );
         if self.developer.unlocked {
+            let network_y = if self.update_download.is_some() || self.prepared_update.is_some() {
+                780.0
+            } else {
+                666.0
+            };
             ui.scope_builder(
-                egui::UiBuilder::new().max_rect(at(o, 0.0, 666.0, w, 300.0)),
+                egui::UiBuilder::new().max_rect(at(o, 0.0, network_y, w, 300.0)),
                 |ui| self.reference_developer(ui),
             );
-            ui.expand_to_include_rect(at(o, 0.0, 666.0, w, 310.0));
+            ui.expand_to_include_rect(at(o, 0.0, network_y, w, 310.0));
         }
     }
 
@@ -1191,6 +1196,7 @@ impl Desktop {
                     .spawn(updater::download(available, self.update_progress.clone())),
             );
             self.update_notice = "正在下载更新…".into();
+            self.mirror_panel = true;
         }
         if self.update_download.is_some() {
             use std::sync::atomic::Ordering;
@@ -1201,14 +1207,35 @@ impl Desktop {
             } else {
                 0.0
             };
+            let scan = self
+                .update_progress
+                .scan
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let scanning = scan.scanning;
+            let done = scan
+                .nodes
+                .iter()
+                .filter(|n| !matches!(n.status.as_str(), "等待检测" | "检测中"))
+                .count();
+            drop(scan);
             let progress_rect = at(o, 0.0, y + 151.0, w - 80.0, 24.0);
             ui.put(
                 progress_rect,
-                egui::ProgressBar::new(ratio).text(format!(
-                    "{:.1} / {:.1} MB",
-                    received as f64 / 1048576.0,
-                    total as f64 / 1048576.0
-                )),
+                egui::ProgressBar::new(if scanning {
+                    done as f32 / update_mirrors::HOSTS.len() as f32
+                } else {
+                    ratio
+                })
+                .text(if scanning {
+                    format!("正在扫描镜像 {done}/{}", update_mirrors::HOSTS.len())
+                } else {
+                    format!(
+                        "{:.1} / {:.1} MB",
+                        received as f64 / 1048576.0,
+                        total as f64 / 1048576.0
+                    )
+                }),
             );
             if link(
                 ui,
@@ -1220,6 +1247,42 @@ impl Desktop {
             .clicked()
             {
                 self.update_progress.cancel.store(true, Ordering::Relaxed);
+            }
+        }
+        let (mirror_count, source) = {
+            let scan = self
+                .update_progress
+                .scan
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            (scan.nodes.len(), scan.source.clone())
+        };
+        if mirror_count > 0 {
+            text(
+                ui,
+                o + egui::vec2(0.0, y + 185.0),
+                &format!(
+                    "下载源：{}",
+                    if source.is_empty() {
+                        "正在检测"
+                    } else {
+                        &source
+                    }
+                ),
+                11.0,
+                MUTED,
+                false,
+            );
+            if link(
+                ui,
+                "mirror_details",
+                at(o, w - 120.0, y + 184.0, 120.0, 20.0),
+                "查看镜像检测",
+                12.0,
+            )
+            .clicked()
+            {
+                self.mirror_panel = true;
             }
         }
         if self.prepared_update.is_some()
@@ -1241,6 +1304,70 @@ impl Desktop {
                 }
             }
         }
+    }
+
+    pub(super) fn reference_mirrors(&mut self, ctx: &egui::Context) {
+        if !self.mirror_panel {
+            return;
+        }
+        let (nodes, source, scanning) = {
+            let scan = self
+                .update_progress
+                .scan
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            (scan.nodes.clone(), scan.source.clone(), scan.scanning)
+        };
+        let mut open = true;
+        egui::Window::new("更新镜像检测")
+            .open(&mut open)
+            .resizable(true)
+            .default_width(600.0)
+            .default_height(450.0)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(ctx, |ui| {
+                let done = nodes
+                    .iter()
+                    .filter(|n| !matches!(n.status.as_str(), "等待检测" | "检测中"))
+                    .count();
+                ui.label(format!(
+                    "{done}/{} 已检测 · 8 路并发 · 每站最多 5 秒",
+                    nodes.len()
+                ));
+                ui.label(if scanning {
+                    "正在检测当前更新包，按响应延迟选择下载源。".into()
+                } else {
+                    format!("当前下载源：{source}")
+                });
+                ui.label(
+                    RichText::new("镜像文件必须通过 GitHub 官方 SHA256 校验，失败自动切换。")
+                        .color(MUTED),
+                );
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .max_height(360.0)
+                    .show(ui, |ui| {
+                        egui::Grid::new("mirror_results")
+                            .striped(true)
+                            .min_col_width(150.0)
+                            .show(ui, |ui| {
+                                ui.strong("镜像站");
+                                ui.strong("状态");
+                                ui.strong("响应延迟");
+                                ui.end_row();
+                                for node in nodes {
+                                    ui.label(node.host);
+                                    ui.label(node.status);
+                                    ui.label(
+                                        node.latency
+                                            .map_or_else(|| "—".into(), |ms| format!("{ms} ms")),
+                                    );
+                                    ui.end_row();
+                                }
+                            });
+                    });
+            });
+        self.mirror_panel = open;
     }
 
     fn reference_developer(&mut self, ui: &mut egui::Ui) {

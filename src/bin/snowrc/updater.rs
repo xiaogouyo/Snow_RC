@@ -28,6 +28,7 @@ pub struct Progress {
     pub received: AtomicU64,
     pub total: AtomicU64,
     pub cancel: AtomicBool,
+    pub scan: update_mirrors::Shared,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -164,6 +165,23 @@ async fn download_asset(
 }
 
 pub async fn download(available: Available, progress: Arc<Progress>) -> Result<Prepared> {
+    let result = tokio::select! {
+        result=download_inner(available,progress.clone())=>result,
+        _=async {while !progress.cancel.load(Ordering::Relaxed){tokio::time::sleep(Duration::from_millis(100)).await;}}=>Err(anyhow!("已取消下载")),
+    };
+    if result.is_err() {
+        let mut scan = progress.scan.lock().unwrap_or_else(|e| e.into_inner());
+        scan.scanning = false;
+        for node in &mut scan.nodes {
+            if matches!(node.status.as_str(), "等待检测" | "检测中") {
+                node.status = "已停止".into();
+            }
+        }
+    }
+    result
+}
+
+async fn download_inner(available: Available, progress: Arc<Progress>) -> Result<Prepared> {
     let http = Client::builder()
         .https_only(true)
         .connect_timeout(Duration::from_secs(15))
@@ -172,15 +190,7 @@ pub async fn download(available: Available, progress: Arc<Progress>) -> Result<P
         .user_agent(concat!("SnowRC/", env!("CARGO_PKG_VERSION")))
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
             let url = attempt.url();
-            let allowed = matches!(
-                url.host_str(),
-                Some(
-                    "github.com"
-                        | "release-assets.githubusercontent.com"
-                        | "objects.githubusercontent.com"
-                )
-            );
-            if attempt.previous().len() < 5 && url.scheme() == "https" && allowed {
+            if attempt.previous().len() < 5 && update_mirrors::allowed(url) {
                 attempt.follow()
             } else {
                 attempt.stop()
@@ -190,19 +200,67 @@ pub async fn download(available: Available, progress: Arc<Progress>) -> Result<P
     progress
         .total
         .store(available.binary.size, Ordering::Relaxed);
+    let sources = update_mirrors::scan(&http, &available.binary, &progress).await?;
+    progress
+        .scan
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .source = "获取官方校验文件".into();
     let manifest = download_asset(&http, &available.checksums, 64 * 1024, None).await?;
     let expected = checksum(std::str::from_utf8(&manifest)?, &available.binary.name)?;
-    let bytes = download_asset(&http, &available.binary, MAX_BINARY, Some(&progress)).await?;
+    let mut selected = None;
+    for (index, url) in sources.into_iter().take(5) {
+        ensure!(!progress.cancel.load(Ordering::Relaxed), "已取消下载");
+        progress.received.store(0, Ordering::Relaxed);
+        {
+            let mut scan = progress.scan.lock().unwrap_or_else(|e| e.into_inner());
+            scan.source = scan.nodes[index].host.clone();
+            scan.nodes[index].status = "下载中".into();
+        }
+        let result = tokio::time::timeout(
+            Duration::from_secs(60),
+            download_bytes(&http, &url, MAX_BINARY, Some(&progress)),
+        )
+        .await
+        .map_err(|_| anyhow!("镜像下载超时"))
+        .and_then(|r| r);
+        match result.and_then(|bytes| {
+            verify_binary(&bytes, available.binary.size, &expected)?;
+            Ok(bytes)
+        }) {
+            Ok(bytes) => {
+                progress
+                    .scan
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .nodes[index]
+                    .status = "下载完成，校验通过".into();
+                selected = Some(bytes);
+                break;
+            }
+            Err(error) => {
+                progress
+                    .scan
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .nodes[index]
+                    .status = format!("失败：{}", compact(&error.to_string(), 24));
+            }
+        }
+    }
+    let bytes = if let Some(bytes) = selected {
+        bytes
+    } else {
+        progress.received.store(0, Ordering::Relaxed);
+        progress
+            .scan
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .source = "GitHub 官方通道".into();
+        download_asset(&http, &available.binary, MAX_BINARY, Some(&progress)).await?
+    };
     ensure!(!progress.cancel.load(Ordering::Relaxed), "已取消下载");
-    ensure!(
-        bytes.len() as u64 == available.binary.size,
-        "更新文件不完整"
-    );
-    ensure!(
-        format!("{:x}", Sha256::digest(&bytes)) == expected,
-        "SHA256 校验失败，请重新下载"
-    );
-    ensure!(bytes.starts_with(b"MZ"), "更新包不是 Windows 程序");
+    verify_binary(&bytes, available.binary.size, &expected)?;
     let folder = data_folder()?
         .join("updates")
         .join(Uuid::new_v4().to_string());
@@ -216,6 +274,16 @@ pub async fn download(available: Available, progress: Arc<Progress>) -> Result<P
         hash: expected,
         process: std::process::id(),
     })
+}
+
+fn verify_binary(bytes: &[u8], size: u64, expected: &str) -> Result<()> {
+    ensure!(bytes.len() as u64 == size, "更新文件不完整");
+    ensure!(
+        format!("{:x}", Sha256::digest(bytes)) == expected,
+        "SHA256 校验失败"
+    );
+    ensure!(bytes.starts_with(b"MZ"), "更新包不是 Windows 程序");
+    Ok(())
 }
 
 pub fn install(prepared: &Prepared) -> Result<()> {
@@ -358,6 +426,14 @@ pub fn apply_if_requested() -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn corrupt_mirror_payload_is_rejected_before_install() {
+        let valid = b"MZvalid-executable";
+        let hash = format!("{:x}", Sha256::digest(valid));
+        assert!(verify_binary(valid, valid.len() as u64, &hash).is_ok());
+        assert!(verify_binary(b"MZevil-executable!", valid.len() as u64, &hash).is_err());
+        assert!(verify_binary(valid, valid.len() as u64 + 1, &hash).is_err());
+    }
 
     #[tokio::test]
     #[ignore = "requires the matching published GitHub release and downloads its executable"]
@@ -389,6 +465,17 @@ mod tests {
             }
         };
         ensure!(file_hash(&prepared.staged)? == prepared.hash);
+        {
+            let scan = progress.scan.lock().unwrap_or_else(|e| e.into_inner());
+            ensure!(scan.nodes.len() == update_mirrors::HOSTS.len());
+            ensure!(!scan.scanning);
+            eprintln!(
+                "Mirror scan: {} checked, {} available; selected source: {}",
+                scan.nodes.len(),
+                scan.nodes.iter().filter(|n| n.latency.is_some()).count(),
+                scan.source
+            );
+        }
         ensure!(
             progress.received.load(Ordering::Relaxed) == progress.total.load(Ordering::Relaxed)
         );
