@@ -20,7 +20,7 @@ pub(super) async fn view(
     backend: &Backend,
     id: &str,
     peer: &RTCPeerConnection,
-    io: ViewerIo,
+    mut io: ViewerIo,
 ) -> Result<()> {
     let video = peer.create_data_channel(CAMERA, None).await?;
     let microphone = peer
@@ -54,6 +54,8 @@ pub(super) async fn view(
     let status = io.status.clone();
     let picture_clock = clock.clone();
     let recording = io.recording;
+    let qos_supported = io.network_supported.clone();
+    let network_frames = io.network_frames.clone();
     video.on_message(Box::new(move |message| {
         let assembly = assembly.clone();
         let clock = picture_clock.clone();
@@ -62,8 +64,13 @@ pub(super) async fn view(
         let weak = weak.clone();
         let busy = busy.clone();
         let recording = recording.clone();
+        let qos_supported = qos_supported.clone();
+        let network_frames = network_frames.clone();
         Box::pin(async move {
             if message.is_string {
+                if crate::network::supported(&message.data) {
+                    qos_supported.send_replace(true);
+                }
                 if message.data.len() > 1024 {
                     return;
                 }
@@ -78,6 +85,9 @@ pub(super) async fn view(
             let frame = assembly.lock().ok().and_then(|mut a| a.push(&message.data));
             if let Some((jpeg, _)) = frame {
                 if busy.swap(true, Ordering::AcqRel) {
+                    if let Some(video) = weak.upgrade() {
+                        let _ = video.send_text("ack").await;
+                    }
                     return;
                 }
                 let jpeg = Arc::new(jpeg);
@@ -87,6 +97,7 @@ pub(super) async fn view(
                 })
                 .await
                 {
+                    network_frames.received();
                     recording.video(jpeg, frame.image.size[0] as u32, frame.image.size[1] as u32);
                     frames.send_replace(Some(frame));
                     *clock.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
@@ -121,10 +132,13 @@ pub(super) async fn view(
         result=monitor(backend,id,peer)=>result,
         result=async {
             timeout(Duration::from_secs(25),wait_open(&video)).await.context("对方版本不支持摄像头，请升级")??;
+            crate::network::query(&video).await?;let policy=*io.network.borrow_and_update();crate::network::send_policy(&video,policy).await?;
+            let mut queried=Instant::now();
             *clock.lock().unwrap_or_else(|e|e.into_inner())=Instant::now();
             let mut interval=tokio::time::interval(Duration::from_millis(250));
             loop {
-                interval.tick().await;
+                tokio::select!{_=interval.tick()=>{},changed=io.network.changed()=>{if changed.is_err(){return Ok(());}let policy=*io.network.borrow_and_update();crate::network::send_policy(&video,policy).await?;}}
+                if !*io.network_supported.borrow() && queried.elapsed()>Duration::from_secs(2){crate::network::query(&video).await?;let policy=*io.network.borrow();crate::network::send_policy(&video,policy).await?;queried=Instant::now();}
                 if io.status.borrow().stage==ConnectionStage::Failed{return Ok(());}
                 ensure!(clock.lock().unwrap_or_else(|e|e.into_inner()).elapsed()<Duration::from_secs(60),"摄像头画面接收超时");
                 ensure!(video.ready_state()==RTCDataChannelState::Open,"摄像头通道已关闭");
@@ -139,7 +153,9 @@ pub async fn share(
     peer: &RTCPeerConnection,
     device: String,
     microphone_io: audio_transport::HostAudioIo,
+    network: Arc<crate::network::Scheduler>,
 ) -> Result<()> {
+    let _network_lease = network.register(true);
     ensure!(backend.session(id).await?.camera, "摄像头会话类型未授权");
     ensure!(
         windows::default_desktop(),
@@ -179,10 +195,20 @@ pub async fn share(
         .context("对方版本不支持摄像头，请升级")?
         .context("摄像头通道不可用")?;
     wait_open(&video).await?;
-    let (acks, mut ack) = mpsc::channel(1);
+    let (acks, mut ack) = mpsc::channel(6);
+    let qos = network.clone();
+    let weak_video = Arc::downgrade(&video);
     video.on_message(Box::new(move |message| {
         let acks = acks.clone();
+        let qos = qos.clone();
+        let weak_video = weak_video.clone();
         Box::pin(async move {
+            if message.is_string
+                && let Some(video) = weak_video.upgrade()
+                && qos.handle(&message.data, &video).await
+            {
+                return;
+            }
             if message.is_string && message.data.as_ref() == b"ack" {
                 let _ = acks.try_send(());
             }
@@ -193,7 +219,9 @@ pub async fn share(
     let audio = async {
         if let Some(channel) = audio_channel.recv().await {
             let state = microphone_io.state.clone();
-            if let Err(error) = audio_transport::share(channel, microphone_io).await {
+            if let Err(error) =
+                audio_transport::share(channel, microphone_io, network.clone()).await
+            {
                 state.send_replace(audio_transport::HostState::Failed(format!("{error:#}")));
             }
         }
@@ -201,7 +229,26 @@ pub async fn share(
     };
     let upload = async {
         let mut announced = false;
+        let mut pending = std::collections::VecDeque::<Instant>::new();
+        let mut clock = crate::network::FrameClock::new();
         loop {
+            while ack.try_recv().is_ok() {
+                pending.pop_front();
+            }
+            if pending.len() >= 6 {
+                timeout(Duration::from_secs(60), ack.recv())
+                    .await
+                    .context("摄像头画面确认超时")?
+                    .context("摄像头通道已关闭")?;
+                pending.pop_front();
+            }
+            if pending
+                .front()
+                .is_some_and(|t| t.elapsed() > Duration::from_secs(60))
+            {
+                bail!("摄像头画面确认超时");
+            }
+            let policy = network.policy();
             capture.request()?;
             let frame = timeout(Duration::from_secs(15), capture.frames.recv())
                 .await
@@ -218,7 +265,10 @@ pub async fn share(
                 video.send_text(serde_json::to_string(&info)?).await?;
                 announced = true;
             }
-            send_frame(&video, &frame.jpeg, &mut ack).await?;
+            pending.push_back(Instant::now());
+            network.frame(true, frame.jpeg.len());
+            send_chunks(&video, &frame.jpeg, Some(&network)).await?;
+            clock.wait(policy.camera_fps).await;
         }
         #[allow(unreachable_code)]
         Ok::<(), anyhow::Error>(())
@@ -244,16 +294,29 @@ pub async fn share(
     result
 }
 
+#[cfg(test)]
 pub(super) async fn send_frame(
     video: &Arc<RTCDataChannel>,
     jpeg: &[u8],
     ack: &mut mpsc::Receiver<()>,
 ) -> Result<()> {
+    while ack.try_recv().is_ok() {}
+    send_chunks(video, jpeg, None).await?;
+    timeout(Duration::from_secs(60), ack.recv())
+        .await
+        .context("摄像头画面确认超时")?
+        .context("摄像头通道已关闭")?;
+    Ok(())
+}
+async fn send_chunks(
+    video: &Arc<RTCDataChannel>,
+    jpeg: &[u8],
+    network: Option<&crate::network::Scheduler>,
+) -> Result<()> {
     ensure!(
         !jpeg.is_empty() && jpeg.len() <= camera::MAX_FRAME,
         "摄像头帧大小异常"
     );
-    while ack.try_recv().is_ok() {}
     let began = Instant::now();
     let count = jpeg.len().div_ceil(CHUNK);
     for (index, piece) in jpeg.chunks(CHUNK).enumerate() {
@@ -271,12 +334,11 @@ pub(super) async fn send_frame(
         let [low, high] = (index as u16).to_le_bytes();
         let mut packet = vec![0, u8::from(index + 1 == count), low, high];
         packet.extend_from_slice(piece);
+        if let Some(network) = network {
+            network.pace(true, packet.len(), video).await?;
+        }
         video.send(&packet.into()).await?;
     }
-    timeout(Duration::from_secs(60), ack.recv())
-        .await
-        .context("摄像头画面确认超时")?
-        .context("摄像头通道已关闭")?;
     Ok(())
 }
 

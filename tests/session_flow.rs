@@ -599,6 +599,51 @@ async fn verify_guest_flow(api: &Api) -> Result<()> {
         .await?,
     )?;
     ensure!(accepted.status == Status::Approved);
+    let extra: AssistanceCode = serde_json::from_value(
+        api.expect(Some(&receiver), Request::IssueCode, StatusCode::OK)
+            .await?,
+    )?;
+    let desktop: Session = serde_json::from_value(
+        api.expect(
+            Some(&caller),
+            Request::JoinCode {
+                code: extra.code,
+                camera: false,
+            },
+            StatusCode::OK,
+        )
+        .await?,
+    )?;
+    ensure!(!desktop.camera && desktop.status == Status::Pending);
+    api.expect(
+        Some(&receiver),
+        Request::Decide {
+            id: desktop.id.clone(),
+            accept: true,
+        },
+        StatusCode::OK,
+    )
+    .await?;
+    api.expect(
+        Some(&caller),
+        Request::End { id: desktop.id },
+        StatusCode::OK,
+    )
+    .await?;
+    let camera: Session = serde_json::from_value(
+        api.expect(
+            Some(&caller),
+            Request::Session {
+                id: joined.id.clone(),
+            },
+            StatusCode::OK,
+        )
+        .await?,
+    )?;
+    ensure!(
+        camera.camera && camera.status == Status::Approved,
+        "Ending desktop must not end camera"
+    );
     api.expect(
         Some(&caller),
         Request::Ice {

@@ -49,7 +49,7 @@ impl DisplaySettings {
     fn valid(self) -> bool {
         matches!(
             (self.width, self.height),
-            (960, 540) | (1280, 720) | (1600, 900) | (1920, 1080)
+            (640, 360) | (960, 540) | (1280, 720) | (1600, 900) | (1920, 1080)
         ) && (30..=85).contains(&self.quality)
     }
 }
@@ -140,6 +140,9 @@ fn decode_mode(bytes: impl AsRef<[u8]>, control: bool, camera: bool) -> Result<P
 }
 
 pub struct Viewer {
+    network: watch::Sender<crate::network::Policy>,
+    network_supported: watch::Receiver<bool>,
+    network_frames: Arc<crate::network::Frames>,
     recorder: crate::recording::Recorder,
     recording_directory: PathBuf,
     recording_notice: String,
@@ -170,6 +173,9 @@ pub struct Viewer {
 }
 
 pub struct ViewerIo {
+    network: watch::Receiver<crate::network::Policy>,
+    network_supported: watch::Sender<bool>,
+    network_frames: Arc<crate::network::Frames>,
     recording: crate::recording::Sink,
     audio_desired: watch::Receiver<Option<String>>,
     audio_state: watch::Sender<audio_transport::AudioState>,
@@ -186,12 +192,15 @@ impl Drop for Viewer {
     fn drop(&mut self) {
         self.audio_desired.send_replace(None);
         self.recorder.stop();
-        let _ = self.stop.send(true);
+        let _ = self.stop.send_replace(true);
     }
 }
 
 impl Viewer {
     pub fn new(stop: watch::Sender<bool>) -> (Self, ViewerIo) {
+        let (network, network_rx) = watch::channel(crate::network::Policy::default());
+        let (supported, supported_rx) = watch::channel(false);
+        let network_frames = Arc::new(crate::network::Frames::default());
         let recorder = crate::recording::Recorder::default();
         let recording = recorder.sink.clone();
         let (audio_desired, audio_requested) = watch::channel(None);
@@ -204,6 +213,9 @@ impl Viewer {
         let (status, _) = watch::channel(ConnectionStatus::phase(ConnectionStage::Requesting));
         (
             Self {
+                network,
+                network_supported: supported_rx,
+                network_frames: network_frames.clone(),
                 recorder,
                 recording_directory: crate::recording::default_directory(),
                 recording_notice: String::new(),
@@ -233,6 +245,9 @@ impl Viewer {
                 keyboard: true,
             },
             ViewerIo {
+                network: network_rx,
+                network_supported: supported,
+                network_frames,
                 recording,
                 audio_desired: audio_requested,
                 audio_state,
@@ -249,7 +264,7 @@ impl Viewer {
 
     fn send(&self, event: Event) {
         if self.input.try_send(event).is_err() {
-            let _ = self.stop.send(true);
+            let _ = self.stop.send_replace(true);
         }
     }
 
@@ -262,6 +277,21 @@ impl Viewer {
         viewer.camera = true;
         viewer.keyboard = false;
         io.camera = true;
+        (viewer, io)
+    }
+
+    pub fn with_network(
+        stop: watch::Sender<bool>,
+        camera: bool,
+        network: watch::Sender<crate::network::Policy>,
+    ) -> (Self, ViewerIo) {
+        let (mut viewer, mut io) = if camera {
+            Self::new_camera(stop)
+        } else {
+            Self::new(stop)
+        };
+        io.network = network.subscribe();
+        viewer.network = network;
         (viewer, io)
     }
 
@@ -334,7 +364,7 @@ impl Viewer {
                     self.closed = true;
                     self.stop_recording();
                     self.release();
-                    let _ = self.stop.send(true);
+                    let _ = self.stop.send_replace(true);
                     return;
                 }
                 let previous_visuals = ctx.style().visuals.clone();
@@ -389,7 +419,7 @@ impl Viewer {
                         &anyhow!("摄像头分辨率超出当前显卡纹理上限"),
                         ConnectionStage::Picture,
                     ));
-                    let _ = self.stop.send(true);
+                    let _ = self.stop.send_replace(true);
                     ui.ctx().request_repaint();
                     return;
                 }
@@ -750,6 +780,8 @@ pub async fn view(
     let last_picture = Arc::new(std::sync::Mutex::new(Instant::now()));
     let picture_clock = last_picture.clone();
     let frame_status = io.status.clone();
+    let qos_supported = io.network_supported.clone();
+    let network_frames = io.network_frames.clone();
     let weak = Arc::downgrade(&video);
     let recording = io.recording.clone();
     video.on_message(Box::new(move |message| {
@@ -760,8 +792,13 @@ pub async fn view(
         let status = frame_status.clone();
         let clock = picture_clock.clone();
         let recording = recording.clone();
+        let qos_supported = qos_supported.clone();
+        let network_frames = network_frames.clone();
         Box::pin(async move {
             if message.is_string {
+                if crate::network::supported(&message.data) {
+                    qos_supported.send_replace(true);
+                }
                 if message.data.as_ref() == b"snowrc-display-v2" {
                     capabilities.send_replace(true);
                 }
@@ -777,6 +814,7 @@ pub async fn view(
                 if let Ok(Ok(frame)) =
                     tokio::task::spawn_blocking(move || decode(encoded.as_slice(), control)).await
                 {
+                    network_frames.received();
                     recording.video(jpeg, frame.image.size[0] as u32, frame.image.size[1] as u32);
                     frames.send_replace(Some(frame));
                     *clock.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
@@ -812,11 +850,15 @@ pub async fn view(
             wait_open(&control).await?;
             *last_picture.lock().unwrap_or_else(|e|e.into_inner())=Instant::now();
             video.send_text("snowrc-display-query").await?;
+            crate::network::query(&video).await?;
+            let policy=*io.network.borrow_and_update();crate::network::send_policy(&video,policy).await?;
+            let mut queried=Instant::now();
             let mut interval = tokio::time::interval(Duration::from_millis(32));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 let event = tokio::select! {
                     biased;
+                    changed=io.network.changed()=>{if changed.is_err(){break;}let policy=*io.network.borrow_and_update();crate::network::send_policy(&video,policy).await?;continue;},
                     changed=io.settings.changed()=>{
                         if changed.is_err(){break;}
                         let settings=*io.settings.borrow_and_update();
@@ -825,6 +867,7 @@ pub async fn view(
                     },
                     event = io.input.recv() => event,
                     _ = interval.tick() => {
+                        if !*io.network_supported.borrow() && queried.elapsed()>Duration::from_secs(2){crate::network::query(&video).await?;let policy=*io.network.borrow();crate::network::send_policy(&video,policy).await?;queried=Instant::now();}
                         ensure!(last_picture.lock().unwrap_or_else(|e|e.into_inner()).elapsed()<Duration::from_secs(20),"画面接收超时");
                         if control.buffered_amount().await > 2048 || !io.move_input.has_changed().unwrap_or(false) { continue; }
                         io.move_input.borrow_and_update().clone()
@@ -844,7 +887,9 @@ pub async fn share(
     id: &str,
     peer: &RTCPeerConnection,
     access: Access,
+    network: Arc<crate::network::Scheduler>,
 ) -> Result<()> {
+    let _network_lease = network.register(false);
     ensure!(access != Access::Camera, "摄像头必须使用独立通道");
     ensure!(windows::default_desktop(), "Windows 桌面已锁定或不可用");
     let (channels, mut received) = mpsc::channel(4);
@@ -884,7 +929,7 @@ pub async fn share(
             }).await.context("对方需要升级到支持远程桌面的版本")?.context("远程桌面通道不可用")?;
             wait_open(&video).await?;
             wait_open(&control).await?;
-            let (acks, mut ack) = mpsc::channel(1);
+            let (acks, mut ack) = mpsc::channel(6);
             let (events, mut input) = mpsc::channel(96);
             let overrun = Arc::new(AtomicBool::new(false));
             let fault = overrun.clone();
@@ -898,10 +943,12 @@ pub async fn share(
             }));
             // Settings travel on the video channel and are allowed in view-only
             // sessions too; they can never grant keyboard/mouse permission.
+            let network_settings=network.clone();
             video.on_message(Box::new(move |message| {
-                let video=display_video.clone();let settings=settings.clone();let acks=acks.clone();
+                let video=display_video.clone();let settings=settings.clone();let acks=acks.clone();let network=network_settings.clone();
                 Box::pin(async move {
-                    if !message.is_string || message.data.len()>128{return;}
+                    if !message.is_string || message.data.len()>512{return;}
+                    if let Some(channel)=video.upgrade() && network.handle(&message.data,&channel).await{return;}
                     if message.data.as_ref()==b"ack"{let _=acks.try_send(());}
                     else if message.data.as_ref()==b"snowrc-display-query"{if let Some(video)=video.upgrade(){let _=video.send_text("snowrc-display-v2").await;}}
                     else if let Ok(value)=serde_json::from_slice::<DisplaySettings>(&message.data) && value.valid(){settings.send_replace(value);}
@@ -910,20 +957,31 @@ pub async fn share(
             video.send_text("snowrc-display-v2").await?;
             let mut held = windows::Input::default();
             let upload = async {
+                let mut pending=std::collections::VecDeque::<Instant>::new();
+                let mut governor=crate::network::Governor::new();
+                let mut clock=crate::network::FrameClock::new();
                 loop {
-                    let settings=*display_settings.borrow_and_update();
+                    let cycle=Instant::now();
+                    while ack.try_recv().is_ok(){pending.pop_front();}
+                    if pending.len()>=6{timeout(Duration::from_secs(5),ack.recv()).await.context("屏幕画面确认超时")?.context("屏幕通道已关闭")?;pending.pop_front();}
+                    if pending.front().is_some_and(|t|t.elapsed()>Duration::from_secs(5)){bail!("屏幕画面确认超时");}
+                    let policy=network.policy();
+                    let requested=*display_settings.borrow_and_update();
+                    let settings=governor.settings(requested,policy);
                     let frame = tokio::task::spawn_blocking(move||windows::jpeg_with(settings)).await??;
+                    network.frame(false,frame.len());
+                    governor.observe(requested,frame.len(),cycle.elapsed(),network.desktop_budget(),policy);
                     ensure!(frame.len() <= MAX_JPEG, "屏幕画面超过传输上限");
-                    while ack.try_recv().is_ok() {}
+                    pending.push_back(Instant::now());
                     let count = frame.len().div_ceil(CHUNK);
                     for (index, piece) in frame.chunks(CHUNK).enumerate() {
                         let [low,high] = (index as u16).to_le_bytes();
                         let mut packet = vec![u8::from(access == Access::Control),u8::from(index+1 == count),low,high];
                         packet.extend_from_slice(piece);
+                        network.pace(false,packet.len(),&video).await?;
                         video.send(&packet.into()).await?;
                     }
-                    timeout(Duration::from_secs(5), ack.recv()).await.context("对方未收到屏幕画面")?.context("屏幕通道已关闭")?;
-                    sleep(Duration::from_millis(85)).await;
+                    clock.wait(policy.desktop_fps).await;
                 }
             };
             tokio::select! {
@@ -953,6 +1011,7 @@ pub async fn share(
 pub fn run_window_qa() -> Result<()> {
     struct Preview {
         viewer: Viewer,
+        camera: Option<Viewer>,
         started: Instant,
         duration: Duration,
         observed: Arc<AtomicBool>,
@@ -965,8 +1024,12 @@ pub fn run_window_qa() -> Result<()> {
             // This checks native layout, independently of screen-capture permissions.
             self.viewer.last_frame = Instant::now();
             self.viewer.show_window(ctx);
+            if let Some(camera) = &mut self.camera {
+                camera.last_frame = Instant::now();
+                camera.show_window(ctx);
+            }
             ctx.input(|i| {
-                if i.raw.viewports.len() >= 2 {
+                if i.raw.viewports.len() >= if self.camera.is_some() { 3 } else { 2 } {
                     self.observed.store(true, Ordering::Relaxed);
                 }
             });
@@ -995,6 +1058,21 @@ pub fn run_window_qa() -> Result<()> {
         .send_replace(ConnectionStatus::phase(ConnectionStage::Connected));
     io.capabilities.send_replace(true);
     io.frames.send_replace(Some(frame));
+    let camera = if std::env::var("SNOWRC_WINDOW_QA_BOTH").as_deref() == Ok("1") {
+        let (stop, _) = watch::channel(false);
+        let (mut camera, io) = Viewer::new_camera(stop);
+        camera.set_title("CAMERA · 并行窗口验收".into());
+        camera
+            .status
+            .send_replace(ConnectionStatus::phase(ConnectionStage::Connected));
+        io.frames.send_replace(Some(Picture {
+            image: egui::ColorImage::from_rgb([960, 540], &pixels),
+            control: false,
+        }));
+        Some(camera)
+    } else {
+        None
+    };
     let observed = Arc::new(AtomicBool::new(false));
     let result = observed.clone();
     eframe::run_native(
@@ -1007,6 +1085,7 @@ pub fn run_window_qa() -> Result<()> {
             crate::desktop::configure_context(&context.egui_ctx);
             Ok(Box::new(Preview {
                 viewer,
+                camera,
                 started: Instant::now(),
                 duration: Duration::from_secs(
                     std::env::var("SNOWRC_WINDOW_QA_SECONDS")
@@ -1241,7 +1320,7 @@ mod tests {
         let (mut viewer, io) = Viewer::new(stop);
         let result = timeout(Duration::from_secs(30), async {
             tokio::select! {
-                result = share(&backend,"test",&host,Access::View) => { result?; bail!("share ended before receiving a frame") },
+                result = share(&backend,"test",&host,Access::View,Arc::new(crate::network::Scheduler::default())) => { result?; bail!("share ended before receiving a frame") },
                 result = view(&backend,"test",&caller,io) => { result?; bail!("viewer ended before receiving a frame") },
                 result = async {
                     {let frame=viewer.frames.wait_for(Option::is_some).await?;let frame=frame.as_ref().context("missing frame")?;ensure!(!frame.control&&frame.image.size[0]>0);}

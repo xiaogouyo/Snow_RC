@@ -41,6 +41,9 @@ mod camera;
 #[path = "snowrc/microphone.rs"]
 mod microphone;
 #[cfg(all(windows, feature = "desktop"))]
+#[path = "snowrc/network.rs"]
+mod network;
+#[cfg(all(windows, feature = "desktop"))]
 #[path = "snowrc/recording.rs"]
 mod recording;
 #[cfg(all(windows, feature = "desktop"))]

@@ -343,8 +343,10 @@ impl Store {
                     .ok_or(DENIED)?;
                 let busy: bool = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM sessions WHERE status<2 AND expires>?1
-                    AND (caller IN (?2,?3) OR target IN (?2,?3)))",
-                    params![time, device, target],
+                    AND (caller IN (?2,?3) OR target IN (?2,?3))
+                    AND (COALESCE((SELECT camera FROM session_media WHERE session=sessions.id),0)=?4
+                         OR NOT(caller=?2 AND target=?3)))",
+                    params![time, device, target, camera],
                     |row| row.get(0),
                 )?;
                 if busy {
@@ -417,7 +419,7 @@ impl Store {
                 {
                     return Err(DENIED);
                 }
-                if self.db.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE target=? AND caller=? AND status<2 AND expires>?)", params![target,device,time], |row| row.get(0))? { return Err(CONFLICT); }
+                if self.db.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE target=?1 AND caller=?2 AND status<2 AND expires>?3 AND COALESCE((SELECT camera FROM session_media WHERE session=sessions.id),0)=?4)", params![target,device,time,camera], |row| row.get(0))? { return Err(CONFLICT); }
                 self.db
                     .execute("DELETE FROM sessions WHERE expires<?", [time - 86400])?;
                 let id = Uuid::new_v4().to_string();
@@ -456,10 +458,9 @@ impl Store {
             }
             Request::Session { id } => {
                 let session = self.session(&id, device, time)?;
-                // Only the live, explicitly approved sharing device can renew a camera
+                // Only the live, explicitly approved sharing device can renew a media
                 // lease after negotiation. The viewer cannot keep a missing host alive.
-                if session.camera
-                    && session.target == device
+                if session.target == device
                     && session.status == Status::Approved
                     && session.offer.is_some()
                     && session.answer.is_some()
@@ -732,6 +733,113 @@ async fn main() -> Result<()> {
 mod camera_session_tests {
     use super::*;
     #[test]
+    fn guest_allows_one_desktop_and_one_camera_only_for_same_pair() -> Result<()> {
+        let store = Store::new(
+            Connection::open_in_memory()?,
+            Config {
+                stun: None,
+                turn: None,
+            },
+        )?;
+        let ip = "127.0.0.1".parse()?;
+        let make = |name: &str| -> Result<Credentials> {
+            Ok(serde_json::from_value(
+                store
+                    .call(Request::Guest { name: name.into() }, None, true, ip)
+                    .unwrap()
+                    .0,
+            )?)
+        };
+        let caller = make("parallel caller")?;
+        let host = make("parallel host")?;
+        let stranger = make("parallel stranger")?;
+        let issue = || -> Result<AssistanceCode> {
+            Ok(serde_json::from_value(
+                store
+                    .call(Request::IssueCode, Some(&host.token), true, ip)
+                    .unwrap()
+                    .0,
+            )?)
+        };
+        let first = issue()?;
+        let desktop: Session = serde_json::from_value(
+            store
+                .call(
+                    Request::JoinCode {
+                        code: first.code,
+                        camera: false,
+                    },
+                    Some(&caller.token),
+                    true,
+                    ip,
+                )
+                .unwrap()
+                .0,
+        )?;
+        let second = issue()?;
+        let camera: Session = serde_json::from_value(
+            store
+                .call(
+                    Request::JoinCode {
+                        code: second.code,
+                        camera: true,
+                    },
+                    Some(&caller.token),
+                    true,
+                    ip,
+                )
+                .unwrap()
+                .0,
+        )?;
+        assert!(!desktop.camera && camera.camera);
+        let third = issue()?;
+        assert!(matches!(
+            store.call(
+                Request::JoinCode {
+                    code: third.code.clone(),
+                    camera: false
+                },
+                Some(&caller.token),
+                true,
+                ip
+            ),
+            Err(Failure(code,_)) if code==StatusCode::CONFLICT
+        ));
+        assert!(matches!(
+            store.call(
+                Request::JoinCode {
+                    code: third.code,
+                    camera: true
+                },
+                Some(&stranger.token),
+                true,
+                ip
+            ),
+            Err(Failure(code,_)) if code==StatusCode::CONFLICT
+        ));
+        let _ = store
+            .call(
+                Request::End { id: desktop.id },
+                Some(&caller.token),
+                true,
+                ip,
+            )
+            .unwrap();
+        let remaining: Session = serde_json::from_value(
+            store
+                .call(
+                    Request::Session { id: camera.id },
+                    Some(&host.token),
+                    true,
+                    ip,
+                )
+                .unwrap()
+                .0,
+        )?;
+        assert_eq!(remaining.status, Status::Pending);
+        Ok(())
+    }
+    #[test]
     fn camera_is_explicitly_approved_and_never_unattended() -> Result<()> {
         let store = Store::new(
             Connection::open_in_memory()?,
@@ -866,6 +974,59 @@ mod camera_session_tests {
         let legacy: Request =
             serde_json::from_value(json!({"op":"begin","target":"host","unattended":false}))?;
         assert!(matches!(legacy, Request::Begin { camera: false, .. }));
+        let desktop: Session = serde_json::from_value(
+            store
+                .call(
+                    Request::Begin {
+                        target: "host".into(),
+                        unattended: false,
+                        camera: false,
+                    },
+                    Some(&caller),
+                    false,
+                    ip,
+                )
+                .unwrap()
+                .0,
+        )?;
+        assert!(!desktop.camera && desktop.status == Status::Pending);
+        assert!(
+            matches!(store.call(Request::Begin{target:"host".into(),unattended:false,camera:false},Some(&caller),false,ip),Err(Failure(code,_)) if code==StatusCode::CONFLICT)
+        );
+        let _ = store
+            .call(
+                Request::Decide {
+                    id: desktop.id.clone(),
+                    accept: true,
+                },
+                Some(&host),
+                false,
+                ip,
+            )
+            .unwrap();
+        store.db.execute(
+            "UPDATE sessions SET offer='v=0',answer='v=0',expires=? WHERE id=?",
+            params![now() + 20, desktop.id],
+        )?;
+        let _ = store
+            .call(
+                Request::Session {
+                    id: desktop.id.clone(),
+                },
+                Some(&host),
+                false,
+                ip,
+            )
+            .unwrap();
+        let expires: i64 = store.db.query_row(
+            "SELECT expires FROM sessions WHERE id=?",
+            [desktop.id],
+            |row| row.get(0),
+        )?;
+        assert!(
+            expires >= now() + 170,
+            "Desktop sharing heartbeat renews only its approved session"
+        );
         Ok(())
     }
 }

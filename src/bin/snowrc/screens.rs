@@ -89,10 +89,13 @@ fn button(ui: &mut egui::Ui, rect: egui::Rect, enabled: bool, label: &str) -> eg
 
 impl Desktop {
     pub(super) fn reference_notice(&mut self, ctx: &egui::Context) {
-        if self.status.is_empty() && self.stop.is_none() {
+        if self.status.is_empty() && self.stop.is_none() && self.camera_stop.is_none() {
             return;
         }
-        if self.stop.is_none() && self.notice_since.elapsed() > Duration::from_secs(8) {
+        if self.stop.is_none()
+            && self.camera_stop.is_none()
+            && self.notice_since.elapsed() > Duration::from_secs(8)
+        {
             return;
         }
         egui::Area::new(egui::Id::new("notice"))
@@ -121,10 +124,10 @@ impl Desktop {
                                 },
                                 compact(&self.status, 100),
                             );
-                            if let Some(stop) = &self.stop
-                                && ui.button("停止连接").clicked()
+                            if (self.stop.is_some() || self.camera_stop.is_some())
+                                && ui.button("停止全部连接").clicked()
                             {
-                                let _ = stop.send(true);
+                                self.stop_all();
                             }
                             if ui.small_button("×").clicked() {
                                 self.status.clear();
@@ -132,7 +135,7 @@ impl Desktop {
                         });
                     });
             });
-        if self.stop.is_none() {
+        if self.stop.is_none() && self.camera_stop.is_none() {
             ctx.request_repaint_after(
                 Duration::from_secs(8).saturating_sub(self.notice_since.elapsed()),
             );
@@ -333,7 +336,7 @@ impl Desktop {
         );
         let o = area.min;
         let width = area.width();
-        let ready = self.auth.is_none() && self.activity.is_none() && self.issuing.is_none();
+        let ready = self.auth.is_none() && self.issuing.is_none() && self.actions.is_none();
         text(ui, o, "T H I S   D E V I C E", 10.0, MUTED, false);
         text(
             ui,
@@ -625,7 +628,8 @@ impl Desktop {
             );
         }
         let connect_rect = at(o, form_width + 10.0, 349.0, 112.0, 50.0);
-        let connect = button(ui, connect_rect, ready, "    连接");
+        let connect_ready = ready && !self.kind_busy(self.outgoing_camera);
+        let connect = button(ui, connect_rect, connect_ready, "    连接");
         icon(
             ui,
             at(connect_rect.min, 18.0, 15.0, 20.0, 20.0),
@@ -634,7 +638,7 @@ impl Desktop {
         );
         let enter = (id.lost_focus() || verification.lost_focus())
             && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        if ready && (connect.clicked() || enter) {
+        if connect_ready && (connect.clicked() || enter) {
             if let Some(backend) = account {
                 let target = self.remote_code.trim().to_owned();
                 if target.is_empty() {
@@ -658,7 +662,7 @@ impl Desktop {
                     egui::Sense::click(),
                 )
                 .clicked()
-                && self.activity.is_none()
+                && self.auth.is_none()
             {
                 self.outgoing_camera = camera;
             }
@@ -931,7 +935,7 @@ impl Desktop {
             } else if button(
                 ui,
                 at(o, w - 154.0, y + 7.0, 84.0, 32.0),
-                device.online && self.activity.is_none(),
+                device.online && !self.kind_busy(false),
                 "连接",
             )
             .clicked()
@@ -940,7 +944,7 @@ impl Desktop {
             }
             if !is_own
                 && device.online
-                && self.activity.is_none()
+                && !self.kind_busy(true)
                 && link(
                     ui,
                     &format!("device_camera_{}", device.id),
@@ -1194,7 +1198,7 @@ impl Desktop {
                         126.0,
                         36.0,
                     ),
-                    self.activity.is_none() && self.issuing.is_none(),
+                    !self.any_activity() && self.issuing.is_none(),
                     if self.guest {
                         "退出访客模式"
                     } else {
@@ -1358,7 +1362,7 @@ impl Desktop {
             )
             .clicked()
         {
-            if self.activity.is_some() {
+            if self.any_activity() {
                 self.update_notice = "请先结束远程连接，再重启更新。".into();
             } else if let Some(prepared) = &self.prepared_update {
                 match updater::install(prepared) {
@@ -1656,7 +1660,7 @@ impl Desktop {
         ui.label("保存后重新登录生效。");
         if ui
             .add_enabled(
-                self.auth.is_none() && self.activity.is_none() && self.issuing.is_none(),
+                self.auth.is_none() && !self.any_activity() && self.issuing.is_none(),
                 primary("保存设置"),
             )
             .clicked()
@@ -2034,7 +2038,7 @@ impl Desktop {
                     .is_some_and(|c| c.device != id)
                 {
                     ui.label("授权仅用于无人值守连接测速。");
-                    ui.add_enabled_ui(self.activity.is_none(), |ui| {
+                    ui.add_enabled_ui(!self.any_activity(), |ui| {
                         trust = ui.button("授权此设备").clicked();
                         revoke = ui.button("撤销授权").clicked();
                     });

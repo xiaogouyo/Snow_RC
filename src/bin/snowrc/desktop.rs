@@ -481,6 +481,14 @@ struct Snapshot {
 }
 
 struct Desktop {
+    actions: Option<Inbox<String>>,
+    camera_activity: Option<Inbox<String>>,
+    camera_stop: Option<watch::Sender<bool>>,
+    camera_viewer: Option<remote::Viewer>,
+    camera_pending_recent: Option<RecentDevice>,
+    network_policy: watch::Sender<crate::network::Policy>,
+    network_saved: crate::network::Policy,
+    network_scheduler: Arc<crate::network::Scheduler>,
     recording_directory: PathBuf,
     recording_draft: String,
     recording_picker: Option<Inbox<Option<PathBuf>>>,
@@ -591,6 +599,13 @@ impl Desktop {
     }
 
     fn new(runtime: tokio::runtime::Handle) -> Self {
+        let network_saved = data_folder()
+            .ok()
+            .and_then(|p| fs::read(p.join("network-performance.json")).ok())
+            .and_then(|b| serde_json::from_slice::<crate::network::Policy>(&b).ok())
+            .filter(|p| p.valid())
+            .unwrap_or_default();
+        let (network_policy, _) = watch::channel(network_saved);
         let recording_directory = data_folder()
             .map(|p| crate::recording::load_directory(&p.join("recording.json")))
             .unwrap_or_else(|_| crate::recording::default_directory());
@@ -608,6 +623,14 @@ impl Desktop {
             |settings| settings.code,
         );
         let mut desktop = Self {
+            actions: None,
+            camera_activity: None,
+            camera_stop: None,
+            camera_viewer: None,
+            camera_pending_recent: None,
+            network_policy,
+            network_saved,
+            network_scheduler: Arc::new(crate::network::Scheduler::default()),
             recording_draft: recording_directory.to_string_lossy().into_owned(),
             recording_directory,
             recording_picker: None,
@@ -710,6 +733,7 @@ impl Desktop {
     }
 
     fn sign_out(&mut self) -> Result<()> {
+        ensure!(!self.any_activity(), "请先停止桌面和摄像头连接再退出账号");
         if self.guest
             && let Some(backend) = self.backend.clone()
         {
@@ -827,8 +851,27 @@ impl Desktop {
     }
 
     fn start(&mut self, task: impl Future<Output = Result<String>> + Send + 'static, status: &str) {
+        if self.actions.is_some() {
+            return;
+        }
         self.message(status, false);
-        self.activity = Some(self.runtime.spawn(task));
+        self.actions = Some(self.runtime.spawn(task));
+    }
+
+    fn any_activity(&self) -> bool {
+        self.activity.is_some() || self.camera_activity.is_some() || self.actions.is_some()
+    }
+    fn kind_busy(&self, camera: bool) -> bool {
+        if camera {
+            self.camera_activity.is_some()
+        } else {
+            self.activity.is_some()
+        }
+    }
+    fn stop_all(&self) {
+        for stop in [&self.stop, &self.camera_stop].into_iter().flatten() {
+            stop.send_replace(true);
+        }
     }
 
     fn guest_action(&mut self, action: GuestAction) {
@@ -838,12 +881,16 @@ impl Desktop {
         }
         if matches!(&action, GuestAction::Connect(_)) {
             let (stop, _) = watch::channel(false);
-            let (viewer, _) = if self.outgoing_camera {
-                remote::Viewer::new_camera(stop)
+            let (viewer, _) = remote::Viewer::with_network(
+                stop,
+                self.outgoing_camera,
+                self.network_policy.clone(),
+            );
+            if self.outgoing_camera {
+                self.camera_viewer = Some(viewer);
             } else {
-                remote::Viewer::new(stop)
-            };
-            self.viewer = Some(viewer);
+                self.viewer = Some(viewer);
+            }
         }
         self.guest_action = Some(action);
         let server = self.server.clone();
@@ -872,7 +919,7 @@ impl Desktop {
     }
 
     fn open_login(&mut self) {
-        if self.auth.is_none() && self.activity.is_none() && self.issuing.is_none() {
+        if self.auth.is_none() && !self.any_activity() && self.issuing.is_none() {
             self.message("", false);
             self.account_form = Some(AccountForm::Login);
         }
@@ -890,6 +937,17 @@ impl Desktop {
         access: Option<Access>,
     ) {
         let camera = access == Some(Access::Camera) || (session.is_none() && self.outgoing_camera);
+        if self.kind_busy(camera) {
+            self.message(
+                if camera {
+                    "摄像头连接正在运行，请先断开该路。"
+                } else {
+                    "远控连接正在运行，请先断开该路。"
+                },
+                true,
+            );
+            return;
+        }
         let camera_device = if access == Some(Access::Camera) {
             let Some(device) = self.camera_devices.get(self.camera_selected) else {
                 self.message("未检测到所选摄像头，请刷新设备列表。", true);
@@ -899,7 +957,7 @@ impl Desktop {
         } else {
             None
         };
-        self.pending_recent = if session.is_none() && !self.guest {
+        let pending_recent = if session.is_none() && !self.guest {
             Some(RecentDevice {
                 device: target.clone(),
                 name: self
@@ -914,14 +972,16 @@ impl Desktop {
         } else {
             None
         };
+        if camera {
+            self.camera_pending_recent = pending_recent;
+        } else {
+            self.pending_recent = pending_recent;
+        }
         let (stop, mut stopped) = watch::channel(false);
         let mut connection_status = None;
         let viewer = if session.is_none() && (!self.outgoing_unattended || camera) {
-            let (mut viewer, io) = if camera {
-                remote::Viewer::new_camera(stop.clone())
-            } else {
-                remote::Viewer::new(stop.clone())
-            };
+            let (mut viewer, io) =
+                remote::Viewer::with_network(stop.clone(), camera, self.network_policy.clone());
             viewer.set_title(
                 self.snapshot
                     .devices
@@ -930,52 +990,92 @@ impl Desktop {
                     .map_or_else(|| "远程设备".into(), |d| d.name.clone()),
             );
             connection_status = Some(viewer.status_sender());
-            self.viewer = Some(viewer);
+            if camera {
+                self.camera_viewer = Some(viewer);
+            } else {
+                self.viewer = Some(viewer);
+            }
             Some(io)
         } else {
             None
         };
-        self.stop = Some(stop);
+        if camera {
+            self.camera_stop = Some(stop);
+        } else {
+            self.stop = Some(stop);
+        }
         let microphone_io = if access == Some(Access::Camera) {
             let (microphone, io) = remote::host_audio_pair();
             self.microphone = Some(microphone);
             Some(io)
         } else {
-            self.microphone = None;
             None
         };
         let unattended = self.outgoing_unattended && !camera;
         let guest = self.guest;
-        self.start(async move {
+        let network = self.network_scheduler.clone();
+        let task = async move {
             let hosting = session.is_some();
             let id = match session {
                 Some(id) => id,
                 None => {
-                    let created=backend.call::<Session>(if guest { Request::JoinCode { code: target, camera } } else { Request::Begin { target, unattended, camera } }).await?;
-                    if created.camera!=camera {
-                        let _=backend.change(Request::End{id:created.id.clone()}).await;
+                    let created = backend
+                        .call::<Session>(if guest {
+                            Request::JoinCode {
+                                code: target,
+                                camera,
+                            }
+                        } else {
+                            Request::Begin {
+                                target,
+                                unattended,
+                                camera,
+                            }
+                        })
+                        .await?;
+                    if created.camera != camera {
+                        let _ = backend
+                            .change(Request::End {
+                                id: created.id.clone(),
+                            })
+                            .await;
                         bail!("服务端不支持摄像头请求，请升级服务端");
                     }
                     created.id
-                },
+                }
             };
             let result = async {
                 if hosting {
-                    backend.change(Request::Decide { id: id.clone(), accept: true }).await?;
+                    backend
+                        .change(Request::Decide {
+                            id: id.clone(),
+                            accept: true,
+                        })
+                        .await?;
                 } else {
-                    if let Some(status)=&connection_status{status.send_replace(remote::ConnectionStatus::phase(remote::ConnectionStage::Approval));}
-                    timeout(Duration::from_secs(90),async {
-                    loop {
-                        match backend.session(&id).await?.status {
-                            Status::Approved => break,
-                            Status::Pending => sleep(POLL).await,
-                            Status::Closed => bail!("对方拒绝了请求，或请求已过期"),
-                        }
+                    if let Some(status) = &connection_status {
+                        status.send_replace(remote::ConnectionStatus::phase(
+                            remote::ConnectionStage::Approval,
+                        ));
                     }
-                    Ok::<(),anyhow::Error>(())
-                    }).await.context("等待确认超时")??;
+                    timeout(Duration::from_secs(90), async {
+                        loop {
+                            match backend.session(&id).await?.status {
+                                Status::Approved => break,
+                                Status::Pending => sleep(POLL).await,
+                                Status::Closed => bail!("对方拒绝了请求，或请求已过期"),
+                            }
+                        }
+                        Ok::<(), anyhow::Error>(())
+                    })
+                    .await
+                    .context("等待确认超时")??;
                 }
-                if let Some(status)=&connection_status{status.send_replace(remote::ConnectionStatus::phase(remote::ConnectionStage::Negotiating));}
+                if let Some(status) = &connection_status {
+                    status.send_replace(remote::ConnectionStatus::phase(
+                        remote::ConnectionStage::Negotiating,
+                    ));
+                }
                 backend.peer(&id).await
             };
             let ready = tokio::select! {
@@ -986,36 +1086,51 @@ impl Desktop {
                 None => Ok("连接已停止。".into()),
                 Some(Err(error)) => Err(error),
                 Some(Ok(peer)) => {
-                let result = tokio::select! {
-                    result = async {
-                        if let Some(access) = access {
-                            if access==Access::Camera {
-                                remote::share_camera(&backend,&id,&peer,camera_device.context("未选择摄像头")?,microphone_io.context("麦克风权限状态未初始化")?).await?;
-                                Ok("摄像头共享已结束。".into())
+                    let result = tokio::select! {
+                        result = async {
+                            if let Some(access) = access {
+                                if access==Access::Camera {
+                                    remote::share_camera(&backend,&id,&peer,camera_device.context("未选择摄像头")?,microphone_io.context("麦克风权限状态未初始化")?,network.clone()).await?;
+                                    Ok("摄像头共享已结束。".into())
+                                } else {
+                                    remote::share(&backend, &id, &peer, access,network.clone()).await?;
+                                    Ok("屏幕共享已结束。".into())
+                                }
+                            } else if let Some(io) = viewer {
+                                remote::view(&backend, &id, &peer, io).await?;
+                                Ok(if camera {"摄像头观看已结束。"}else{"远程桌面已结束。"}.into())
+                            } else if hosting {
+                                respond(&backend, &id, &peer).await?;
+                                Ok("对方已结束连接。".into())
                             } else {
-                                remote::share(&backend, &id, &peer, access).await?;
-                                Ok("屏幕共享已结束。".into())
+                                let (median, p95) = probe(&backend, &id, &peer).await?;
+                                Ok(format!("连接测试成功 · 往返延迟中位数 {median:.1} ms，P95 {p95:.1} ms"))
                             }
-                        } else if let Some(io) = viewer {
-                            remote::view(&backend, &id, &peer, io).await?;
-                            Ok(if camera {"摄像头观看已结束。"}else{"远程桌面已结束。"}.into())
-                        } else if hosting {
-                            respond(&backend, &id, &peer).await?;
-                            Ok("对方已结束连接。".into())
-                        } else {
-                            let (median, p95) = probe(&backend, &id, &peer).await?;
-                            Ok(format!("连接测试成功 · 往返延迟中位数 {median:.1} ms，P95 {p95:.1} ms"))
-                        }
-                    } => result,
-                    _ = stopped.wait_for(|value| *value) => Ok("连接已停止。".into()),
-                };
-                let _ = peer.close().await;
-                result
+                        } => result,
+                        _ = stopped.wait_for(|value| *value) => Ok("连接已停止。".into()),
+                    };
+                    let _ = peer.close().await;
+                    result
                 }
             };
             let _ = backend.change(Request::End { id }).await;
             result
-        }, if access==Some(Access::Camera) { "摄像头正在共享；麦克风需另行授权，点击「停止连接」可结束全部共享。" } else if access.is_some() { "正在共享主屏幕；点击「停止连接」可立即结束。" } else { "正在建立连接…" });
+        };
+        if camera {
+            self.camera_activity = Some(self.runtime.spawn(task));
+        } else {
+            self.activity = Some(self.runtime.spawn(task));
+        }
+        self.message(
+            if access == Some(Access::Camera) {
+                "摄像头正在共享；麦克风需另行授权。"
+            } else if access.is_some() {
+                "正在共享主屏幕。"
+            } else {
+                "正在建立连接…"
+            },
+            false,
+        );
     }
 }
 
@@ -1073,7 +1188,7 @@ impl Desktop {
     }
 
     fn incoming(&mut self, ui: &mut egui::Ui, backend: &Arc<Backend>) {
-        if !self.receive || self.activity.is_some() || self.trust.is_some() {
+        if !self.receive || self.trust.is_some() {
             return;
         }
         if self.unattended
@@ -1081,7 +1196,7 @@ impl Desktop {
                 .snapshot
                 .pending
                 .iter()
-                .find(|session| session.unattended && !session.camera)
+                .find(|session| session.unattended && !session.camera && !self.kind_busy(false))
         {
             let id = session.id.clone();
             self.snapshot.pending.retain(|session| session.id != id);
@@ -1098,11 +1213,13 @@ impl Desktop {
             );
         }
         let mut choice = None;
+        let busy = [self.kind_busy(false), self.kind_busy(true)];
         for session in self
             .snapshot
             .pending
             .iter()
             .filter(|session| !session.unattended)
+            .filter(|session| !busy[usize::from(session.camera)])
         {
             let name = self
                 .snapshot
@@ -1234,6 +1351,22 @@ impl Desktop {
 
 impl eframe::App for Desktop {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        let policy = *self.network_policy.borrow();
+        if policy != self.network_saved && policy.valid() {
+            let saved = (|| -> Result<()> {
+                let folder = data_folder()?;
+                fs::create_dir_all(&folder)?;
+                fs::write(
+                    folder.join("network-performance.json"),
+                    serde_json::to_vec(&policy)?,
+                )?;
+                Ok(())
+            })();
+            self.network_saved = policy;
+            if let Err(error) = saved {
+                self.message(format!("无法保存网络偏好：{error}"), true);
+            }
+        }
         if let Some(result) = Self::collect(&self.runtime, &mut self.recording_picker) {
             match result {
                 Ok(Some(path)) => self.recording_draft = path.to_string_lossy().into_owned(),
@@ -1346,8 +1479,13 @@ impl eframe::App for Desktop {
                     self.message("注册成功，请重新输入密码登录。", false);
                 }
                 Err(error) => {
+                    let preview = if self.outgoing_camera {
+                        &mut self.camera_viewer
+                    } else {
+                        &mut self.viewer
+                    };
                     if matches!(&self.guest_action, Some(GuestAction::Connect(_)))
-                        && let Some(viewer) = &mut self.viewer
+                        && let Some(viewer) = preview
                     {
                         viewer.finish(&Err(anyhow!("{error:#}")));
                     }
@@ -1397,6 +1535,40 @@ impl eframe::App for Desktop {
                         if let Err(error) = save_recent(&self.recent) {
                             self.message(format!("无法保存连接历史：{error}"), true);
                         }
+                    }
+                    self.message(status, false);
+                }
+                Err(error) => self.message(error.to_string(), true),
+            }
+        }
+        if let Some(result) = Self::collect(&self.runtime, &mut self.actions) {
+            match result {
+                Ok(message) => self.message(message, false),
+                Err(error) => self.message(error.to_string(), true),
+            }
+        }
+        if let Some(result) = Self::collect(&self.runtime, &mut self.camera_activity) {
+            if let Some(viewer) = &mut self.camera_viewer
+                && viewer.is_active()
+            {
+                viewer.finish(&result);
+            }
+            self.camera_stop = None;
+            self.microphone = None;
+            self.next_refresh = Instant::now();
+            match result {
+                Ok(status) => {
+                    if status != "连接已停止。"
+                        && let Some(entry) = self.camera_pending_recent.take()
+                    {
+                        self.recent.retain(|r| {
+                            !(r.device == entry.device
+                                && r.email == entry.email
+                                && r.origin == entry.origin)
+                        });
+                        self.recent.insert(0, entry);
+                        self.recent.truncate(10);
+                        let _ = save_recent(&self.recent);
                     }
                     self.message(status, false);
                 }
@@ -1484,17 +1656,28 @@ impl eframe::App for Desktop {
             viewer.set_recording_directory(self.recording_directory.clone());
             viewer.show_window(ctx);
         }
+        if let Some(viewer) = &mut self.camera_viewer {
+            viewer.set_recording_directory(self.recording_directory.clone());
+            viewer.show_window(ctx);
+        }
+        let preview = if self.outgoing_camera {
+            self.camera_viewer.as_ref()
+        } else {
+            self.viewer.as_ref()
+        };
         if matches!(&self.guest_action, Some(GuestAction::Connect(_)))
-            && self
-                .viewer
-                .as_ref()
-                .is_some_and(|viewer| viewer.stop_requested() || viewer.is_closed())
+            && preview.is_some_and(|viewer| viewer.stop_requested() || viewer.is_closed())
         {
             self.guest_action = None;
             if let Some(task) = self.auth.take() {
                 task.abort();
             }
-            if let Some(viewer) = &mut self.viewer
+            let preview = if self.outgoing_camera {
+                &mut self.camera_viewer
+            } else {
+                &mut self.viewer
+            };
+            if let Some(viewer) = preview
                 && viewer.is_active()
             {
                 viewer.finish(&Ok("连接已停止。".into()));
@@ -1506,21 +1689,26 @@ impl eframe::App for Desktop {
             .is_some_and(|viewer| viewer.is_closed())
         {
             self.viewer = None;
-            self.guest_action = None;
+        }
+        if self.camera_viewer.as_ref().is_some_and(|v| v.is_closed()) {
+            self.camera_viewer = None;
         }
         self.confirm_trust(ctx);
         self.microphone_permission(ctx);
         self.login_modal(ctx);
         // Network jobs are polled promptly; a disconnected idle window has no timer.
-        let interval = if self
-            .viewer
-            .as_ref()
-            .is_some_and(|viewer| viewer.is_active())
+        let interval = if self.camera_viewer.as_ref().is_some_and(|v| v.is_active())
+            || self
+                .viewer
+                .as_ref()
+                .is_some_and(|viewer| viewer.is_active())
         {
             Some(Duration::from_millis(25))
         } else if self.auth.is_some()
             || self.issuing.is_some()
             || self.activity.is_some()
+            || self.actions.is_some()
+            || self.camera_activity.is_some()
             || self.update_check.is_some()
             || self.update_download.is_some()
             || self.refresh.is_some()
@@ -1606,6 +1794,33 @@ pub fn run(runtime: tokio::runtime::Handle) -> Result<()> {
 #[cfg(test)]
 mod developer_tests {
     use super::*;
+    #[test]
+    fn parallel_connections_have_separate_stops_and_actions_do_not_replace_them() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let mut app = Desktop::new(runtime.handle().clone());
+        let (stop, mut desktop_stopped) = watch::channel(false);
+        let (camera_stop, mut camera_stopped) = watch::channel(false);
+        app.stop = Some(stop.clone());
+        app.camera_stop = Some(camera_stop.clone());
+        app.activity = Some(runtime.spawn(async move {
+            let _ = desktop_stopped.wait_for(|v| *v).await;
+            Ok("desktop ended".into())
+        }));
+        app.camera_activity = Some(runtime.spawn(async move {
+            let _ = camera_stopped.wait_for(|v| *v).await;
+            Ok("camera ended".into())
+        }));
+        let desktop_id = app.activity.as_ref().unwrap().id();
+        let camera_id = app.camera_activity.as_ref().unwrap().id();
+        app.start(async { Ok("request declined".into()) }, "test action");
+        assert_eq!(app.activity.as_ref().unwrap().id(), desktop_id);
+        assert_eq!(app.camera_activity.as_ref().unwrap().id(), camera_id);
+        stop.send_replace(true);
+        assert!(!*camera_stop.borrow());
+        assert!(app.kind_busy(false) && app.kind_busy(true));
+        app.stop_all();
+        assert!(*camera_stop.borrow());
+    }
 
     #[test]
     fn pasted_invitation_extracts_both_fields_and_ignores_download_url() {

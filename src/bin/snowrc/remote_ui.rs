@@ -22,6 +22,107 @@ pub(super) fn visuals() -> egui::Visuals {
 }
 
 impl Viewer {
+    fn network_menu(&mut self, ui: &mut egui::Ui) {
+        let mut policy = *self.network.borrow();
+        let before = policy;
+        ui.menu_button("网络 ▾", |ui| {
+            ui.set_min_width(275.0);
+            ui.label(egui::RichText::new("两路共享的网络稳定策略").strong());
+            for (priority, label) in [
+                (crate::network::Priority::Desktop, "远控优先"),
+                (crate::network::Priority::Camera, "摄像头优先"),
+                (crate::network::Priority::Balanced, "两路均衡"),
+            ] {
+                ui.radio_value(&mut policy.priority, priority, label);
+            }
+            ui.separator();
+            for (camera, label) in [(false, "远控目标帧率"), (true, "摄像头目标帧率")]
+            {
+                ui.horizontal(|ui| {
+                    ui.label(label);
+                    let value = if camera {
+                        &mut policy.camera_fps
+                    } else {
+                        &mut policy.desktop_fps
+                    };
+                    egui::ComboBox::from_id_salt(("network_fps", camera))
+                        .selected_text(format!("{value} FPS"))
+                        .show_ui(ui, |ui| {
+                            for fps in [5, 10, 15, 24, 30] {
+                                ui.selectable_value(value, fps, format!("{fps} FPS"));
+                            }
+                        });
+                });
+            }
+            ui.horizontal(|ui| {
+                ui.label("可用上传带宽预算");
+                egui::ComboBox::from_id_salt("network_upload_budget")
+                    .selected_text(format!("{} Mbps", policy.upload_mbps))
+                    .show_ui(ui, |ui| {
+                        for mbps in [1, 2, 4, 8, 16, 32, 64, 128] {
+                            ui.selectable_value(
+                                &mut policy.upload_mbps,
+                                mbps,
+                                format!("{mbps} Mbps"),
+                            );
+                        }
+                    });
+            });
+            ui.checkbox(
+                &mut policy.adaptive_desktop,
+                "允许远控自适应画质以接近目标帧率",
+            );
+            ui.separator();
+            ui.small("两路同步生效；预算填写被控端可用上传带宽。");
+            ui.small("摄像头保留原生画质，优先调整发送频率。");
+            ui.small("实际帧率取决于设备、带宽与延迟，无法硬性保证。");
+        });
+        if policy != before && policy.valid() {
+            self.network.send_replace(policy);
+        }
+    }
+    fn network_status(&self, ctx: &egui::Context) {
+        if self.texture.is_none() || self.status.borrow().stage != ConnectionStage::Connected {
+            return;
+        }
+        let policy = *self.network.borrow();
+        let fps = self.network_frames.fps();
+        let target = policy.fps(self.camera);
+        let supported = *self.network_supported.borrow();
+        egui::TopBottomPanel::bottom(egui::Id::new(("session_network_status", self.camera)))
+            .show_separator_line(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(SIDEBAR)
+                    .inner_margin(egui::Margin::symmetric(16, 5)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.small(format!(
+                        "{} · 实际 {:.1} FPS / 目标 {target} FPS",
+                        policy.label(),
+                        fps
+                    ));
+                    if !supported {
+                        ui.colored_label(MUTED, "等待对方确认网络设置；旧客户端需升级。");
+                    } else if self.started.elapsed() > Duration::from_secs(4)
+                        && fps < f64::from(target) * 0.8
+                    {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(170, 117, 35),
+                            "未达到目标：设备性能、延迟或可用带宽不足。",
+                        );
+                    }
+                    if let Some(texture) = &self.texture {
+                        ui.small(format!(
+                            "当前 {} × {}",
+                            texture.size()[0],
+                            texture.size()[1]
+                        ));
+                    }
+                });
+            });
+    }
     pub fn set_recording_directory(&mut self, directory: PathBuf) {
         self.recording_directory = directory;
     }
@@ -147,7 +248,7 @@ impl Viewer {
         if matches!(status, State::Idle) && self.recording_notice.is_empty() {
             return;
         }
-        egui::TopBottomPanel::bottom("local_recording_status")
+        egui::TopBottomPanel::bottom(egui::Id::new(("local_recording_status", self.camera)))
             .show_separator_line(false)
             .frame(
                 egui::Frame::new()
@@ -201,8 +302,9 @@ impl Viewer {
     }
     pub(super) fn window_chrome(&mut self, ctx: &egui::Context) {
         self.recording_status(ctx);
+        self.network_status(ctx);
         if !self.fullscreen {
-            egui::TopBottomPanel::top("remote_title")
+            egui::TopBottomPanel::top(egui::Id::new(("remote_title", self.camera)))
                 .exact_height(44.0)
                 .show_separator_line(false)
                 .frame(egui::Frame::new().fill(SIDEBAR))
@@ -275,7 +377,7 @@ impl Viewer {
                                 self.stop_recording();
                                 self.release();
                                 self.closed = true;
-                                let _ = self.stop.send(true);
+                                let _ = self.stop.send_replace(true);
                             }
                             ctx.send_viewport_cmd(command);
                         }
@@ -319,6 +421,7 @@ impl Viewer {
                     ui.label(egui::RichText::new(label).size(13.0));
                     ui.add_space(10.0);
                     self.recording_button(ui);
+                    self.network_menu(ui);
                     let desktop = ui.menu_button("     桌面 ▾", |ui| {
                         ui.set_min_width(205.0);
                         ui.label(egui::RichText::new("画面缩放").color(MUTED));
@@ -394,7 +497,7 @@ impl Viewer {
                         .clicked()
                     {
                         self.release();
-                        let _ = self.stop.send(true);
+                        let _ = self.stop.send_replace(true);
                         if !active {
                             self.closed = true;
                         }
@@ -491,6 +594,7 @@ impl Viewer {
                     ui.separator();
                     ui.label("最高原生画质");
                     self.recording_button(ui);
+                    self.network_menu(ui);
                     ui.menu_button(
                         if self.fit {
                             "自适应 ▾"
@@ -525,7 +629,7 @@ impl Viewer {
                         )
                         .clicked()
                     {
-                        let _ = self.stop.send(true);
+                        let _ = self.stop.send_replace(true);
                         if !self.is_active() {
                             self.closed = true;
                         }
@@ -591,6 +695,28 @@ fn quality_label(quality: u8) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn parallel_windows_share_policy_but_not_lifetime() {
+        let (policy, _) = watch::channel(crate::network::Policy::default());
+        let (desktop_stop, _) = watch::channel(false);
+        let (camera_stop, _) = watch::channel(false);
+        let (desktop, mut desktop_io) =
+            Viewer::with_network(desktop_stop.clone(), false, policy.clone());
+        let (camera, mut camera_io) =
+            Viewer::with_network(camera_stop.clone(), true, policy.clone());
+        let selected = crate::network::Policy {
+            priority: crate::network::Priority::Camera,
+            ..Default::default()
+        };
+        camera.network.send_replace(selected);
+        assert_eq!(*desktop_io.network.borrow_and_update(), selected);
+        assert_eq!(*camera_io.network.borrow_and_update(), selected);
+        drop(desktop);
+        assert!(*desktop_stop.borrow());
+        assert!(!*camera_stop.borrow());
+        drop(camera);
+        assert!(*camera_stop.borrow());
+    }
     #[test]
     fn old_audio_approval_or_rejection_cannot_start_or_cancel_new_recording() {
         let (stop, _) = watch::channel(false);

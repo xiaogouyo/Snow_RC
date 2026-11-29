@@ -191,18 +191,29 @@ pub(super) async fn view(
     Ok(())
 }
 
-struct Reset(watch::Sender<HostState>);
+struct Reset(
+    watch::Sender<HostState>,
+    Option<Arc<crate::network::Scheduler>>,
+);
 impl Drop for Reset {
     fn drop(&mut self) {
         self.0.send_replace(HostState::Off);
+        if let Some(network) = &self.1 {
+            network.audio(0);
+        }
     }
 }
-pub(super) async fn share(channel: Arc<RTCDataChannel>, mut io: HostAudioIo) -> Result<()> {
+pub(super) async fn share(
+    channel: Arc<RTCDataChannel>,
+    mut io: HostAudioIo,
+    network: Arc<crate::network::Scheduler>,
+) -> Result<()> {
     share_inner(
         channel,
         &mut io,
         windows::default_desktop,
         crate::microphone::Capture::start,
+        Some(network),
     )
     .await
 }
@@ -211,8 +222,9 @@ async fn share_inner(
     io: &mut HostAudioIo,
     desktop: fn() -> bool,
     start: impl Fn() -> Result<crate::microphone::Capture>,
+    network: Option<Arc<crate::network::Scheduler>>,
 ) -> Result<()> {
-    let _reset = Reset(io.state.clone());
+    let _reset = Reset(io.state.clone(), network.clone());
     wait_open(&channel).await?;
     let (tx, mut commands) = mpsc::channel(4);
     channel.on_message(Box::new(move |packet| {
@@ -233,6 +245,11 @@ async fn share_inner(
     let mut last_request = None;
     let mut check = tokio::time::interval(Duration::from_millis(50));
     loop {
+        if capture.is_none()
+            && let Some(network) = &network
+        {
+            network.audio(0);
+        }
         tokio::select! {
             command=commands.recv()=>{
                 let Some(command)=command else{break};
@@ -252,7 +269,7 @@ async fn share_inner(
             packet=async{match capture.as_mut(){Some(c)=>c.packets.recv().await,None=>std::future::pending().await}}=>{
                 let Some(current)=id.clone() else{continue};
                 match packet {
-                    Some(Ok(crate::microphone::Packet::Ready(actual)))=>{format=Some(actual);send(&channel,Message::Granted{id:current.clone(),format:actual}).await?;io.state.send_replace(HostState::Active(current));},
+                    Some(Ok(crate::microphone::Packet::Ready(actual)))=>{format=Some(actual);if let Some(network)=&network{network.audio(actual.rate as usize*actual.channels as usize*2);}send(&channel,Message::Granted{id:current.clone(),format:actual}).await?;io.state.send_replace(HostState::Active(current));},
                     Some(Ok(crate::microphone::Packet::Samples(bytes)))=>{
                         let f=format.context("麦克风格式未就绪")?;
                         if channel.buffered_amount().await>f.rate as usize*f.channels as usize*4 {capture=None;id=None;io.state.send_replace(HostState::Failed("麦克风传输拥堵，采集已停止".into()));send(&channel,Message::Denied{id:current,message:"麦克风传输拥堵，有声录像已停止".into()}).await?;continue;}
@@ -322,6 +339,7 @@ mod tests {
                     started.fetch_add(1, Ordering::SeqCst);
                     Ok(crate::microphone::Capture::synthetic(stop.clone()))
                 },
+                None,
             )
             .await
         });
