@@ -8,6 +8,8 @@ use std::future::Future;
 mod design;
 #[path = "screens.rs"]
 mod screens;
+#[path = "update_feed.rs"]
+mod update_feed;
 #[path = "update_mirrors.rs"]
 mod update_mirrors;
 #[path = "updater.rs"]
@@ -39,10 +41,15 @@ fn release_version(tag: &str) -> Option<(u32, u32, u32)> {
 }
 
 async fn check_release() -> Result<Option<updater::Available>> {
-    let releases: Vec<GithubRelease> = Client::builder()
+    let http = Client::builder()
         .timeout(Duration::from_secs(10))
         .user_agent(concat!("SnowRC/", env!("CARGO_PKG_VERSION")))
-        .build()?
+        .build()?;
+    let current = release_version(env!("CARGO_PKG_VERSION")).context("invalid current version")?;
+    if let Ok(result) = update_feed::check(&http, current).await {
+        return Ok(result);
+    }
+    let releases: Vec<GithubRelease> = http
         .get("https://api.github.com/repos/xiaogouyo/Snow_RC/releases?per_page=30")
         .send()
         .await?
@@ -986,7 +993,7 @@ impl eframe::App for Desktop {
                     format!("发现新版本 {version}。")
                 }
                 Ok(None) => "没有更新的正式版本。".into(),
-                Err(error) => format!("无法检查更新：{error}"),
+                Err(_) => "暂时无法获取更新信息，请稍后重试。".into(),
             };
         }
         if let Some(result) = Self::collect(&self.runtime, &mut self.update_download) {

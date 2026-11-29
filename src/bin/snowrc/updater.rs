@@ -21,6 +21,7 @@ pub struct Available {
     pub version: String,
     pub binary: Asset,
     pub checksums: Asset,
+    pub expected_hash: Option<String>,
 }
 
 #[derive(Default)]
@@ -33,7 +34,7 @@ pub struct Progress {
 
 #[derive(Serialize, Deserialize)]
 pub struct Prepared {
-    staged: PathBuf,
+    pub(super) staged: PathBuf,
     target: PathBuf,
     hash: String,
     process: u32,
@@ -56,6 +57,7 @@ pub fn select_assets(version: String, assets: Vec<Asset>) -> Option<Available> {
         version,
         binary,
         checksums,
+        expected_hash: None,
     })
 }
 
@@ -205,9 +207,22 @@ async fn download_inner(available: Available, progress: Arc<Progress>) -> Result
         .scan
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .source = "获取官方校验文件".into();
-    let manifest = download_asset(&http, &available.checksums, 64 * 1024, None).await?;
-    let expected = checksum(std::str::from_utf8(&manifest)?, &available.binary.name)?;
+        .source = "核对官方校验信息".into();
+    let expected = if let Some(hash) = &available.expected_hash {
+        hash.clone()
+    } else if let Ok(manifest) = download_asset(&http, &available.checksums, 64 * 1024, None).await
+    {
+        checksum(std::str::from_utf8(&manifest)?, &available.binary.name)?
+    } else {
+        let release = update_feed::check(&http, (0, 0, 0))
+            .await?
+            .context("无法获取官方校验信息")?;
+        ensure!(
+            release.version == available.version && release.binary.size == available.binary.size,
+            "更新信息已变化，请重新检查更新"
+        );
+        release.expected_hash.context("官方校验信息缺失")?
+    };
     let mut selected = None;
     for (index, url) in sources.into_iter().take(5) {
         ensure!(!progress.cancel.load(Ordering::Relaxed), "已取消下载");
