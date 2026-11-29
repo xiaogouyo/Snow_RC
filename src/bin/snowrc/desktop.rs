@@ -7,6 +7,50 @@ use std::future::Future;
 type Inbox<T> = tokio::task::JoinHandle<Result<T>>;
 type DesktopLogin = (String, Arc<Backend>);
 
+const RELEASES: &str = "https://github.com/xiaogouyo/Snow_RC/releases";
+
+#[derive(Deserialize)]
+struct GithubRelease {
+    tag_name: String,
+    draft: bool,
+    prerelease: bool,
+}
+
+fn release_version(tag: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = tag.strip_prefix('v').unwrap_or(tag).split('.');
+    let version = (
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+    );
+    parts.next().is_none().then_some(version)
+}
+
+async fn check_release() -> Result<Option<String>> {
+    let releases: Vec<GithubRelease> = Client::builder()
+        .timeout(Duration::from_secs(10))
+        .user_agent(concat!("SnowRC/", env!("CARGO_PKG_VERSION")))
+        .build()?
+        .get("https://api.github.com/repos/xiaogouyo/Snow_RC/releases?per_page=30")
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let current = release_version(env!("CARGO_PKG_VERSION")).context("invalid current version")?;
+    Ok(newer_release(releases, current))
+}
+
+fn newer_release(releases: Vec<GithubRelease>, current: (u32, u32, u32)) -> Option<String> {
+    releases
+        .into_iter()
+        .filter(|release| !release.draft && !release.prerelease)
+        .filter_map(|release| release_version(&release.tag_name))
+        .filter(|version| *version > current)
+        .max()
+        .map(|(major, minor, patch)| format!("v{major}.{minor}.{patch}"))
+}
+
 const DEFAULT_SERVER: &str = "https://rc.snoweven.com";
 const DEVELOPER_NETWORK_FILE: &str = "developer-network.dpapi";
 const DEVELOPER_TAPS: u8 = 10;
@@ -296,6 +340,9 @@ struct Snapshot {
 }
 
 struct Desktop {
+    update_check: Option<Inbox<Option<String>>>,
+    update_notice: String,
+    update_version: Option<String>,
     runtime: tokio::runtime::Handle,
     server: String,
     email: String,
@@ -344,6 +391,9 @@ impl Desktop {
             |settings| settings.code,
         );
         let mut desktop = Self {
+            update_check: None,
+            update_notice: String::new(),
+            update_version: None,
             runtime,
             draft: NetworkSettings {
                 server: server.clone(),
@@ -1162,6 +1212,26 @@ impl Desktop {
                 self.message("已解锁开发者设置。", false);
             }
         });
+        ui.add_space(14.0);
+        card().show(ui, |ui| {
+            ui.heading("软件更新");
+            if ui
+                .add_enabled(self.update_check.is_none(), egui::Button::new("检查更新"))
+                .clicked()
+            {
+                self.update_version = None;
+                self.update_notice = "正在检查 GitHub 版本…".into();
+                self.update_check = Some(self.runtime.spawn(check_release()));
+            }
+            ui.label(&self.update_notice);
+            if let Some(version) = &self.update_version {
+                ui.hyperlink_to(
+                    format!("下载 {version}"),
+                    format!("{RELEASES}/tag/{version}"),
+                );
+            }
+            ui.hyperlink_to("查看所有发行版（含预览版）", RELEASES);
+        });
         if !self.developer.unlocked {
             return;
         }
@@ -1514,6 +1584,16 @@ impl Desktop {
 
 impl eframe::App for Desktop {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        if let Some(result) = Self::collect(&self.runtime, &mut self.update_check) {
+            self.update_notice = match result {
+                Ok(Some(version)) => {
+                    self.update_version = Some(version.clone());
+                    format!("发现新版本 {version}。")
+                }
+                Ok(None) => "没有更新的正式版本。".into(),
+                Err(_) => "无法检查更新，请稍后重试。".into(),
+            };
+        }
         if let Some(result) = Self::collect(&self.runtime, &mut self.auth) {
             match result {
                 Ok(Some((email, backend))) => {
@@ -1748,6 +1828,32 @@ pub fn run(runtime: tokio::runtime::Handle) -> Result<()> {
 #[cfg(test)]
 mod developer_tests {
     use super::*;
+
+    #[test]
+    fn update_check_selects_only_newer_stable_versions_numerically() {
+        let release = |tag: &str, draft, prerelease| GithubRelease {
+            tag_name: tag.into(),
+            draft,
+            prerelease,
+        };
+        assert_eq!(
+            newer_release(
+                vec![
+                    release("v0.0.9", false, false),
+                    release("v0.0.10", false, false),
+                    release("v1.0.0", true, false),
+                    release("v2.0.0", false, true),
+                    release("v3.0.0-rc.1", false, false),
+                ],
+                (0, 0, 4)
+            ),
+            Some("v0.0.10".into())
+        );
+        assert_eq!(
+            newer_release(vec![release("v0.0.4", false, false)], (0, 0, 4)),
+            None
+        );
+    }
 
     #[test]
     fn developer_settings_unlock_on_tenth_consecutive_tap() {
