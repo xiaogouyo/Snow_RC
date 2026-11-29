@@ -17,7 +17,20 @@ struct Admin {
     name: String,
     hash: String,
     attempts: Mutex<Vec<Instant>>,
-    sessions: Mutex<HashMap<Vec<u8>, (i64, String)>>,
+    sessions: Mutex<HashMap<Vec<u8>, WebSession>>,
+}
+
+#[derive(Clone)]
+struct WebSession {
+    expires: i64,
+    csrf: String,
+    identity: Option<(String, i64)>,
+}
+struct Validated {
+    digest: Vec<u8>,
+    csrf: String,
+    identity: Option<(String, i64)>,
+    must_change: bool,
 }
 
 #[derive(serde::Deserialize)]
@@ -32,13 +45,18 @@ struct Action {
 }
 
 pub(super) fn init(store: Arc<Mutex<Store>>) -> Result<Option<Router>> {
-    let (origin, name, hash) = match (
-        std::env::var("SNOWRC_ADMIN_ORIGIN").ok(),
+    let Some(origin) = std::env::var("SNOWRC_ADMIN_ORIGIN")
+        .ok()
+        .or_else(|| std::env::var("SNOWRC_PUBLIC_ORIGIN").ok())
+    else {
+        return Ok(None);
+    };
+    let (name, hash) = match (
         std::env::var("SNOWRC_ADMIN_USER").ok(),
         std::env::var("SNOWRC_ADMIN_HASH").ok(),
     ) {
-        (None, None, None) => return Ok(None),
-        (Some(origin), Some(name), Some(hash)) => (origin, name, hash),
+        (None, None) => (String::new(), String::new()),
+        (Some(name), Some(hash)) => (name, hash),
         _ => anyhow::bail!("incomplete administrator configuration"),
     };
     let url = reqwest::Url::parse(&origin)?;
@@ -46,21 +64,23 @@ pub(super) fn init(store: Arc<Mutex<Store>>) -> Result<Option<Router>> {
         url.scheme() == "https" && url.origin().ascii_serialization() == origin,
         "administrator origin must be an HTTPS origin"
     );
-    ensure!(
-        !name.is_empty() && name.len() <= 80,
-        "invalid administrator username"
-    );
-    let parsed = PasswordHash::new(&hash)
-        .map_err(|_| anyhow::anyhow!("invalid administrator password hash"))?;
-    ensure!(
-        parsed.algorithm.as_str() == "argon2id" && parsed.hash.is_some() && parsed.salt.is_some(),
-        "administrator password must use Argon2id"
-    );
+    ensure!(name.len() <= 254, "invalid administrator username");
+    if !hash.is_empty() {
+        let parsed = PasswordHash::new(&hash)
+            .map_err(|_| anyhow::anyhow!("invalid administrator password hash"))?;
+        ensure!(
+            parsed.algorithm.as_str() == "argon2id"
+                && parsed.hash.is_some()
+                && parsed.salt.is_some(),
+            "administrator password must use Argon2id"
+        );
+    }
     Ok(Some(
         Router::new()
             .route("/admin", get(index))
             .route("/admin/login", post(login))
             .route("/admin/logout", post(logout))
+            .route("/admin/password", get(password_page).post(change_password))
             .route("/admin/sessions/{id}/end", post(end))
             .layer(DefaultBodyLimit::max(4096))
             .with_state(Arc::new(Admin {
@@ -129,9 +149,9 @@ fn login_page(status: StatusCode, notice: &str) -> Response {
             "管理员登录",
             &format!(
                 r#"<section class="panel login"><header>SNOW_RC / 管理控制台</header>
-<h1>管理员登录</h1><p class="muted">此处使用独立管理员账号，不是客户端账号。</p>
+<h1>管理员登录</h1><p class="muted">使用管理员邮箱和密码登录。管理员账号在客户端仅具有普通远控用户权限。</p>
 <p class="bad">{notice}</p><form method="post" action="/admin/login">
-<label>用户名<input name="username" required maxlength="80" autocomplete="username"></label>
+<label>账号<input name="username" required maxlength="254" autocomplete="username"></label>
 <label>密码<input name="password" type="password" required maxlength="128" autocomplete="current-password"></label>
 <button>安全登录</button></form></section>"#
             ),
@@ -146,7 +166,7 @@ fn origin_ok(admin: &Admin, headers: &HeaderMap) -> bool {
         == Some(admin.origin.as_str())
 }
 
-fn session(admin: &Admin, headers: &HeaderMap) -> Option<(Vec<u8>, String)> {
+fn session(admin: &Admin, headers: &HeaderMap) -> Option<Validated> {
     let token = headers
         .get(header::COOKIE)?
         .to_str()
@@ -160,9 +180,25 @@ fn session(admin: &Admin, headers: &HeaderMap) -> Option<(Vec<u8>, String)> {
     }
     let digest = token_hash(token);
     let mut sessions = admin.sessions.lock().ok()?;
-    sessions.retain(|_, (expires, _)| *expires > now());
-    let csrf = sessions.get(&digest)?.1.clone();
-    Some((digest, csrf))
+    sessions.retain(|_, value| value.expires > now());
+    let saved = sessions.get(&digest)?.clone();
+    drop(sessions);
+    let must_change = if let Some((email, revision)) = &saved.identity {
+        let store = admin.store.lock().ok()?;
+        let security = identity::security(&store.db, email).ok()?;
+        if !security.web_admin || security.revision != *revision {
+            return None;
+        }
+        security.must_change
+    } else {
+        false
+    };
+    Some(Validated {
+        digest,
+        csrf: saved.csrf,
+        identity: saved.identity,
+        must_change,
+    })
 }
 
 async fn login(
@@ -173,7 +209,7 @@ async fn login(
     if !origin_ok(&admin, &headers) {
         return safe(StatusCode::FORBIDDEN);
     }
-    if form.username.len() > 80 || form.password.len() > 128 {
+    if form.username.len() > 254 || form.password.len() > 128 {
         return login_page(StatusCode::UNAUTHORIZED, "用户名或密码不正确。");
     }
     {
@@ -187,24 +223,41 @@ async fn login(
         attempts.push(Instant::now());
     }
     let verifier = admin.clone();
-    let accepted = tokio::task::spawn_blocking(move || {
+    let accepted = tokio::task::spawn_blocking(move || -> Option<Option<(String, i64)>> {
+        let address = form.username.trim().to_ascii_lowercase();
+        let store = verifier.store.lock().ok()?;
+        let exists: bool = store
+            .db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM accounts WHERE email=?)",
+                [&address],
+                |r| r.get(0),
+            )
+            .ok()?;
+        if exists {
+            let security = identity::verify(&store.db, &address, &form.password).ok()?;
+            return security
+                .web_admin
+                .then_some(Some((address, security.revision)));
+        }
+        drop(store);
         let verified = PasswordHash::new(&verifier.hash).is_ok_and(|hash| {
             Argon2::default()
                 .verify_password(form.password.as_bytes(), &hash)
                 .is_ok()
         });
-        verified && form.username == verifier.name
+        (verified && !verifier.name.is_empty() && form.username == verifier.name).then_some(None)
     })
     .await
-    .unwrap_or(false);
-    if !accepted {
+    .unwrap_or(None);
+    let Some(principal) = accepted else {
         return login_page(StatusCode::UNAUTHORIZED, "用户名或密码不正确。");
-    }
+    };
     let token = random_token();
     let Ok(mut sessions) = admin.sessions.lock() else {
         return safe(StatusCode::INTERNAL_SERVER_ERROR);
     };
-    sessions.retain(|_, (expires, _)| *expires > now());
+    sessions.retain(|_, value| value.expires > now());
     if let Some((previous, _)) = cookie_digest(&headers) {
         sessions.remove(&previous);
     }
@@ -213,7 +266,11 @@ async fn login(
     }
     sessions.insert(
         token_hash(&token),
-        (now() + SESSION_SECONDS, random_token()),
+        WebSession {
+            expires: now() + SESSION_SECONDS,
+            csrf: random_token(),
+            identity: principal,
+        },
     );
     set_cookie(&token, SESSION_SECONDS)
 }
@@ -242,12 +299,17 @@ fn set_cookie(token: &str, age: i64) -> Response {
     response
 }
 
-fn authorize_action(admin: &Admin, headers: &HeaderMap, form: Action) -> Option<Vec<u8>> {
+fn authorize_action(
+    admin: &Admin,
+    headers: &HeaderMap,
+    form: Action,
+    restricted: bool,
+) -> Option<Vec<u8>> {
     if !origin_ok(admin, headers) {
         return None;
     }
-    let (digest, csrf) = session(admin, headers)?;
-    (csrf == form.csrf).then_some(digest)
+    let session = session(admin, headers)?;
+    (session.csrf == form.csrf && (restricted || !session.must_change)).then_some(session.digest)
 }
 
 async fn logout(
@@ -255,7 +317,7 @@ async fn logout(
     headers: HeaderMap,
     Form(form): Form<Action>,
 ) -> Response {
-    let Some(digest) = authorize_action(&admin, &headers, form) else {
+    let Some(digest) = authorize_action(&admin, &headers, form, true) else {
         return safe(StatusCode::FORBIDDEN);
     };
     let Ok(mut sessions) = admin.sessions.lock() else {
@@ -271,7 +333,7 @@ async fn end(
     Path(id): Path<String>,
     Form(form): Form<Action>,
 ) -> Response {
-    if authorize_action(&admin, &headers, form).is_none() {
+    if authorize_action(&admin, &headers, form, false).is_none() {
         return safe(StatusCode::FORBIDDEN);
     }
     if Uuid::parse_str(&id).is_err() {
@@ -287,10 +349,21 @@ async fn end(
 }
 
 async fn index(State(admin): State<Arc<Admin>>, headers: HeaderMap) -> Response {
-    let Some((_, csrf)) = session(&admin, &headers) else {
+    let Some(session) = session(&admin, &headers) else {
         return login_page(StatusCode::OK, "");
     };
-    match tokio::task::spawn_blocking(move || dashboard(&admin, &csrf)).await {
+    if session.must_change {
+        return safe(Redirect::to("/admin/password"));
+    }
+    match tokio::task::spawn_blocking(move || {
+        let mut body = dashboard(&admin, &session.csrf)?;
+        if session.identity.is_some() {
+            body.push_str("<p><a href=\"/admin/password\">修改账号密码</a></p>");
+        }
+        Ok::<_, anyhow::Error>(body)
+    })
+    .await
+    {
         Ok(Ok(body)) => safe(page("管理控制台", &body)),
         _ => safe(StatusCode::INTERNAL_SERVER_ERROR),
     }
@@ -367,4 +440,256 @@ fn dashboard(admin: &Admin, csrf: &str) -> Result<String> {
     }
     body.push_str("</table></div><p class=\"muted\">每张表最多显示 100 条记录。</p>");
     Ok(body)
+}
+
+#[derive(serde::Deserialize)]
+struct PasswordForm {
+    csrf: String,
+    #[serde(default)]
+    current_password: String,
+    new_password: String,
+    confirm_password: String,
+}
+fn password_form(csrf: &str, forced: bool, notice: &str) -> Response {
+    safe(page(
+        "修改账号密码",
+        &format!(
+            r#"<section class="panel login"><header>SNOWRC / 账号安全</header><h1>{}</h1><p class="muted">完成修改后请使用新密码重新登录网页或客户端。新密码至少 12 个字符。</p><p class="bad">{}</p><form method="post" action="/admin/password"><input type="hidden" name="csrf" value="{}"><label>当前密码<input name="current_password" type="password" maxlength="128" autocomplete="current-password" {}></label><label>新密码<input name="new_password" type="password" required minlength="12" maxlength="128" autocomplete="new-password"></label><label>确认新密码<input name="confirm_password" type="password" required minlength="12" maxlength="128" autocomplete="new-password"></label><button>修改密码并重新登录</button></form><form method="post" action="/admin/logout"><input type="hidden" name="csrf" value="{}"><p><button>取消登录</button></p></form></section>"#,
+            if forced {
+                "首次登录，必须修改密码"
+            } else {
+                "修改账号密码"
+            },
+            escape(notice),
+            escape(csrf),
+            if forced { "" } else { "required" },
+            escape(csrf)
+        ),
+    ))
+}
+async fn password_page(State(admin): State<Arc<Admin>>, headers: HeaderMap) -> Response {
+    let Some(session) = session(&admin, &headers) else {
+        return safe(Redirect::to("/admin"));
+    };
+    if session.identity.is_none() {
+        return safe(StatusCode::FORBIDDEN);
+    }
+    password_form(&session.csrf, session.must_change, "")
+}
+async fn change_password(
+    State(admin): State<Arc<Admin>>,
+    headers: HeaderMap,
+    Form(form): Form<PasswordForm>,
+) -> Response {
+    let Some(session) = session(&admin, &headers) else {
+        return safe(StatusCode::FORBIDDEN);
+    };
+    if !origin_ok(&admin, &headers) || session.csrf != form.csrf {
+        return safe(StatusCode::FORBIDDEN);
+    }
+    let Some((email, revision)) = session.identity else {
+        return safe(StatusCode::FORBIDDEN);
+    };
+    if form.new_password != form.confirm_password {
+        return password_form(&session.csrf, session.must_change, "两次输入的新密码不一致");
+    }
+    let account = email.clone();
+    let worker = admin.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let store = worker.store.lock().map_err(|_| INTERNAL)?;
+        if !session.must_change {
+            identity::verify(&store.db, &account, &form.current_password)?;
+        }
+        identity::rotate(&store.db, &account, revision, &form.new_password)
+    })
+    .await;
+    match result {
+        Ok(Ok(())) => {
+            if let Ok(mut sessions) = admin.sessions.lock() {
+                sessions.retain(|_, s| s.identity.as_ref().is_none_or(|(e, _)| e != &email));
+            }
+            set_cookie("", 0)
+        }
+        Ok(Err(error)) => password_form(&session.csrf, session.must_change, error.1),
+        _ => safe(StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn fixture() -> Arc<Admin> {
+        let store = Store::new(
+            Connection::open_in_memory().unwrap(),
+            Config {
+                stun: None,
+                turn: None,
+            },
+        )
+        .unwrap();
+        identity::bootstrap(&store.db, "admin@example.test", "admin").unwrap();
+        Arc::new(Admin {
+            store: Arc::new(Mutex::new(store)),
+            origin: "https://admin.example.test".into(),
+            name: String::new(),
+            hash: String::new(),
+            attempts: Default::default(),
+            sessions: Default::default(),
+        })
+    }
+    fn origin() -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://admin.example.test"),
+        );
+        h
+    }
+    async fn signed(admin: Arc<Admin>, password: &str) -> HeaderMap {
+        let response = login(
+            State(admin),
+            origin(),
+            Form(LoginForm {
+                username: "admin@example.test".into(),
+                password: password.into(),
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        let cookie = response.headers()[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        let mut h = origin();
+        h.insert(header::COOKIE, HeaderValue::from_str(&cookie).unwrap());
+        h
+    }
+    #[tokio::test]
+    async fn first_web_login_has_no_admin_actions_until_password_rotation() {
+        let admin = fixture();
+        let headers = signed(admin.clone(), "admin").await;
+        let s = session(&admin, &headers).unwrap();
+        assert!(s.must_change);
+        let response = index(State(admin.clone()), headers.clone()).await;
+        assert_eq!(response.headers()[header::LOCATION], "/admin/password");
+        assert_eq!(
+            end(
+                State(admin.clone()),
+                headers.clone(),
+                Path(Uuid::new_v4().to_string()),
+                Form(Action {
+                    csrf: s.csrf.clone()
+                })
+            )
+            .await
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            change_password(
+                State(admin.clone()),
+                headers.clone(),
+                Form(PasswordForm {
+                    csrf: "bad".into(),
+                    current_password: String::new(),
+                    new_password: "new-password-2026".into(),
+                    confirm_password: "new-password-2026".into()
+                })
+            )
+            .await
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+        let changed = change_password(
+            State(admin.clone()),
+            headers.clone(),
+            Form(PasswordForm {
+                csrf: s.csrf,
+                current_password: String::new(),
+                new_password: "new-password-2026".into(),
+                confirm_password: "new-password-2026".into(),
+            }),
+        )
+        .await;
+        assert_eq!(changed.status(), StatusCode::SEE_OTHER);
+        assert!(session(&admin, &headers).is_none());
+        let headers = signed(admin.clone(), "new-password-2026").await;
+        assert!(!session(&admin, &headers).unwrap().must_change);
+        assert_eq!(index(State(admin), headers).await.status(), StatusCode::OK);
+    }
+    #[tokio::test]
+    async fn client_tokens_never_authenticate_the_admin_browser() {
+        let admin = fixture();
+        let token = {
+            let store = admin.store.lock().unwrap();
+            identity::rotate(&store.db, "admin@example.test", 1, "new-password-2026").unwrap();
+            let c: Credentials = serde_json::from_value(
+                store
+                    .call(
+                        Request::Login {
+                            email: "admin@example.test".into(),
+                            password: "new-password-2026".into(),
+                            name: "ordinary remote app".into(),
+                        },
+                        None,
+                        false,
+                        "127.0.0.1".parse().unwrap(),
+                    )
+                    .unwrap()
+                    .0,
+            )
+            .unwrap();
+            c.token
+        };
+        let mut headers = origin();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
+        );
+        headers.insert(
+            header::COOKIE,
+            HeaderValue::from_str(&format!("{COOKIE}={token}")).unwrap(),
+        );
+        assert!(session(&admin, &headers).is_none());
+        assert_eq!(
+            end(
+                State(admin.clone()),
+                headers,
+                Path(Uuid::new_v4().to_string()),
+                Form(Action {
+                    csrf: "forged".into()
+                })
+            )
+            .await
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+        let normal_hash = Argon2::default()
+            .hash_password(b"normal-password-2026", &SaltString::generate(&mut OsRng))
+            .unwrap()
+            .to_string();
+        admin
+            .store
+            .lock()
+            .unwrap()
+            .db
+            .execute(
+                "INSERT INTO accounts VALUES ('user@example.test',?)",
+                [normal_hash],
+            )
+            .unwrap();
+        let response = login(
+            State(admin),
+            origin(),
+            Form(LoginForm {
+                username: "user@example.test".into(),
+                password: "normal-password-2026".into(),
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
 }

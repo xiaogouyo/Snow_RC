@@ -28,6 +28,8 @@ use uuid::Uuid;
 mod admin;
 #[path = "snowrc-server/auth.rs"]
 mod auth;
+#[path = "snowrc-server/identity.rs"]
+mod identity;
 #[path = "snowrc-server/risk.rs"]
 mod risk;
 
@@ -117,6 +119,7 @@ impl Store {
             CREATE INDEX IF NOT EXISTS guest_origins_network ON guest_origins(network);")?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS session_media(session TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,camera INTEGER NOT NULL CHECK(camera IN (0,1)));")?;
         auth::schema(&db)?;
+        identity::schema(&db)?;
         Ok(Self { db, config })
     }
 
@@ -196,6 +199,15 @@ impl Store {
                         &PasswordHash::new(&stored).map_err(|_| LOGIN)?,
                     )
                     .map_err(|_| LOGIN)?;
+                let address = email.trim().to_ascii_lowercase();
+                let security = identity::security(&self.db, &address)?;
+                if security.must_change {
+                    return Ok(Json(identity::challenge(
+                        &self.db,
+                        &address,
+                        security.revision,
+                    )?));
+                }
                 let device = Uuid::new_v4().to_string();
                 let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
                 self.db.execute(
@@ -224,6 +236,12 @@ impl Store {
                     .ok_or(LOGIN)?;
                 if public_guest && !email.starts_with(GUEST_PREFIX) {
                     return Err(DENIED);
+                }
+                if identity::security(&self.db, &email)?.must_change {
+                    return Err(Failure(
+                        StatusCode::PRECONDITION_REQUIRED,
+                        "首次登录必须修改密码",
+                    ));
                 }
                 self.db.execute(
                     "UPDATE devices SET seen=? WHERE id=?",
@@ -584,6 +602,19 @@ async fn handle(
     Json(request): Json<Request>,
 ) -> Reply {
     let public_guest = uri.path() == "/v1/guest";
+    let public_account = uri.path() == "/v1/auth/client";
+    if public_account
+        && matches!(
+            request,
+            Request::Guest { .. }
+                | Request::Register { .. }
+                | Request::IssueCode
+                | Request::CancelCode
+                | Request::JoinCode { .. }
+        )
+    {
+        return Err(DENIED);
+    }
     if public_guest && !risk::guest_operation(&request) {
         return Err(DENIED);
     }
@@ -597,6 +628,7 @@ async fn handle(
         auth::limit_account(&state.store.lock().map_err(|_| INTERNAL)?.db, address)?;
     }
     if (public_guest
+        || public_account
         || matches!(
             request,
             Request::Guest { .. } | Request::IssueCode | Request::JoinCode { .. }
@@ -627,7 +659,12 @@ async fn handle(
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let _guest_permit = guest_permit;
-        state.store.lock().map_err(|_| INTERNAL)?.call(
+        let store=state.store.lock().map_err(|_| INTERNAL)?;
+        if public_account && !matches!(request,Request::Login{..}){
+            let token=bearer.as_deref().ok_or(LOGIN)?;
+            let allowed:bool=store.db.query_row("SELECT EXISTS(SELECT 1 FROM devices WHERE token=? AND expires>? AND email NOT LIKE 'guest:%')",params![token_hash(token),now()],|r|r.get(0))?;if !allowed{return Err(LOGIN);}
+        }
+        store.call(
             request,
             bearer.as_deref(),
             public_guest,
@@ -662,6 +699,37 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     let value = |name| std::env::var(name).ok().filter(|value| !value.is_empty());
+    if std::env::args().nth(1).as_deref() == Some("bootstrap-admin") {
+        let email = std::env::args()
+            .nth(2)
+            .context("bootstrap-admin requires an email")?;
+        let password = if std::env::args().nth(3).as_deref() == Some("--stdin") {
+            std::io::stdin()
+                .lines()
+                .next()
+                .context("missing initial password")??
+        } else {
+            rpassword::prompt_password("Initial password (first login must change it): ")?
+        };
+        let db = Connection::open(value("SNOWRC_DB").unwrap_or_else(|| "snowrc.sqlite3".into()))?;
+        let store = Store::new(
+            db,
+            Config {
+                stun: None,
+                turn: None,
+            },
+        )?;
+        let created = identity::bootstrap(&store.db, &email, &password)?;
+        println!(
+            "Administrator identity {}",
+            if created {
+                "created; password change required"
+            } else {
+                "already exists; password unchanged"
+            }
+        );
+        return Ok(());
+    }
     let turn = match (value("SNOWRC_TURN_URLS"), value("SNOWRC_TURN_SECRET")) {
         (Some(urls), Some(secret)) => {
             ensure!(
@@ -710,6 +778,7 @@ async fn main() -> Result<()> {
         )
         .route("/v1/rpc", post(handle))
         .route("/v1/guest", post(handle))
+        .route("/v1/auth/client", post(handle))
         .layer(DefaultBodyLimit::max(64 * 1024))
         .with_state(state);
     let app = app.merge(auth::init(store.clone(), trust_local_proxy)?);

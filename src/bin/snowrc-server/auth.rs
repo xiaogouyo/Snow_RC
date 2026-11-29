@@ -164,6 +164,7 @@ pub(super) fn init(store: Arc<Mutex<Store>>, trust_proxy: bool) -> Result<Router
     Ok(Router::new()
         .route("/v1/auth/config", get(capabilities))
         .route("/v1/auth/register", post(register))
+        .route("/v1/auth/password/change", post(change_password))
         .route("/v1/auth/email-code", post(send_code))
         .route("/v1/auth/qq/start", post(start))
         .route("/auth/qq/authorize", get(authorize))
@@ -482,6 +483,12 @@ fn flow(db: &Connection, ticket: &str) -> Result<(Option<String>, String), Failu
 }
 
 fn device(db: &Connection, address: &str, name: &str) -> Result<Credentials, Failure> {
+    if identity::security(db, address)?.must_change {
+        return Err(Failure(
+            StatusCode::PRECONDITION_REQUIRED,
+            "首次登录必须修改密码",
+        ));
+    }
     let device = Uuid::new_v4().to_string();
     let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
     db.execute(
@@ -496,6 +503,28 @@ fn device(db: &Connection, address: &str, name: &str) -> Result<Credentials, Fai
         ],
     )?;
     Ok(Credentials { device, token })
+}
+
+#[derive(Deserialize)]
+struct PasswordChange {
+    ticket: String,
+    new_password: String,
+}
+async fn change_password(
+    State(a): State<Auth>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<PasswordChange>,
+) -> Reply {
+    let address = risk::client_ip(peer.ip(), &headers, a.trust_proxy);
+    tokio::task::spawn_blocking(move || {
+        let store = a.store.lock().map_err(|_| INTERNAL)?;
+        limit_account(&store.db, address)?;
+        identity::change(&store.db, &body.ticket, &body.new_password)?;
+        Ok(Json(json!({"changed":true})))
+    })
+    .await
+    .map_err(|_| INTERNAL)?
 }
 
 #[derive(Deserialize)]

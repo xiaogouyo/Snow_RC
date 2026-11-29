@@ -216,6 +216,173 @@ async fn probe(
 }
 
 #[tokio::test]
+async fn bootstrap_identity_works_on_public_client_http_without_web_privileges() -> Result<()> {
+    let folder =
+        TestDir(std::env::temp_dir().join(format!("snowrc-identity-http-{}", Uuid::new_v4())));
+    std::fs::create_dir(&folder.0)?;
+    let db = folder.0.join("identity.sqlite3");
+    let mut bootstrap = Command::new(env!("CARGO_BIN_EXE_snowrc-server"))
+        .args(["bootstrap-admin", "admin@example.test", "--stdin"])
+        .env("SNOWRC_DB", &db)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()?;
+    bootstrap
+        .stdin
+        .take()
+        .context("bootstrap stdin")?
+        .write_all(b"admin\n")?;
+    ensure!(bootstrap.wait()?.success(), "bootstrap failed");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let address = listener.local_addr()?;
+    drop(listener);
+    let _server = Process(
+        Command::new(env!("CARGO_BIN_EXE_snowrc-server"))
+            .env("SNOWRC_LISTEN", address.to_string())
+            .env("SNOWRC_DB", &db)
+            .env("SNOWRC_ADMIN_ORIGIN", "https://admin.example.test")
+            .env_remove("SNOWRC_ADMIN_USER")
+            .env_remove("SNOWRC_ADMIN_HASH")
+            .env_remove("SNOWRC_TURN_URLS")
+            .env_remove("SNOWRC_TURN_SECRET")
+            .env_remove("SNOWRC_STUN_URL")
+            .env_remove("SNOWRC_QQ_APP_ID")
+            .env_remove("SNOWRC_QQ_APP_KEY")
+            .env_remove("SNOWRC_MAIL_API_KEY")
+            .env_remove("SNOWRC_MAIL_FROM")
+            .stdout(Stdio::null())
+            .spawn()?,
+    );
+    timeout(Duration::from_secs(5), async {
+        while tokio::net::TcpStream::connect(address).await.is_err() {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await?;
+    let origin = format!("http://{address}");
+    let client = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(10))
+        .build()?;
+    let api = Api {
+        client: client.clone(),
+        origin: origin.clone(),
+        path: "/v1/auth/client",
+    };
+    let login = |password: &str| Request::Login {
+        email: "admin@example.test".into(),
+        password: password.into(),
+        name: "ordinary application".into(),
+    };
+    let challenge = api.expect(None, login("admin"), StatusCode::OK).await?;
+    ensure!(challenge["must_change_password"] == true && challenge.get("token").is_none());
+    let ticket = challenge["ticket"]
+        .as_str()
+        .context("missing change ticket")?;
+    let web = client
+        .post(format!("{origin}/admin/login"))
+        .header("Origin", "https://admin.example.test")
+        .form(&[("username", "admin@example.test"), ("password", "admin")])
+        .send()
+        .await?;
+    ensure!(web.status() == StatusCode::SEE_OTHER);
+    let cookie = web
+        .headers()
+        .get("set-cookie")
+        .context("missing browser cookie")?
+        .to_str()?
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let restricted = client
+        .get(format!("{origin}/admin"))
+        .header("Cookie", &cookie)
+        .send()
+        .await?;
+    ensure!(
+        restricted
+            .headers()
+            .get("location")
+            .is_some_and(|h| h == "/admin/password")
+    );
+    let invalid = client
+        .post(format!("{origin}/v1/auth/password/change"))
+        .json(&json!({"ticket":ticket,"new_password":"admin"}))
+        .send()
+        .await?;
+    ensure!(invalid.status() == StatusCode::BAD_REQUEST);
+    let changed = client
+        .post(format!("{origin}/v1/auth/password/change"))
+        .json(&json!({"ticket":ticket,"new_password":"new-password-2026"}))
+        .send()
+        .await?;
+    ensure!(changed.status() == StatusCode::OK);
+    let replay = client
+        .post(format!("{origin}/v1/auth/password/change"))
+        .json(&json!({"ticket":ticket,"new_password":"another-password-2026"}))
+        .send()
+        .await?;
+    ensure!(replay.status() == StatusCode::UNAUTHORIZED);
+    api.expect(None, login("admin"), StatusCode::UNAUTHORIZED)
+        .await?;
+    let value = api
+        .expect(None, login("new-password-2026"), StatusCode::OK)
+        .await?;
+    ensure!(value.get("role").is_none() && value.get("web_admin").is_none());
+    let credentials: Credentials = serde_json::from_value(value)?;
+    api.expect(Some(&credentials), Request::Devices, StatusCode::OK)
+        .await?;
+    let attempt = client
+        .get(format!("{origin}/admin"))
+        .bearer_auth(&credentials.token)
+        .header(
+            "Cookie",
+            format!("__Host-snowrc_admin={}", credentials.token),
+        )
+        .send()
+        .await?
+        .text()
+        .await?;
+    ensure!(!attempt.contains("服务概况"));
+    let stale = client
+        .get(format!("{origin}/admin"))
+        .header("Cookie", cookie)
+        .send()
+        .await?
+        .text()
+        .await?;
+    ensure!(!stale.contains("服务概况"));
+    let web = client
+        .post(format!("{origin}/admin/login"))
+        .header("Origin", "https://admin.example.test")
+        .form(&[
+            ("username", "admin@example.test"),
+            ("password", "new-password-2026"),
+        ])
+        .send()
+        .await?;
+    ensure!(web.status() == StatusCode::SEE_OTHER);
+    let cookie = web
+        .headers()
+        .get("set-cookie")
+        .context("missing browser cookie")?
+        .to_str()?
+        .split(';')
+        .next()
+        .unwrap();
+    let page = client
+        .get(format!("{origin}/admin"))
+        .header("Cookie", cookie)
+        .send()
+        .await?
+        .text()
+        .await?;
+    ensure!(page.contains("服务概况"));
+    Ok(())
+}
+
+#[tokio::test]
 async fn same_account_authorization_and_data_channel() -> Result<()> {
     let folder = TestDir(std::env::temp_dir().join(format!("snowrc-test-{}", Uuid::new_v4())));
     std::fs::create_dir(&folder.0)?;

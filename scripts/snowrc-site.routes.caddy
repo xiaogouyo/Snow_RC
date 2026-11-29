@@ -1,5 +1,15 @@
 # Imported inside the existing rc.snoweven.com site. Existing RPC/admin routes stay intact.
-@snowrc_accounts path /v1/auth/* /auth/qq/* /health
+@snowrc_client path /v1/auth/client
+handle @snowrc_client {
+    request_body {
+        max_size 64KB
+    }
+    reverse_proxy 127.0.0.1:8380 {
+        header_up X-SnowRC-Client-IP {remote_host}
+    }
+}
+
+@snowrc_accounts path /v1/auth/* /auth/qq/* /health /admin/password
 handle @snowrc_accounts {
     request_body {
         max_size 8KB

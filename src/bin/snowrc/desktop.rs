@@ -6,6 +6,8 @@ use std::future::Future;
 
 #[path = "account_auth.rs"]
 mod account_auth;
+#[path = "account_password.rs"]
+mod account_password;
 #[path = "ui.rs"]
 pub(super) mod design;
 #[path = "screens.rs"]
@@ -462,12 +464,14 @@ fn client(
 ) -> Result<Backend> {
     let folder = data_folder()?;
     fs::create_dir_all(&folder)?;
+    let mut url = endpoint(origin)?;
+    url.set_path("/v1/auth/client");
     Ok(Backend {
         http: Client::builder()
             .timeout(Duration::from_secs(5))
             .redirect(reqwest::redirect::Policy::none())
             .build()?,
-        url: endpoint(origin)?,
+        url,
         credentials,
         diagnostics: folder.join("desktop.diagnostics.log"),
         access_code,
@@ -481,6 +485,8 @@ struct Snapshot {
 }
 
 struct Desktop {
+    password_change: Option<account_password::Form>,
+    password_update: Option<Inbox<()>>,
     actions: Option<Inbox<String>>,
     camera_activity: Option<Inbox<String>>,
     camera_stop: Option<watch::Sender<bool>>,
@@ -623,6 +629,8 @@ impl Desktop {
             |settings| settings.code,
         );
         let mut desktop = Self {
+            password_change: None,
+            password_update: None,
             actions: None,
             camera_activity: None,
             camera_stop: None,
@@ -818,22 +826,25 @@ impl Desktop {
         self.auth = Some(self.runtime.spawn(async move {
             let mut backend = client(&server, None, access_code.clone())?;
             if register {
-                backend
-                    .change(Request::Register {
-                        email,
-                        password,
-                        code: verification,
-                    })
-                    .await?;
+                account_auth::post(
+                    &server,
+                    "/v1/auth/register",
+                    serde_json::json!({"email":email,"password":password,"code":verification}),
+                )
+                .await?;
                 Ok(None)
             } else {
-                let credentials = backend
+                let reply: Value = backend
                     .call(Request::Login {
                         email: email.clone(),
                         password,
                         name,
                     })
                     .await?;
+                if reply["must_change_password"].as_bool() == Some(true) {
+                    return Err(account_password::Required::from_reply(&reply, email)?.into());
+                }
+                let credentials: Credentials = serde_json::from_value(reply)?;
                 let saved = SavedDevice {
                     origin: server,
                     email: email.clone(),
@@ -1479,6 +1490,12 @@ impl eframe::App for Desktop {
                     self.message("注册成功，请重新输入密码登录。", false);
                 }
                 Err(error) => {
+                    if let Some(required) = error.downcast_ref::<account_password::Required>() {
+                        self.password_change = Some(account_password::Form::new(required));
+                        self.account_form = None;
+                        self.cancel_qq();
+                        self.password.clear();
+                    }
                     let preview = if self.outgoing_camera {
                         &mut self.camera_viewer
                     } else {
@@ -1696,6 +1713,7 @@ impl eframe::App for Desktop {
         self.confirm_trust(ctx);
         self.microphone_permission(ctx);
         self.login_modal(ctx);
+        self.password_change_modal(ctx);
         // Network jobs are polled promptly; a disconnected idle window has no timer.
         let interval = if self.camera_viewer.as_ref().is_some_and(|v| v.is_active())
             || self
@@ -1715,6 +1733,7 @@ impl eframe::App for Desktop {
             || self.camera_enumeration.is_some()
             || self.recording_picker.is_some()
             || self.recording_save.is_some()
+            || self.password_update.is_some()
         {
             Some(Duration::from_millis(80))
         } else if self.backend.is_some() || self.issued_code.is_some() {

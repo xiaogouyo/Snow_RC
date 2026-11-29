@@ -12,7 +12,11 @@ pub(super) struct Jobs {
     pub expires: Option<Instant>,
 }
 
-async fn post(origin: &str, path: &str, body: serde_json::Value) -> Result<serde_json::Value> {
+pub(super) async fn post(
+    origin: &str,
+    path: &str,
+    body: serde_json::Value,
+) -> Result<serde_json::Value> {
     let backend = client(origin, None, None)?;
     let url = backend.url.join(path)?;
     let response = backend
