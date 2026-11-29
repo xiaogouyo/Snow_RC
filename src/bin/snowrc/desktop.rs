@@ -761,7 +761,14 @@ impl Desktop {
         };
         let (stop, mut stopped) = watch::channel(false);
         let viewer = if session.is_none() && !self.outgoing_unattended {
-            let (viewer, io) = remote::Viewer::new(stop.clone());
+            let (mut viewer, io) = remote::Viewer::new(stop.clone());
+            viewer.set_title(
+                self.snapshot
+                    .devices
+                    .iter()
+                    .find(|d| d.id == target)
+                    .map_or_else(|| "远程设备".into(), |d| d.name.clone()),
+            );
             self.viewer = Some(viewer);
             Some(io)
         } else {
@@ -1144,17 +1151,6 @@ impl eframe::App for Desktop {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(BACKGROUND).inner_margin(0))
             .show(ctx, |ui| {
-                if let Some(viewer) = &mut self.viewer {
-                    egui::Frame::new()
-                        .inner_margin(egui::Margin {
-                            left: 74,
-                            right: 74,
-                            top: 56,
-                            bottom: 16,
-                        })
-                        .show(ui, |ui| viewer.show(ui));
-                    return;
-                }
                 if self.transition_page != self.page {
                     self.transition_page = self.page;
                     self.page_started = Instant::now();
@@ -1198,6 +1194,9 @@ impl eframe::App for Desktop {
                     });
             });
         self.reference_details(ctx);
+        if let Some(viewer) = &mut self.viewer {
+            viewer.show_window(ctx);
+        }
         self.reference_mirrors(ctx);
         self.confirm_trust(ctx);
         self.login_modal(ctx);

@@ -65,7 +65,13 @@ impl Drop for Capture {
     }
 }
 
+#[cfg(test)]
 pub fn jpeg() -> Result<Vec<u8>> {
+    jpeg_with(super::DisplaySettings::default())
+}
+
+pub fn jpeg_with(settings: super::DisplaySettings) -> Result<Vec<u8>> {
+    ensure!(settings.valid(), "画面设置无效");
     ensure!(default_desktop(), "Windows 桌面已锁定或不可用");
     let mut capture = Capture {
         screen: null_mut(),
@@ -77,8 +83,8 @@ pub fn jpeg() -> Result<Vec<u8>> {
         let source_w = GetSystemMetrics(SM_CXSCREEN);
         let source_h = GetSystemMetrics(SM_CYSCREEN);
         ensure!(source_w > 0 && source_h > 0, "主屏幕不可用");
-        let scale = (960.0 / f64::from(source_w))
-            .min(540.0 / f64::from(source_h))
+        let scale = (f64::from(settings.width) / f64::from(source_w))
+            .min(f64::from(settings.height) / f64::from(source_h))
             .min(1.0);
         let width = (f64::from(source_w) * scale).max(1.0) as i32;
         let height = (f64::from(source_h) * scale).max(1.0) as i32;
@@ -135,7 +141,7 @@ pub fn jpeg() -> Result<Vec<u8>> {
         .flat_map(|pixel| [pixel[2], pixel[1], pixel[0]])
         .collect::<Vec<_>>();
     let mut jpeg = Vec::new();
-    JpegEncoder::new_with_quality(&mut jpeg, 50).encode(
+    JpegEncoder::new_with_quality(&mut jpeg, settings.quality).encode(
         &rgb,
         width,
         height,

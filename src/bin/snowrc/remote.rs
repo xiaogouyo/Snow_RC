@@ -14,7 +14,33 @@ use windows::Event;
 const VIDEO: &str = "snowrc-video-v1";
 const CONTROL: &str = "snowrc-control-v1";
 const CHUNK: usize = 12 * 1024;
-const MAX_JPEG: usize = 512 * 1024;
+const MAX_JPEG: usize = 2 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DisplaySettings {
+    pub width: u32,
+    pub height: u32,
+    pub quality: u8,
+}
+
+impl Default for DisplaySettings {
+    fn default() -> Self {
+        Self {
+            width: 960,
+            height: 540,
+            quality: 50,
+        }
+    }
+}
+
+impl DisplaySettings {
+    fn valid(self) -> bool {
+        matches!(
+            (self.width, self.height),
+            (960, 540) | (1280, 720) | (1600, 900) | (1920, 1080)
+        ) && (30..=85).contains(&self.quality)
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Access {
@@ -69,7 +95,7 @@ fn decode(bytes: Vec<u8>, control: bool) -> Result<Picture> {
     let reader = || ImageReader::with_format(Cursor::new(&bytes), ImageFormat::Jpeg);
     let (width, height) = reader().into_dimensions()?;
     ensure!(
-        (1..=960).contains(&width) && (1..=540).contains(&height),
+        (1..=1920).contains(&width) && (1..=1080).contains(&height),
         "invalid frame dimensions"
     );
     let image = reader().decode()?.into_rgb8();
@@ -90,12 +116,20 @@ pub struct Viewer {
     last_modifiers: egui::Modifiers,
     last_frame: Instant,
     stop: watch::Sender<bool>,
+    settings: watch::Sender<DisplaySettings>,
+    capabilities: watch::Receiver<bool>,
+    fit: bool,
+    fullscreen: bool,
+    title: String,
+    keyboard: bool,
 }
 
 pub struct ViewerIo {
     frames: watch::Sender<Option<Picture>>,
     input: mpsc::Receiver<Event>,
     move_input: watch::Receiver<Option<Event>>,
+    settings: watch::Receiver<DisplaySettings>,
+    capabilities: watch::Sender<bool>,
 }
 
 impl Viewer {
@@ -103,6 +137,8 @@ impl Viewer {
         let (frames, frame_rx) = watch::channel(None);
         let (input, input_rx) = mpsc::channel(96);
         let (moves, move_rx) = watch::channel(None);
+        let (settings, settings_rx) = watch::channel(DisplaySettings::default());
+        let (capabilities, capabilities_rx) = watch::channel(false);
         (
             Self {
                 frames: frame_rx,
@@ -115,11 +151,19 @@ impl Viewer {
                 last_modifiers: egui::Modifiers::NONE,
                 last_frame: Instant::now(),
                 stop,
+                settings,
+                capabilities: capabilities_rx,
+                fit: true,
+                fullscreen: false,
+                title: "远程桌面".into(),
+                keyboard: true,
             },
             ViewerIo {
                 frames,
                 input: input_rx,
                 move_input: move_rx,
+                settings: settings_rx,
+                capabilities,
             },
         )
     }
@@ -128,6 +172,178 @@ impl Viewer {
         if self.input.try_send(event).is_err() {
             let _ = self.stop.send(true);
         }
+    }
+
+    pub fn set_title(&mut self, title: String) {
+        self.title = title;
+    }
+
+    fn release(&mut self) {
+        if self.focused {
+            self.send(Event::Release);
+        }
+        self.focused = false;
+        self.dragging = false;
+        self.last_modifiers = egui::Modifiers::NONE;
+    }
+
+    pub fn show_window(&mut self, ctx: &egui::Context) {
+        let title = self.title.clone();
+        ctx.show_viewport_immediate(
+            egui::ViewportId::from_hash_of("snowrc_remote"),
+            egui::ViewportBuilder::default()
+                .with_title(format!("{title} · SnowRC"))
+                .with_inner_size([1120.0, 720.0])
+                .with_min_inner_size([640.0, 420.0]),
+            |ctx, class| {
+                if ctx.input(|i| i.viewport().close_requested()) {
+                    self.release();
+                    let _ = self.stop.send(true);
+                    return;
+                }
+                let previous_visuals = ctx.style().visuals.clone();
+                let mut visuals = egui::Visuals::dark();
+                visuals.panel_fill = egui::Color32::from_rgb(24, 25, 28);
+                ctx.set_visuals(visuals);
+                let content = |this: &mut Self, ctx: &egui::Context| {
+                    egui::TopBottomPanel::top("remote_tools")
+                        .frame(
+                            egui::Frame::new()
+                                .fill(egui::Color32::from_rgb(29, 30, 33))
+                                .inner_margin(10),
+                        )
+                        .show(ctx, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(&title);
+                                ui.separator();
+                                ui.menu_button("桌面", |ui| {
+                                    ui.label("画面尺寸");
+                                    ui.radio_value(&mut this.fit, true, "自适应窗口");
+                                    ui.radio_value(&mut this.fit, false, "原始比例（1:1）");
+                                    ui.separator();
+                                    let supported = *this.capabilities.borrow();
+                                    ui.add_enabled_ui(supported, |ui| {
+                                        let mut settings = *this.settings.borrow();
+                                        let previous = settings;
+                                        ui.menu_button(
+                                            format!(
+                                                "传输分辨率 {} × {}",
+                                                settings.width, settings.height
+                                            ),
+                                            |ui| {
+                                                for (width, height) in [
+                                                    (960, 540),
+                                                    (1280, 720),
+                                                    (1600, 900),
+                                                    (1920, 1080),
+                                                ] {
+                                                    let selected =
+                                                        (settings.width, settings.height)
+                                                            == (width, height);
+                                                    if ui
+                                                        .selectable_label(
+                                                            selected,
+                                                            format!("{width} × {height}"),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        settings.width = width;
+                                                        settings.height = height;
+                                                        ui.close_menu();
+                                                    }
+                                                }
+                                            },
+                                        );
+                                        ui.menu_button("画面质量", |ui| {
+                                            for (quality, label) in
+                                                [(40, "流畅"), (50, "均衡"), (85, "清晰")]
+                                            {
+                                                ui.selectable_value(
+                                                    &mut settings.quality,
+                                                    quality,
+                                                    label,
+                                                );
+                                            }
+                                        });
+                                        if settings != previous {
+                                            this.settings.send_replace(settings);
+                                        }
+                                    });
+                                    if !supported {
+                                        ui.label("等待对方支持画面设置；旧版请升级。");
+                                    }
+                                    ui.small("调整共享画面，不改变对方系统显示设置。");
+                                });
+                                if ui
+                                    .selectable_label(this.keyboard, "键鼠")
+                                    .on_hover_text("允许 / 暂停发送键鼠输入")
+                                    .clicked()
+                                {
+                                    this.keyboard = !this.keyboard;
+                                    this.release();
+                                }
+                                if ui
+                                    .button(if this.fullscreen {
+                                        "退出全屏"
+                                    } else {
+                                        "全屏"
+                                    })
+                                    .clicked()
+                                {
+                                    this.fullscreen = !this.fullscreen;
+                                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(
+                                        this.fullscreen,
+                                    ));
+                                }
+                                if ui.button("断开连接").clicked() {
+                                    this.release();
+                                    let _ = this.stop.send(true);
+                                }
+                            });
+                        });
+                    egui::TopBottomPanel::bottom("remote_hint").show(ctx, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.small(if this.focused {
+                                "正在控制 · Shift+Esc 释放键鼠"
+                            } else if this.control {
+                                "点击画面控制 · Shift+Esc 释放键鼠"
+                            } else {
+                                "仅观看 / 等待共享画面"
+                            });
+                            if let Some(texture) = &this.texture {
+                                ui.small(format!("{} × {}", texture.size()[0], texture.size()[1]));
+                            }
+                        });
+                    });
+                    egui::CentralPanel::default()
+                        .frame(
+                            egui::Frame::new()
+                                .fill(egui::Color32::from_rgb(16, 17, 19))
+                                .inner_margin(0),
+                        )
+                        .show(ctx, |ui| {
+                            if this.fit {
+                                this.show(ui);
+                            } else {
+                                egui::ScrollArea::both()
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| this.show(ui));
+                            }
+                        });
+                };
+                if class == egui::ViewportClass::Embedded {
+                    egui::Window::new(&title)
+                        .default_size([1000.0, 650.0])
+                        .show(ctx, |ui| {
+                            self.show(ui);
+                        });
+                } else {
+                    content(self, ctx);
+                }
+                ctx.request_repaint_after(Duration::from_millis(25));
+                ctx.set_visuals(previous_visuals);
+            },
+        );
     }
 
     pub fn show(&mut self, ui: &mut egui::Ui) {
@@ -148,21 +364,39 @@ impl Viewer {
                 }
             }
         }
-        ui.heading("远程桌面");
-        ui.label(if self.control {
-            "点画面获取键鼠焦点 · Shift + Esc 释放控制"
-        } else {
-            "仅观看，或正在等待对方共享屏幕"
-        });
         let Some(texture) = &self.texture else {
+            ui.centered_and_justified(|ui| {
+                ui.label("正在连接远程桌面…");
+            });
             return;
         };
         let size = texture.size_vec2();
-        let scale = (ui.available_width() / size.x).min(ui.available_height().max(100.0) / size.y);
-        let response = ui.add(
-            egui::Image::new((texture.id(), size * scale)).sense(egui::Sense::click_and_drag()),
-        );
-        let can_control = self.control && self.last_frame.elapsed() < Duration::from_secs(5);
+        let scale = if self.fit {
+            (ui.available_width() / size.x).min(ui.available_height().max(1.0) / size.y)
+        } else {
+            1.0 / ui.ctx().pixels_per_point()
+        };
+        let image_size = size * scale;
+        if self.fit {
+            ui.add_space(((ui.available_height() - image_size.y) * 0.5).max(0.0));
+        }
+        let x_offset = if self.fit {
+            ((ui.available_width() - image_size.x) * 0.5).max(0.0)
+        } else {
+            0.0
+        };
+        let response = ui
+            .horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.add_space(x_offset);
+                ui.add(
+                    egui::Image::new((texture.id(), image_size))
+                        .sense(egui::Sense::click_and_drag()),
+                )
+            })
+            .inner;
+        let can_control =
+            self.control && self.keyboard && self.last_frame.elapsed() < Duration::from_secs(5);
         let (events, window_focused, modifiers) =
             ui.input(|state| (state.events.clone(), state.focused, state.modifiers));
         let quit = events.iter().any(|event| matches!(event, egui::Event::Key {key: egui::Key::Escape, pressed: true, modifiers, ..} if modifiers.shift));
@@ -376,8 +610,12 @@ pub async fn view(
         let assembly = assembly.clone();
         let frames = io.frames.clone();
         let video = weak.clone();
+        let capabilities = io.capabilities.clone();
         Box::pin(async move {
             if message.is_string {
+                if message.data.as_ref() == b"snowrc-display-v2" {
+                    capabilities.send_replace(true);
+                }
                 return;
             }
             let packet = assembly
@@ -409,11 +647,18 @@ pub async fn view(
         result = async {
             wait_open(&video).await?;
             wait_open(&control).await?;
+            video.send_text("snowrc-display-query").await?;
             let mut interval = tokio::time::interval(Duration::from_millis(32));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 let event = tokio::select! {
                     biased;
+                    changed=io.settings.changed()=>{
+                        if changed.is_err(){break;}
+                        let settings=*io.settings.borrow_and_update();
+                        if settings.valid(){video.send_text(serde_json::to_string(&settings)?).await?;}
+                        continue;
+                    },
                     event = io.input.recv() => event,
                     _ = interval.tick() => {
                         if control.buffered_amount().await > 2048 || !io.move_input.has_changed().unwrap_or(false) { continue; }
@@ -476,21 +721,32 @@ pub async fn share(
             let (acks, mut ack) = mpsc::channel(1);
             let (events, mut input) = mpsc::channel(96);
             let overrun = Arc::new(AtomicBool::new(false));
-            video.on_message(Box::new(move |message| {
-                if message.is_string && message.data.as_ref() == b"ack" { let _ = acks.try_send(()); }
-                Box::pin(async {})
-            }));
             let fault = overrun.clone();
+            let (settings,mut display_settings)=watch::channel(DisplaySettings::default());
+            let display_video=Arc::downgrade(&video);
             control.on_message(Box::new(move |message| {
                 if access == Access::Control && message.is_string && message.data.len() <= 128
                     && let Ok(event) = serde_json::from_slice::<Event>(&message.data)
                     && events.try_send(event).is_err() { fault.store(true, Ordering::Relaxed); }
                 Box::pin(async {})
             }));
+            // Settings travel on the video channel and are allowed in view-only
+            // sessions too; they can never grant keyboard/mouse permission.
+            video.on_message(Box::new(move |message| {
+                let video=display_video.clone();let settings=settings.clone();let acks=acks.clone();
+                Box::pin(async move {
+                    if !message.is_string || message.data.len()>128{return;}
+                    if message.data.as_ref()==b"ack"{let _=acks.try_send(());}
+                    else if message.data.as_ref()==b"snowrc-display-query"{if let Some(video)=video.upgrade(){let _=video.send_text("snowrc-display-v2").await;}}
+                    else if let Ok(value)=serde_json::from_slice::<DisplaySettings>(&message.data) && value.valid(){settings.send_replace(value);}
+                })
+            }));
+            video.send_text("snowrc-display-v2").await?;
             let mut held = windows::Input::default();
             let upload = async {
                 loop {
-                    let frame = tokio::task::spawn_blocking(windows::jpeg).await??;
+                    let settings=*display_settings.borrow_and_update();
+                    let frame = tokio::task::spawn_blocking(move||windows::jpeg_with(settings)).await??;
                     ensure!(frame.len() <= MAX_JPEG, "屏幕画面超过传输上限");
                     while ack.try_recv().is_ok() {}
                     let count = frame.len().div_ceil(CHUNK);
@@ -527,9 +783,98 @@ pub async fn share(
     }
 }
 
+#[cfg(debug_assertions)]
+pub fn run_window_qa() -> Result<()> {
+    struct Preview {
+        viewer: Viewer,
+        started: Instant,
+        observed: Arc<AtomicBool>,
+    }
+    impl eframe::App for Preview {
+        fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.label("SnowRC 独立窗口测试：主窗口保留");
+            });
+            self.viewer.show_window(ctx);
+            ctx.input(|i| {
+                if i.raw.viewports.len() >= 2 {
+                    self.observed.store(true, Ordering::Relaxed);
+                }
+            });
+            if self.started.elapsed() > Duration::from_secs(3) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            ctx.request_repaint_after(Duration::from_millis(30));
+        }
+    }
+    let frame = decode(windows::jpeg_with(DisplaySettings::default())?, false)?;
+    let (stop, _) = watch::channel(false);
+    let (viewer, io) = Viewer::new(stop);
+    io.frames.send_replace(Some(frame));
+    let observed = Arc::new(AtomicBool::new(false));
+    let result = observed.clone();
+    eframe::run_native(
+        "SnowRC window QA",
+        eframe::NativeOptions {
+            viewport: egui::ViewportBuilder::default().with_inner_size([420.0, 240.0]),
+            ..Default::default()
+        },
+        Box::new(move |_| {
+            Ok(Box::new(Preview {
+                viewer,
+                started: Instant::now(),
+                observed,
+            }))
+        }),
+    )
+    .map_err(|e| anyhow!("{e}"))?;
+    ensure!(
+        result.load(Ordering::Relaxed),
+        "远程桌面没有创建独立原生窗口"
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_settings_reject_unsupported_dimensions_and_quality() {
+        assert!(DisplaySettings::default().valid());
+        assert!(
+            DisplaySettings {
+                width: 1920,
+                height: 1080,
+                quality: 85
+            }
+            .valid()
+        );
+        assert!(
+            !DisplaySettings {
+                width: 3840,
+                height: 2160,
+                quality: 85
+            }
+            .valid()
+        );
+        assert!(
+            !DisplaySettings {
+                width: 1920,
+                height: 1080,
+                quality: 100
+            }
+            .valid()
+        );
+        assert!(
+            !DisplaySettings {
+                width: 0,
+                height: 0,
+                quality: 50
+            }
+            .valid()
+        );
+    }
 
     #[test]
     fn chunks_are_bounded_and_reassembled() {
@@ -545,8 +890,8 @@ mod tests {
         assert!(decode(vec![1, 2, 3], false).is_err());
         let mut jpeg = Vec::new();
         image::codecs::jpeg::JpegEncoder::new(&mut jpeg).encode(
-            &[0; 961 * 3],
-            961,
+            &[0; 1921 * 3],
+            1921,
             1,
             image::ExtendedColorType::Rgb8,
         )?;
@@ -624,12 +969,16 @@ mod tests {
             tokio::select! {
                 result = share(&backend,"test",&host,Access::View) => { result?; bail!("share ended before receiving a frame") },
                 result = view(&backend,"test",&caller,io) => { result?; bail!("viewer ended before receiving a frame") },
-                frame = viewer.frames.wait_for(Option::is_some) => {
-                    let frame = frame?;
-                    let frame = frame.as_ref().context("missing frame")?;
-                    ensure!(!frame.control && frame.image.size[0] > 0);
+                result = async {
+                    {let frame=viewer.frames.wait_for(Option::is_some).await?;let frame=frame.as_ref().context("missing frame")?;ensure!(!frame.control&&frame.image.size[0]>0);}
+                    viewer.capabilities.wait_for(|ready|*ready).await?;
+                    let settings=DisplaySettings{width:1280,height:720,quality:65};
+                    let reference=decode(windows::jpeg_with(settings)?,false)?.image.size;
+                    viewer.settings.send_replace(settings);
+                    let frame=viewer.frames.wait_for(|frame|frame.as_ref().is_some_and(|f|f.image.size==reference)).await?;
+                    ensure!(!frame.as_ref().unwrap().control,"display settings must not grant control");
                     Ok(())
-                }
+                } => result,
             }
         }).await;
         let _ = host.close().await;

@@ -422,6 +422,10 @@ async fn host(backend: &Backend, unattended: bool) -> Result<()> {
 }
 
 fn main() -> Result<()> {
+    #[cfg(all(windows, feature = "desktop", debug_assertions))]
+    if std::env::args().nth(1).as_deref() == Some("--snowrc-window-qa") {
+        return remote::run_window_qa();
+    }
     #[cfg(all(windows, feature = "desktop"))]
     if desktop::updater::apply_if_requested()? {
         return Ok(());
