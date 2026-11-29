@@ -38,6 +38,12 @@ mod desktop;
 #[path = "snowrc/camera.rs"]
 mod camera;
 #[cfg(all(windows, feature = "desktop"))]
+#[path = "snowrc/microphone.rs"]
+mod microphone;
+#[cfg(all(windows, feature = "desktop"))]
+#[path = "snowrc/recording.rs"]
+mod recording;
+#[cfg(all(windows, feature = "desktop"))]
 #[path = "snowrc/remote.rs"]
 mod remote;
 

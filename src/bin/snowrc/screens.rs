@@ -1116,7 +1116,72 @@ impl Desktop {
                 false,
             );
             separator(ui, o, w, 433.0);
-            self.reference_about(ui, o, w, 460.0);
+            text(ui, o + egui::vec2(0.0, 460.0), "本地录像", 18.0, INK, true);
+            text(
+                ui,
+                o + egui::vec2(0.0, 497.0),
+                "录像保存目录",
+                14.0,
+                INK,
+                false,
+            );
+            let input = at(o, 0.0, 525.0, (w - 182.0).max(100.0), 36.0);
+            ui.scope_builder(egui::UiBuilder::new().max_rect(input), |ui| {
+                ui.add_sized(
+                    input.size(),
+                    egui::TextEdit::singleline(&mut self.recording_draft)
+                        .hint_text("选择录像保存目录"),
+                );
+            });
+            if button(
+                ui,
+                at(o, w - 166.0, 525.0, 82.0, 36.0),
+                self.recording_picker.is_none(),
+                "选择目录",
+            )
+            .clicked()
+            {
+                self.recording_picker = Some(self.runtime.spawn(async {
+                    tokio::task::spawn_blocking(crate::recording::choose_directory).await?
+                }));
+            }
+            if button(
+                ui,
+                at(o, w - 74.0, 525.0, 74.0, 36.0),
+                self.recording_save.is_none(),
+                "保存",
+            )
+            .clicked()
+            {
+                let directory = PathBuf::from(self.recording_draft.trim());
+                let config = data_folder().map(|p| p.join("recording.json"));
+                self.recording_save = Some(self.runtime.spawn(async move {
+                    let config = config?;
+                    tokio::task::spawn_blocking(move || {
+                        crate::recording::save_directory(&config, &directory)?;
+                        Ok(directory)
+                    })
+                    .await?
+                }));
+            }
+            text(
+                ui,
+                o + egui::vec2(0.0, 577.0),
+                "远控与摄像头录像保存在本机；目录变更对下一段录像生效。",
+                12.0,
+                MUTED,
+                false,
+            );
+            text(
+                ui,
+                o + egui::vec2(0.0, 601.0),
+                "AVI 原画质 · 10 帧/秒 · 1 GB 或 15 分钟自动分段",
+                12.0,
+                MUTED,
+                false,
+            );
+            separator(ui, o, w, 634.0);
+            self.reference_about(ui, o, w, 662.0);
         } else {
             self.reference_about(ui, o, w, 183.0);
             if self.backend.is_some()
@@ -1325,10 +1390,14 @@ impl Desktop {
     fn settings_footer_y(&self) -> f32 {
         let panel_height = self.update_panel_height();
         if panel_height == 0.0 {
-            return 614.0;
+            return if self.settings_about { 614.0 } else { 816.0 };
         }
-        let about_y = if self.settings_about { 183.0 } else { 460.0 };
-        (about_y + 150.0 + panel_height + 110.0).max(614.0)
+        let about_y = if self.settings_about { 183.0 } else { 662.0 };
+        (about_y + 150.0 + panel_height + 110.0).max(if self.settings_about {
+            614.0
+        } else {
+            816.0
+        })
     }
 
     fn reference_update_panel(&mut self, ui: &mut egui::Ui, o: egui::Pos2, w: f32, y: f32) {

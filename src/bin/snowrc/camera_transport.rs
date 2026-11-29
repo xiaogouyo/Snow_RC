@@ -23,6 +23,26 @@ pub(super) async fn view(
     io: ViewerIo,
 ) -> Result<()> {
     let video = peer.create_data_channel(CAMERA, None).await?;
+    let microphone = peer
+        .create_data_channel(audio_transport::MICROPHONE, None)
+        .await?;
+    let audio_state = io.audio_state.clone();
+    let audio_sink = io.recording.clone();
+    let audio = async move {
+        if let Err(error) = audio_transport::view(
+            microphone,
+            io.audio_desired,
+            audio_state.clone(),
+            audio_sink.clone(),
+        )
+        .await
+        {
+            let message = format!("{error:#}");
+            audio_sink.fail(None, message.clone());
+            audio_state.send_replace(audio_transport::AudioState::Failed { id: None, message });
+        }
+        std::future::pending::<()>().await
+    };
     let assembly = Arc::new(std::sync::Mutex::new(Assembly {
         camera: true,
         ..Default::default()
@@ -33,6 +53,7 @@ pub(super) async fn view(
     let frames = io.frames;
     let status = io.status.clone();
     let picture_clock = clock.clone();
+    let recording = io.recording;
     video.on_message(Box::new(move |message| {
         let assembly = assembly.clone();
         let clock = picture_clock.clone();
@@ -40,6 +61,7 @@ pub(super) async fn view(
         let status = status.clone();
         let weak = weak.clone();
         let busy = busy.clone();
+        let recording = recording.clone();
         Box::pin(async move {
             if message.is_string {
                 if message.data.len() > 1024 {
@@ -58,9 +80,14 @@ pub(super) async fn view(
                 if busy.swap(true, Ordering::AcqRel) {
                     return;
                 }
-                if let Ok(Ok(frame)) =
-                    tokio::task::spawn_blocking(move || decode_mode(jpeg, false, true)).await
+                let jpeg = Arc::new(jpeg);
+                let encoded = jpeg.clone();
+                if let Ok(Ok(frame)) = tokio::task::spawn_blocking(move || {
+                    decode_mode(encoded.as_slice(), false, true)
+                })
+                .await
                 {
+                    recording.video(jpeg, frame.image.size[0] as u32, frame.image.size[1] as u32);
                     frames.send_replace(Some(frame));
                     *clock.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
                     if !matches!(
@@ -90,6 +117,7 @@ pub(super) async fn view(
     io.status
         .send_replace(ConnectionStatus::phase(ConnectionStage::Picture));
     tokio::select! {
+        _=audio=>Ok(()),
         result=monitor(backend,id,peer)=>result,
         result=async {
             timeout(Duration::from_secs(25),wait_open(&video)).await.context("对方版本不支持摄像头，请升级")??;
@@ -110,6 +138,7 @@ pub async fn share(
     id: &str,
     peer: &RTCPeerConnection,
     device: String,
+    microphone_io: audio_transport::HostAudioIo,
 ) -> Result<()> {
     ensure!(backend.session(id).await?.camera, "摄像头会话类型未授权");
     ensure!(
@@ -117,9 +146,21 @@ pub async fn share(
         "摄像头共享需要本机处于已解锁桌面"
     );
     let (channels, mut received) = mpsc::channel(1);
+    let (microphones, mut audio_channel) = mpsc::channel(1);
+    let microphone_seen = Arc::new(AtomicBool::new(false));
     peer.on_data_channel(Box::new(move |channel| {
         let channels = channels.clone();
+        let microphones = microphones.clone();
+        let seen = microphone_seen.clone();
         Box::pin(async move {
+            if channel.label() == audio_transport::MICROPHONE {
+                if seen.swap(true, Ordering::AcqRel)
+                    || microphones.try_send(channel.clone()).is_err()
+                {
+                    let _ = channel.close().await;
+                }
+                return;
+            }
             if channel.label() != CAMERA || channels.try_send(channel.clone()).is_err() {
                 let _ = channel.close().await;
             }
@@ -149,6 +190,15 @@ pub async fn share(
     }));
     // Only this function, reached after explicit camera consent, starts capture.
     let mut capture = camera::Capture::start(device)?;
+    let audio = async {
+        if let Some(channel) = audio_channel.recv().await {
+            let state = microphone_io.state.clone();
+            if let Err(error) = audio_transport::share(channel, microphone_io).await {
+                state.send_replace(audio_transport::HostState::Failed(format!("{error:#}")));
+            }
+        }
+        std::future::pending::<()>().await
+    };
     let upload = async {
         let mut announced = false;
         loop {
@@ -174,6 +224,7 @@ pub async fn share(
         Ok::<(), anyhow::Error>(())
     };
     let result = tokio::select! {
+        _=audio=>Ok(()),
         result=upload=>result,
         result=monitor(backend,id,peer)=>result,
         result=async {

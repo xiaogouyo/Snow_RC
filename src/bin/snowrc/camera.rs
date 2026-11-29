@@ -70,9 +70,9 @@ fn encode_raw(raw: &Raw) -> Result<Vec<u8>> {
     Ok(jpeg)
 }
 
-struct Platform;
+pub(super) struct Platform;
 impl Platform {
-    fn new() -> Result<Self> {
+    pub(super) fn new() -> Result<Self> {
         unsafe {
             CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
         }

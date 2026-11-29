@@ -481,6 +481,11 @@ struct Snapshot {
 }
 
 struct Desktop {
+    recording_directory: PathBuf,
+    recording_draft: String,
+    recording_picker: Option<Inbox<Option<PathBuf>>>,
+    recording_save: Option<Inbox<PathBuf>>,
+    microphone: Option<remote::HostAudio>,
     outgoing_camera: bool,
     camera_devices: Vec<crate::camera::DeviceInfo>,
     camera_selected: usize,
@@ -543,7 +548,52 @@ struct Desktop {
 }
 
 impl Desktop {
+    fn microphone_permission(&mut self, ctx: &egui::Context) {
+        let Some(microphone) = &self.microphone else {
+            return;
+        };
+        let state = microphone.state.borrow().clone();
+        match state {
+            remote::HostState::Pending(id) => {
+                egui::Modal::new(egui::Id::new("microphone_recording_permission")).show(ctx,|ui|{
+                    ui.set_width(390.0);ui.heading("对方申请有声摄像头录像");ui.add_space(12.0);
+                    ui.label("允许后将启用本机默认麦克风，声音通过加密连接传给对方，并保存在对方电脑的录像文件中。");ui.label("仅对本次录像有效；你可以随时停止麦克风共享。");ui.add_space(16.0);
+                    ui.horizontal(|ui|{
+                        if ui.button("拒绝").clicked(){microphone.decide(id.clone(),false);}
+                        if ui.button("允许本次录像使用麦克风").clicked(){microphone.decide(id.clone(),true);}
+                    });
+                });
+            }
+            remote::HostState::Active(id) => {
+                egui::TopBottomPanel::bottom("microphone_sharing_active")
+                    .show_separator_line(false)
+                    .show(ctx, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(196, 65, 65),
+                                "● 麦克风正在共享，用于对方本地录像",
+                            );
+                            if ui.button("停止麦克风").clicked() {
+                                microphone.decide(id, false);
+                            }
+                        });
+                    });
+            }
+            remote::HostState::Failed(message) => {
+                egui::TopBottomPanel::bottom("microphone_error")
+                    .show_separator_line(false)
+                    .show(ctx, |ui| {
+                        ui.small(format!("麦克风已停止：{message}"));
+                    });
+            }
+            remote::HostState::Off => {}
+        }
+    }
+
     fn new(runtime: tokio::runtime::Handle) -> Self {
+        let recording_directory = data_folder()
+            .map(|p| crate::recording::load_directory(&p.join("recording.json")))
+            .unwrap_or_else(|_| crate::recording::default_directory());
         let saved_network = data_folder()
             .ok()
             .and_then(|folder| fs::read(folder.join(DEVELOPER_NETWORK_FILE)).ok())
@@ -558,6 +608,11 @@ impl Desktop {
             |settings| settings.code,
         );
         let mut desktop = Self {
+            recording_draft: recording_directory.to_string_lossy().into_owned(),
+            recording_directory,
+            recording_picker: None,
+            recording_save: None,
+            microphone: None,
             outgoing_camera: false,
             camera_devices: Vec::new(),
             camera_selected: 0,
@@ -881,6 +936,14 @@ impl Desktop {
             None
         };
         self.stop = Some(stop);
+        let microphone_io = if access == Some(Access::Camera) {
+            let (microphone, io) = remote::host_audio_pair();
+            self.microphone = Some(microphone);
+            Some(io)
+        } else {
+            self.microphone = None;
+            None
+        };
         let unattended = self.outgoing_unattended && !camera;
         let guest = self.guest;
         self.start(async move {
@@ -927,7 +990,7 @@ impl Desktop {
                     result = async {
                         if let Some(access) = access {
                             if access==Access::Camera {
-                                remote::share_camera(&backend,&id,&peer,camera_device.context("未选择摄像头")?).await?;
+                                remote::share_camera(&backend,&id,&peer,camera_device.context("未选择摄像头")?,microphone_io.context("麦克风权限状态未初始化")?).await?;
                                 Ok("摄像头共享已结束。".into())
                             } else {
                                 remote::share(&backend, &id, &peer, access).await?;
@@ -952,7 +1015,7 @@ impl Desktop {
             };
             let _ = backend.change(Request::End { id }).await;
             result
-        }, if access==Some(Access::Camera) { "摄像头正在共享（不含声音）；点击「停止连接」可立即关闭摄像头。" } else if access.is_some() { "正在共享主屏幕；点击「停止连接」可立即结束。" } else { "正在建立连接…" });
+        }, if access==Some(Access::Camera) { "摄像头正在共享；麦克风需另行授权，点击「停止连接」可结束全部共享。" } else if access.is_some() { "正在共享主屏幕；点击「停止连接」可立即结束。" } else { "正在建立连接…" });
     }
 }
 
@@ -1054,7 +1117,7 @@ impl Desktop {
                             "{} 请求{}",
                             compact(name, 27),
                             if session.camera {
-                                "共享本机摄像头（不含声音）"
+                                "共享本机摄像头（麦克风需另行授权）"
                             } else {
                                 "连接本机"
                             }
@@ -1171,6 +1234,22 @@ impl Desktop {
 
 impl eframe::App for Desktop {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        if let Some(result) = Self::collect(&self.runtime, &mut self.recording_picker) {
+            match result {
+                Ok(Some(path)) => self.recording_draft = path.to_string_lossy().into_owned(),
+                Ok(None) => {}
+                Err(error) => self.message(format!("无法选择录像目录：{error:#}"), true),
+            }
+        }
+        if let Some(result) = Self::collect(&self.runtime, &mut self.recording_save) {
+            match result {
+                Ok(path) => {
+                    self.recording_directory = path;
+                    self.message("录像目录已保存，下一段录像生效。", false);
+                }
+                Err(error) => self.message(format!("无法保存录像目录：{error:#}"), true),
+            }
+        }
         if let Some(result) = Self::collect(&self.runtime, &mut self.camera_enumeration) {
             self.camera_scanned = true;
             match result {
@@ -1402,6 +1481,7 @@ impl eframe::App for Desktop {
             });
         self.reference_details(ctx);
         if let Some(viewer) = &mut self.viewer {
+            viewer.set_recording_directory(self.recording_directory.clone());
             viewer.show_window(ctx);
         }
         if matches!(&self.guest_action, Some(GuestAction::Connect(_)))
@@ -1429,6 +1509,7 @@ impl eframe::App for Desktop {
             self.guest_action = None;
         }
         self.confirm_trust(ctx);
+        self.microphone_permission(ctx);
         self.login_modal(ctx);
         // Network jobs are polled promptly; a disconnected idle window has no timer.
         let interval = if self
@@ -1444,6 +1525,8 @@ impl eframe::App for Desktop {
             || self.update_download.is_some()
             || self.refresh.is_some()
             || self.camera_enumeration.is_some()
+            || self.recording_picker.is_some()
+            || self.recording_save.is_some()
         {
             Some(Duration::from_millis(80))
         } else if self.backend.is_some() || self.issued_code.is_some() {

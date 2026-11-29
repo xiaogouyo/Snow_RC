@@ -19,8 +19,11 @@ pub use connection_status::{Stage as ConnectionStage, Status as ConnectionStatus
 const VIDEO: &str = "snowrc-video-v1";
 const CONTROL: &str = "snowrc-control-v1";
 const CAMERA: &str = "snowrc-camera-v1";
+#[path = "audio_transport.rs"]
+mod audio_transport;
 #[path = "camera_transport.rs"]
 mod camera_transport;
+pub use audio_transport::{HostAudio, HostState, host_audio_pair};
 pub use camera_transport::share as share_camera;
 const CHUNK: usize = 12 * 1024;
 const MAX_JPEG: usize = 2 * 1024 * 1024;
@@ -108,12 +111,12 @@ impl Assembly {
     }
 }
 
-fn decode(bytes: Vec<u8>, control: bool) -> Result<Picture> {
+fn decode(bytes: impl AsRef<[u8]>, control: bool) -> Result<Picture> {
     decode_mode(bytes, control, false)
 }
 
-fn decode_mode(bytes: Vec<u8>, control: bool, camera: bool) -> Result<Picture> {
-    let reader = || ImageReader::with_format(Cursor::new(&bytes), ImageFormat::Jpeg);
+fn decode_mode(bytes: impl AsRef<[u8]>, control: bool, camera: bool) -> Result<Picture> {
+    let reader = || ImageReader::with_format(Cursor::new(bytes.as_ref()), ImageFormat::Jpeg);
     let (width, height) = reader().into_dimensions()?;
     ensure!(
         if camera {
@@ -137,6 +140,13 @@ fn decode_mode(bytes: Vec<u8>, control: bool, camera: bool) -> Result<Picture> {
 }
 
 pub struct Viewer {
+    recorder: crate::recording::Recorder,
+    recording_directory: PathBuf,
+    recording_notice: String,
+    audio_desired: watch::Sender<Option<String>>,
+    audio_state: watch::Receiver<audio_transport::AudioState>,
+    recording_with_audio: bool,
+    waiting_audio: bool,
     camera: bool,
     status: watch::Sender<ConnectionStatus>,
     closed: bool,
@@ -160,6 +170,9 @@ pub struct Viewer {
 }
 
 pub struct ViewerIo {
+    recording: crate::recording::Sink,
+    audio_desired: watch::Receiver<Option<String>>,
+    audio_state: watch::Sender<audio_transport::AudioState>,
     camera: bool,
     status: watch::Sender<ConnectionStatus>,
     frames: watch::Sender<Option<Picture>>,
@@ -169,8 +182,20 @@ pub struct ViewerIo {
     capabilities: watch::Sender<bool>,
 }
 
+impl Drop for Viewer {
+    fn drop(&mut self) {
+        self.audio_desired.send_replace(None);
+        self.recorder.stop();
+        let _ = self.stop.send(true);
+    }
+}
+
 impl Viewer {
     pub fn new(stop: watch::Sender<bool>) -> (Self, ViewerIo) {
+        let recorder = crate::recording::Recorder::default();
+        let recording = recorder.sink.clone();
+        let (audio_desired, audio_requested) = watch::channel(None);
+        let (audio_state, audio_status) = watch::channel(audio_transport::AudioState::Off);
         let (frames, frame_rx) = watch::channel(None);
         let (input, input_rx) = mpsc::channel(96);
         let (moves, move_rx) = watch::channel(None);
@@ -179,6 +204,13 @@ impl Viewer {
         let (status, _) = watch::channel(ConnectionStatus::phase(ConnectionStage::Requesting));
         (
             Self {
+                recorder,
+                recording_directory: crate::recording::default_directory(),
+                recording_notice: String::new(),
+                audio_desired,
+                audio_state: audio_status,
+                recording_with_audio: false,
+                waiting_audio: false,
                 camera: false,
                 status: status.clone(),
                 closed: false,
@@ -201,6 +233,9 @@ impl Viewer {
                 keyboard: true,
             },
             ViewerIo {
+                recording,
+                audio_desired: audio_requested,
+                audio_state,
                 camera: false,
                 status,
                 frames,
@@ -246,6 +281,7 @@ impl Viewer {
         *self.stop.borrow()
     }
     pub fn finish(&mut self, result: &Result<String>) {
+        self.stop_recording();
         let stage = self.status.borrow().stage;
         self.release();
         let status = match result {
@@ -273,6 +309,7 @@ impl Viewer {
     }
 
     pub fn show_window(&mut self, ctx: &egui::Context) {
+        self.tick_recording();
         let title = self.title.clone();
         ctx.show_viewport_immediate(
             egui::ViewportId::from_hash_of(if self.camera {
@@ -295,6 +332,7 @@ impl Viewer {
             |ctx, class| {
                 if ctx.input(|i| i.viewport().close_requested()) {
                     self.closed = true;
+                    self.stop_recording();
                     self.release();
                     let _ = self.stop.send(true);
                     return;
@@ -713,6 +751,7 @@ pub async fn view(
     let picture_clock = last_picture.clone();
     let frame_status = io.status.clone();
     let weak = Arc::downgrade(&video);
+    let recording = io.recording.clone();
     video.on_message(Box::new(move |message| {
         let assembly = assembly.clone();
         let frames = io.frames.clone();
@@ -720,6 +759,7 @@ pub async fn view(
         let capabilities = io.capabilities.clone();
         let status = frame_status.clone();
         let clock = picture_clock.clone();
+        let recording = recording.clone();
         Box::pin(async move {
             if message.is_string {
                 if message.data.as_ref() == b"snowrc-display-v2" {
@@ -732,9 +772,12 @@ pub async fn view(
                 .ok()
                 .and_then(|mut state| state.push(&message.data));
             if let Some((jpeg, control)) = packet {
+                let jpeg = Arc::new(jpeg);
+                let encoded = jpeg.clone();
                 if let Ok(Ok(frame)) =
-                    tokio::task::spawn_blocking(move || decode(jpeg, control)).await
+                    tokio::task::spawn_blocking(move || decode(encoded.as_slice(), control)).await
                 {
+                    recording.video(jpeg, frame.image.size[0] as u32, frame.image.size[1] as u32);
                     frames.send_replace(Some(frame));
                     *clock.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
                     if !matches!(

@@ -22,7 +22,185 @@ pub(super) fn visuals() -> egui::Visuals {
 }
 
 impl Viewer {
+    pub fn set_recording_directory(&mut self, directory: PathBuf) {
+        self.recording_directory = directory;
+    }
+    fn start_recording(&mut self, audio: Option<crate::recording::AudioFormat>) {
+        let with_audio = audio.is_some();
+        let audio = audio.map(|format| {
+            (
+                self.audio_desired.borrow().clone().unwrap_or_default(),
+                format,
+            )
+        });
+        match self
+            .recorder
+            .start(self.recording_directory.clone(), audio, self.camera)
+        {
+            Ok(()) => {
+                self.recording_with_audio = with_audio;
+                self.recording_notice.clear();
+            }
+            Err(error) => {
+                self.recording_notice = format!("无法录像：{error:#}");
+                self.audio_desired.send_replace(None);
+                self.recording_with_audio = false;
+            }
+        }
+    }
+    pub(super) fn stop_recording(&mut self) {
+        if self.waiting_audio {
+            self.recording_notice.clear();
+        }
+        self.waiting_audio = false;
+        self.audio_desired.send_replace(None);
+        self.recorder.stop();
+        self.recording_with_audio = false;
+    }
+    pub(super) fn tick_recording(&mut self) {
+        if self.closed || self.stop_requested() || !self.is_active() {
+            self.stop_recording();
+            return;
+        }
+        let audio = self.audio_state.borrow().clone();
+        let requested = self.audio_desired.borrow().clone();
+        if self.waiting_audio {
+            match audio {
+                audio_transport::AudioState::Ready { id, format }
+                    if requested.as_ref() == Some(&id) =>
+                {
+                    self.waiting_audio = false;
+                    self.start_recording(Some(format));
+                }
+                audio_transport::AudioState::Failed { id, message }
+                    if id.is_none() || id == requested =>
+                {
+                    self.waiting_audio = false;
+                    self.audio_desired.send_replace(None);
+                    self.recording_notice = format!("有声录像未开始：{message}");
+                }
+                _ => {}
+            }
+        } else if self.recording_with_audio
+            && let audio_transport::AudioState::Failed { id, message } = audio
+            && (id.is_none() || id == requested)
+        {
+            self.recorder.sink.fail(id.as_deref(), message.clone());
+            self.stop_recording();
+            self.recording_notice = format!("有声录像已停止：{message}");
+        }
+        if matches!(
+            self.recorder.state(),
+            crate::recording::State::Failed(_) | crate::recording::State::Saved(_)
+        ) && self.audio_desired.borrow().is_some()
+        {
+            self.audio_desired.send_replace(None);
+            self.recording_with_audio = false;
+        }
+    }
+    fn recording_button(&mut self, ui: &mut egui::Ui) {
+        let busy = self.recorder.busy();
+        if busy || self.waiting_audio {
+            if ui
+                .button(
+                    egui::RichText::new(if self.waiting_audio {
+                        "取消麦克风申请"
+                    } else {
+                        "● 停止录像"
+                    })
+                    .color(egui::Color32::from_rgb(196, 65, 65)),
+                )
+                .clicked()
+            {
+                self.stop_recording();
+            }
+        } else {
+            let enabled = self.is_active()
+                && self.texture.is_some()
+                && self.last_frame.elapsed() < Duration::from_secs(3);
+            ui.add_enabled_ui(enabled, |ui| {
+                if self.camera {
+                    ui.menu_button("录像 ▾", |ui| {
+                        if ui.button("开始录像（无声音）").clicked() {
+                            self.start_recording(None);
+                            ui.close_menu();
+                        }
+                        if ui.button("申请麦克风并有声录像").clicked() {
+                            self.audio_desired
+                                .send_replace(Some(uuid::Uuid::new_v4().to_string()));
+                            self.waiting_audio = true;
+                            self.recording_notice = "等待被控端同意使用麦克风…".into();
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        ui.small("声音来自被控端默认麦克风，需要对方另行同意。");
+                    });
+                } else if ui.button("开始录像").clicked() {
+                    self.start_recording(None);
+                }
+            });
+        }
+    }
+    fn recording_status(&mut self, ctx: &egui::Context) {
+        use crate::recording::State;
+        let status = self.recorder.state();
+        if matches!(status, State::Idle) && self.recording_notice.is_empty() {
+            return;
+        }
+        egui::TopBottomPanel::bottom("local_recording_status")
+            .show_separator_line(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(SIDEBAR)
+                    .inner_margin(egui::Margin::symmetric(16, 7)),
+            )
+            .show(ctx, |ui| {
+                match &status {
+                    State::Recording {
+                        path,
+                        since,
+                        segments,
+                    } => {
+                        let seconds = since.elapsed().as_secs();
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "● 录像中 {:02}:{:02} · {} · 第 {segments} 段",
+                                seconds / 60,
+                                seconds % 60,
+                                if self.recording_with_audio {
+                                    "含麦克风声音"
+                                } else {
+                                    "无声音"
+                                }
+                            ))
+                            .color(egui::Color32::from_rgb(196, 65, 65)),
+                        );
+                        ui.small(path.display().to_string());
+                    }
+                    State::Starting => {
+                        ui.small("正在创建本地录像…");
+                    }
+                    State::Finishing => {
+                        ui.small("正在完成录像文件，请稍候…");
+                    }
+                    State::Saved(path) => {
+                        ui.small(format!("录像已保存：{}", path.display()));
+                    }
+                    State::Failed(message) => {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(196, 65, 65),
+                            format!("录像错误：{message}；已完成片段仍在保存目录。"),
+                        );
+                    }
+                    State::Idle => {}
+                }
+                if !self.recording_notice.is_empty() {
+                    ui.small(&self.recording_notice);
+                }
+            });
+    }
     pub(super) fn window_chrome(&mut self, ctx: &egui::Context) {
+        self.recording_status(ctx);
         if !self.fullscreen {
             egui::TopBottomPanel::top("remote_title")
                 .exact_height(44.0)
@@ -94,6 +272,7 @@ impl Viewer {
                             .clicked()
                         {
                             if index == 2 {
+                                self.stop_recording();
                                 self.release();
                                 self.closed = true;
                                 let _ = self.stop.send(true);
@@ -139,6 +318,7 @@ impl Viewer {
                     ui.painter().circle_filled(dot.center(), 3.5, color);
                     ui.label(egui::RichText::new(label).size(13.0));
                     ui.add_space(10.0);
+                    self.recording_button(ui);
                     let desktop = ui.menu_button("     桌面 ▾", |ui| {
                         ui.set_min_width(205.0);
                         ui.label(egui::RichText::new("画面缩放").color(MUTED));
@@ -310,6 +490,7 @@ impl Viewer {
                     );
                     ui.separator();
                     ui.label("最高原生画质");
+                    self.recording_button(ui);
                     ui.menu_button(
                         if self.fit {
                             "自适应 ▾"
@@ -360,7 +541,11 @@ impl Viewer {
             )
             .show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.small("经对方确认共享 · 不含声音");
+                    ui.small(if self.recording_with_audio {
+                        "经对方确认 · 麦克风仅用于本地录像"
+                    } else {
+                        "经对方确认共享 · 未启用麦克风"
+                    });
                     ui.separator();
                     if let Some(texture) = &self.texture {
                         ui.small(format!(
@@ -406,6 +591,36 @@ fn quality_label(quality: u8) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn old_audio_approval_or_rejection_cannot_start_or_cancel_new_recording() {
+        let (stop, _) = watch::channel(false);
+        let (mut viewer, io) = Viewer::new_camera(stop);
+        viewer
+            .status
+            .send_replace(ConnectionStatus::phase(ConnectionStage::Connected));
+        let current = uuid::Uuid::new_v4().to_string();
+        viewer.audio_desired.send_replace(Some(current));
+        viewer.waiting_audio = true;
+        io.audio_state
+            .send_replace(audio_transport::AudioState::Ready {
+                id: uuid::Uuid::new_v4().to_string(),
+                format: crate::recording::AudioFormat {
+                    rate: 48000,
+                    channels: 1,
+                },
+            });
+        viewer.tick_recording();
+        assert!(viewer.waiting_audio);
+        assert!(!viewer.recorder.busy());
+        io.audio_state
+            .send_replace(audio_transport::AudioState::Failed {
+                id: Some(uuid::Uuid::new_v4().to_string()),
+                message: "old request denied".into(),
+            });
+        viewer.tick_recording();
+        assert!(viewer.waiting_audio);
+        assert!(!viewer.recorder.busy());
+    }
 
     #[test]
     fn chrome_preserves_session_settings_at_narrow_and_wide_sizes() {
