@@ -1,0 +1,138 @@
+using System;
+using System.IO;
+using System.Diagnostics;
+using System.Reflection;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Markup;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using Forms=System.Windows.Forms;
+
+namespace SnowRC.Setup {
+internal static class Program {
+    [STAThread] private static int Main(string[] args) {
+        try {
+            if(args.Length==1&&args[0]=="--verify-payload"){InstallerCore.VerifyPayload();return 0;}
+            if(args.Length==2&&args[0]=="--integration-test"){InstallerTests.Run(args[1]);return 0;}
+            if(args.Length==3&&args[0]=="--render-preview") {
+                SetupWindow preview=new SetupWindow(true);preview.Render(args[1],args[2]);return 0;
+            }
+            using(Mutex mutex=new Mutex(false,@"Local\SnowRC-Setup-CurrentUser")) {
+                bool acquired=false;
+                try {
+                    try{acquired=mutex.WaitOne(0);}catch(AbandonedMutexException){acquired=true;}
+                    if(!acquired)return 21;
+                    return new Application().Run(new SetupWindow(false).Window);
+                }finally{if(acquired)mutex.ReleaseMutex();}
+            }
+        }catch(Exception error){
+            if(args.Length>0){Console.Error.WriteLine(error);return 1;}
+            MessageBox.Show(error.Message,"SnowRC 安装",MessageBoxButton.OK,MessageBoxImage.Error);return 1;
+        }
+    }
+}
+
+internal sealed class SetupWindow {
+    internal readonly Window Window;
+    private readonly Canvas design;
+    private readonly TextBox path;
+    private readonly Button action,browse;
+    private readonly TextBlock actionText,status,title,detail;
+    private readonly Grid ready;
+    private readonly StackPanel progressPanel;
+    private readonly ProgressBar progress;
+    private readonly CheckBox launch,desktop;
+    private bool busy,complete;
+    private string installed;
+    private readonly bool preview;
+    internal SetupWindow(bool preview) {
+        this.preview=preview;
+        using(Stream stream=InstallerCore.Resource("Layout"))Window=(Window)XamlReader.Load(stream);
+        design=(Canvas)Window.FindName("Design");
+        using(Stream stream=InstallerCore.Resource("Character")) {
+            BitmapImage bitmap=new BitmapImage();bitmap.BeginInit();bitmap.CacheOption=BitmapCacheOption.OnLoad;bitmap.StreamSource=stream;bitmap.EndInit();bitmap.Freeze();
+            ((Image)Window.FindName("Character")).Source=bitmap;
+        }
+        path=(TextBox)Window.FindName("InstallPath");path.Text=InstallerCore.DefaultPath;
+        using(Microsoft.Win32.RegistryKey key=Microsoft.Win32.Registry.CurrentUser.OpenSubKey(new Scope().RegistryPath)) {
+            string previous=key==null?null:key.GetValue("InstallLocation")as string;
+            if(!String.IsNullOrEmpty(previous)&&InstallerCore.IsOwned(previous))path.Text=previous;
+        }
+        action=(Button)Window.FindName("Install");browse=(Button)Window.FindName("Browse");
+        actionText=(TextBlock)Window.FindName("ActionText");status=(TextBlock)Window.FindName("Status");
+        title=(TextBlock)Window.FindName("ProgressTitle");detail=(TextBlock)Window.FindName("ProgressDetail");
+        ready=(Grid)Window.FindName("ReadyPanel");progressPanel=(StackPanel)Window.FindName("ProgressPanel");progress=(ProgressBar)Window.FindName("Progress");
+        launch=(CheckBox)Window.FindName("LaunchAfter");desktop=(CheckBox)Window.FindName("DesktopShortcut");
+        ((TextBlock)Window.FindName("Version")).Text="v"+BuildInfo.Version+" · Windows x64";
+        ((Button)Window.FindName("Minimize")).Click+=delegate{Window.WindowState=WindowState.Minimized;};
+        ((Button)Window.FindName("Close")).Click+=delegate{if(!busy)Window.Close();};
+        Window.Closing+=delegate(object sender,System.ComponentModel.CancelEventArgs e){if(busy){e.Cancel=true;status.Text="正在安装，请等待当前步骤完成。";}};
+        Window.MouseLeftButtonDown+=delegate(object sender,MouseButtonEventArgs e){if(e.OriginalSource is System.Windows.Shapes.Path||e.OriginalSource is Image||e.OriginalSource is Canvas){try{Window.DragMove();}catch(InvalidOperationException){}}};
+        browse.Click+=delegate {
+            using(Forms.FolderBrowserDialog picker=new Forms.FolderBrowserDialog()) {
+                picker.Description="选择 SnowRC 安装文件夹";picker.SelectedPath=path.Text;
+                if(picker.ShowDialog()==Forms.DialogResult.OK)path.Text=picker.SelectedPath;
+            }
+        };
+        action.Click+=async delegate{if(complete)Finish();else await Install();};
+        Window.Loaded+=delegate {
+            double scale=Math.Min(1,Math.Min(SystemParameters.WorkArea.Width/1020.0,SystemParameters.WorkArea.Height/690.0));
+            Window.Width=1000*scale;Window.Height=660*scale;
+            Window.Left=SystemParameters.WorkArea.Left+(SystemParameters.WorkArea.Width-Window.Width)/2;
+            Window.Top=SystemParameters.WorkArea.Top+(SystemParameters.WorkArea.Height-Window.Height)/2;
+            if(SystemParameters.ClientAreaAnimation&&!preview){Window.Opacity=0;Window.BeginAnimation(UIElement.OpacityProperty,new System.Windows.Media.Animation.DoubleAnimation(0,1,TimeSpan.FromMilliseconds(180)));}
+        };
+    }
+    private void SetBusy() {
+        busy=true;ready.Visibility=Visibility.Collapsed;progressPanel.Visibility=Visibility.Visible;progress.IsIndeterminate=true;
+        action.IsEnabled=false;browse.IsEnabled=false;path.IsEnabled=false;desktop.IsEnabled=false;launch.IsEnabled=false;
+        actionText.Text="正在安装…";title.Text="正在安装 SnowRC";status.Text="仅安装到当前用户，不需要管理员权限。";
+    }
+    private void SetComplete() {
+        busy=false;complete=true;ready.Visibility=Visibility.Collapsed;progressPanel.Visibility=Visibility.Visible;
+        title.Text="安装完成";detail.Text="已完成文件校验与快捷方式登记。";progress.IsIndeterminate=false;progress.Value=100;
+        action.IsEnabled=true;actionText.Text="完成安装";launch.IsEnabled=true;status.Text="感谢使用 SnowRC。";
+        ((System.Windows.Shapes.Path)Window.FindName("DownloadIcon")).Data=Geometry.Parse("M 0,12 L 8,20 L 23,1");
+    }
+    private async Task Install() {
+        if(busy)return;
+        try {
+            installed=InstallerCore.NormalizePath(path.Text);InstallerCore.CheckDirectory(installed);
+            bool makeDesktop=desktop.IsChecked==true;SetBusy();
+            await Task.Run(delegate {
+                InstallerCore.Install(installed,makeDesktop,new Scope(),delegate(string stage,long written,long total) {
+                    Window.Dispatcher.Invoke(new Action(delegate {
+                        detail.Text=stage;progress.IsIndeterminate=total==0;
+                        if(total>0){progress.Value=written*100.0/total;detail.Text=stage+String.Format(" {0:0.0} / {1:0.0} MB",written/1048576.0,total/1048576.0);}
+                    }));
+                });
+            });
+            SetComplete();
+        }catch(Exception error) {
+            busy=false;complete=false;ready.Visibility=Visibility.Visible;progressPanel.Visibility=Visibility.Collapsed;
+            action.IsEnabled=true;actionText.Text="重试安装";browse.IsEnabled=true;path.IsEnabled=true;desktop.IsEnabled=true;launch.IsEnabled=true;
+            status.Text=error.Message;
+        }
+    }
+    private void Finish() {
+        if(launch.IsChecked==true) {
+            try {Process.Start(new ProcessStartInfo(Path.Combine(installed,"SnowRC.exe")){UseShellExecute=true,WorkingDirectory=installed});}
+            catch(Exception){status.Text="已安装，可从桌面或开始菜单打开 SnowRC。";return;}
+        }
+        Window.Close();
+    }
+    internal void Render(string destination,string state) {
+        path.Text=@"D:\Apps\SnowRC";
+        if(state=="progress"){SetBusy();progress.IsIndeterminate=false;progress.Value=58;detail.Text="正在写入程序文件… 11.1 / 19.2 MB";}
+        else if(state=="complete")SetComplete();
+        design.Measure(new Size(1000,660));design.Arrange(new Rect(0,0,1000,660));design.UpdateLayout();
+        RenderTargetBitmap bitmap=new RenderTargetBitmap(1500,990,144,144,PixelFormats.Pbgra32);bitmap.Render(design);
+        PngBitmapEncoder encoder=new PngBitmapEncoder();encoder.Frames.Add(BitmapFrame.Create(bitmap));
+        using(FileStream stream=File.Create(destination))encoder.Save(stream);
+    }
+}
+}
