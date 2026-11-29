@@ -316,6 +316,63 @@ fn join_identifier(identifier: &str, verification: &str) -> Result<String> {
     Ok(normalized)
 }
 
+/// Parse only explicit fields or a complete code, never hex fragments from URLs.
+fn pasted_assistance(value: &str) -> Option<(String, String)> {
+    if value.len() > 16 * 1024 {
+        return None;
+    }
+    let normalize = |text: &str| {
+        text.chars()
+            .filter(|c| !c.is_ascii_whitespace() && *c != '-')
+            .collect::<String>()
+            .to_ascii_uppercase()
+    };
+    let plain = normalize(value);
+    if plain.len() == 20 && plain.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Some((plain[..12].into(), plain[12..].into()));
+    }
+    if let Ok(id) = uuid::Uuid::parse_str(value.trim()) {
+        return Some((id.to_string(), String::new()));
+    }
+    let (mut identifier, mut verification) = (None, None);
+    for line in value.lines() {
+        let Some((key, content)) = line.split_once(['：', ':']) else {
+            continue;
+        };
+        match key.trim() {
+            "我的识别码" | "识别码" | "本机识别码" => {
+                if identifier.is_some() {
+                    return None;
+                }
+                let code = normalize(content);
+                if code.len() == 12 && code.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    identifier = Some(code);
+                } else if let Ok(id) = uuid::Uuid::parse_str(content.trim()) {
+                    identifier = Some(id.to_string());
+                } else {
+                    return None;
+                }
+            }
+            "临时验证码" | "验证码" => {
+                if verification.is_some() {
+                    return None;
+                }
+                let code = normalize(content);
+                if code.len() != 8 || !code.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return None;
+                }
+                verification = Some(code);
+            }
+            _ => {}
+        }
+    }
+    let identifier = identifier?;
+    if identifier.len() != 12 && verification.is_some() {
+        return None;
+    }
+    Some((identifier, verification.unwrap_or_default()))
+}
+
 fn data_folder() -> Result<PathBuf> {
     Ok(
         PathBuf::from(std::env::var_os("LOCALAPPDATA").context("无法定位本机应用目录")?)
@@ -1284,6 +1341,40 @@ pub fn run(runtime: tokio::runtime::Handle) -> Result<()> {
 #[cfg(test)]
 mod developer_tests {
     use super::*;
+
+    #[test]
+    fn pasted_invitation_extracts_both_fields_and_ignores_download_url() {
+        let invitation = "我的识别码：BFD8 D804 862A\r\n临时验证码：a1b2c3d4\r\n使用 SnowRC 即可对我发起远程协助，无需登录账号。\r\n验证码剩余有效时间：03:15\r\nSnowRC 下载地址：https://github.com/xiaogouyo/Snow_RC/releases/latest";
+        let (id, secret) = pasted_assistance(invitation).unwrap();
+        assert_eq!(
+            join_identifier(&id, &secret).unwrap(),
+            "BFD8D804862AA1B2C3D4"
+        );
+        assert_eq!(
+            pasted_assistance("bfd8-d804-862a-a1b2-c3d4"),
+            Some((id, secret))
+        );
+    }
+
+    #[test]
+    fn pasted_invitation_rejects_ambiguous_or_malformed_values() {
+        for value in [
+            "https://example.test/BFD8D804862AA1B2C3D4",
+            "我的识别码：BFD8D804862A\n验证码：bad",
+            "我的识别码：BFD8D804862A\n识别码：000000000000\n验证码：A1B2C3D4",
+            "验证码：A1B2C3D4",
+            "我的识别码：éééééé",
+        ] {
+            assert!(pasted_assistance(value).is_none(), "{value}");
+        }
+        let id = "6d652f11-a72c-41d5-94c8-7eb83e174624";
+        assert_eq!(
+            pasted_assistance(&format!(
+                "我的识别码:{id}\n使用 SnowRC 登录同一账号，即可协助。"
+            )),
+            Some((id.into(), String::new()))
+        );
+    }
 
     #[test]
     fn split_assistance_input_preserves_full_code_compatibility() {

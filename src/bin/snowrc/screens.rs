@@ -36,10 +36,11 @@ fn input(
     hint: &str,
     secret: bool,
 ) -> egui::Response {
+    let widget_id = ui.make_persistent_id(id);
     ui.put(
         rect,
         egui::TextEdit::singleline(value)
-            .id_salt(id)
+            .id(widget_id)
             .hint_text(RichText::new(hint).color(MUTED))
             .font(egui::FontId::proportional(14.0))
             .password(secret)
@@ -551,6 +552,37 @@ impl Desktop {
             MUTED,
         );
         let middle = form_width * 0.6;
+        // Inspect paste before TextEdit flattens multiline invitation text.
+        // Never read or poll the system clipboard outside an explicit paste.
+        let focused = ui.memory(|memory| memory.focused());
+        if self.account_form.is_none()
+            && [
+                ui.make_persistent_id("remote_identifier"),
+                ui.make_persistent_id("remote_verification"),
+            ]
+            .into_iter()
+            .any(|id| Some(id) == focused)
+        {
+            let pasted = ui.input(|input| {
+                input.events.iter().find_map(|event| {
+                    if let egui::Event::Paste(value) = event {
+                        pasted_assistance(value).map(|fields| (value.clone(), fields))
+                    } else {
+                        None
+                    }
+                })
+            });
+            if let Some((value, (identifier, verification))) = pasted {
+                ui.input_mut(|input| {
+                    input
+                        .events
+                        .retain(|event| !matches!(event,egui::Event::Paste(text)if text==&value))
+                });
+                self.remote_code = identifier;
+                self.remote_verification = verification;
+                self.message("已识别并填入远控信息，请确认后连接。", false);
+            }
+        }
         let id = input(
             ui,
             at(form.min, 58.0, 9.0, middle - 70.0, 32.0),
@@ -1696,5 +1728,51 @@ impl Desktop {
                 "正在撤销…",
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod paste_ui_tests {
+    use super::*;
+    #[test]
+    fn invitation_paste_fills_both_fields_before_text_edit_consumes_it() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let mut desktop = Desktop::new(runtime.handle().clone());
+        desktop.account_form = None;
+        let context = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        fonts.families.insert(
+            egui::FontFamily::Name("snowrc-semibold".into()),
+            fonts.families[&egui::FontFamily::Proportional].clone(),
+        );
+        context.set_fonts(fonts);
+        for frame in 0..2 {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1152.0, 768.0),
+                )),
+                ..Default::default()
+            };
+            if frame == 1 {
+                raw.events.push(egui::Event::Paste("我的识别码：BFD8 D804 862A\n临时验证码：a1b2c3d4\nSnowRC 下载地址：https://github.com/xiaogouyo/Snow_RC/releases/latest".into()));
+            }
+            let _ = context.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    if frame == 0 {
+                        ui.memory_mut(|memory| {
+                            memory.request_focus(ui.make_persistent_id("remote_identifier"))
+                        });
+                    }
+                    desktop.reference_assistance(ui, None);
+                });
+            });
+        }
+        assert_eq!(desktop.remote_code, "BFD8D804862A");
+        assert_eq!(desktop.remote_verification, "A1B2C3D4");
+        assert!(
+            desktop.activity.is_none(),
+            "Pasting must not connect automatically"
+        );
     }
 }
