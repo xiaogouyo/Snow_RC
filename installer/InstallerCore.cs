@@ -7,6 +7,8 @@ using System.Security.Cryptography;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using Microsoft.Win32;
+using System.Security.AccessControl;
+using System.Security.Principal;
 
 namespace SnowRC.Setup {
 internal sealed class Scope {
@@ -21,7 +23,7 @@ internal static class InstallerCore {
     internal static readonly string[] Owned={"SnowRC.exe","Uninstall.exe",Marker};
 
     internal static string DefaultPath {
-        get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"Programs","SnowRC"); }
+        get { return @"C:\SnowRC"; }
     }
     internal static string NormalizePath(string path) {
         if(String.IsNullOrWhiteSpace(path) || !Path.IsPathRooted(path) || path.StartsWith(@"\\",StringComparison.Ordinal)) throw new IOException("请选择本机磁盘上的独立安装文件夹。");
@@ -99,10 +101,37 @@ internal static class InstallerCore {
             return !String.IsNullOrEmpty(actual)&&String.Equals(Path.GetFullPath(actual),Path.GetFullPath(target),StringComparison.OrdinalIgnoreCase);
         }finally{if(link!=null)Marshal.FinalReleaseComObject(link);if(shell!=null)Marshal.FinalReleaseComObject(shell);}
     }
+    private static void StopBackground(string folder,bool disable,Scope scope) {
+        // Installer self-tests use an isolated scope and never touch the user's host.
+        if(scope.RegistryPath!=new Scope().RegistryPath || !IsOwned(folder))return;
+        string app=Path.Combine(folder,"SnowRC.exe");
+        string permission=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"Snow_RC","unattended.dpapi");
+        string startup=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"Snow_RC","startup-service.json");
+        if(!File.Exists(app)||(!File.Exists(permission)&&!File.Exists(startup)))return;
+        if((File.GetAttributes(app)&FileAttributes.ReparsePoint)!=0)throw new IOException("程序文件包含链接。");
+        using(var process=System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(app,disable?"--snowrc-disable-agent":"--snowrc-stop-agent"){UseShellExecute=false,CreateNoWindow=true})) {
+            if(!process.WaitForExit(disable?120000:12000)||process.ExitCode!=0)throw new IOException("后台连接或服务尚未停止，请完成管理员授权后重试。");
+        }
+    }
     internal static void Install(string requested,bool desktop,Scope scope,Action<string,long,long> progress,Action beforeCommit=null) {
-        string folder=NormalizePath(requested);CheckDirectory(folder);
+        string folder=NormalizePath(requested);StopBackground(folder,false,scope);CheckDirectory(folder);
         bool existed=Directory.Exists(folder);
         Directory.CreateDirectory(folder);
+        {
+            // The client remains user-writable for normal in-app updates. Other
+            // local users must not be able to replace its executable or profile.
+            DirectorySecurity security=new DirectorySecurity();
+            SecurityIdentifier current=WindowsIdentity.GetCurrent().User;
+            SecurityIdentifier system=new SecurityIdentifier(WellKnownSidType.LocalSystemSid,null);
+            SecurityIdentifier administrators=new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid,null);
+            SecurityIdentifier previous=Directory.GetAccessControl(folder,AccessControlSections.Owner).GetOwner(typeof(SecurityIdentifier))as SecurityIdentifier;
+            if(previous==null||(!previous.Equals(current)&&!previous.Equals(system)&&!previous.Equals(administrators)))throw new IOException("所选目录属于其他用户，请选择自己的独立安装目录。");
+            security.SetAccessRuleProtection(true,false);
+            foreach(SecurityIdentifier sid in new[]{current,system,administrators}) {
+                security.AddAccessRule(new FileSystemAccessRule(sid,FileSystemRights.FullControl,InheritanceFlags.ContainerInherit|InheritanceFlags.ObjectInherit,PropagationFlags.None,AccessControlType.Allow));
+            }
+            Directory.SetAccessControl(folder,security);
+        }
         string stage=Path.Combine(folder,".snowrc-stage-"+Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(stage);
         var backups=new List<string>();var installed=new List<string>();
@@ -163,6 +192,7 @@ internal static class InstallerCore {
     internal static void Uninstall(string requested,Scope scope) {
         string folder=NormalizePath(requested);
         if(!IsOwned(folder))throw new IOException("未找到有效的 SnowRC 安装标记，未删除任何文件。");
+        StopBackground(folder,true,scope);
         foreach(string name in Owned){string file=Path.Combine(folder,name);if(File.Exists(file)){if((File.GetAttributes(file)&FileAttributes.ReparsePoint)!=0)throw new IOException("程序目录包含链接。");using(FileStream stream=new FileStream(file,FileMode.Open,FileAccess.ReadWrite,FileShare.None)) {}}}
         foreach(string name in Owned){string file=Path.Combine(folder,name);if(File.Exists(file))File.Delete(file);}
         foreach(string file in new[]{Path.Combine(scope.Desktop,"SnowRC.lnk"),Path.Combine(scope.Programs,"SnowRC.lnk")})if(File.Exists(file)) {

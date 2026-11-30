@@ -360,7 +360,23 @@ impl Viewer {
                 .with_min_inner_size([640.0, 420.0])
                 .with_decorations(false),
             |ctx, class| {
+                let focused = self.is_active()
+                    && ctx.input(|i| {
+                        i.viewport().focused.unwrap_or(i.focused)
+                            && !i.viewport().minimized.unwrap_or(false)
+                    });
+                self.network.send_if_modified(|policy| {
+                    let next = policy.focus(self.camera, focused);
+                    if next != *policy {
+                        *policy = next;
+                        true
+                    } else {
+                        false
+                    }
+                });
                 if ctx.input(|i| i.viewport().close_requested()) {
+                    self.network
+                        .send_modify(|policy| *policy = policy.focus(self.camera, false));
                     self.closed = true;
                     self.stop_recording();
                     self.release();
@@ -400,7 +416,7 @@ impl Viewer {
                     content(self, ctx);
                 }
                 ctx.request_repaint_after(if self.is_active() {
-                    Duration::from_millis(25)
+                    Duration::from_secs_f64(1.0 / f64::from(self.network.borrow().fps(self.camera)))
                 } else {
                     Duration::from_secs(1)
                 });
@@ -891,7 +907,10 @@ pub async fn share(
 ) -> Result<()> {
     let _network_lease = network.register(false);
     ensure!(access != Access::Camera, "摄像头必须使用独立通道");
-    ensure!(windows::default_desktop(), "Windows 桌面已锁定或不可用");
+    ensure!(
+        windows::default_desktop() || windows::system_mode(),
+        "Windows 桌面已锁定或不可用"
+    );
     let (channels, mut received) = mpsc::channel(4);
     peer.on_data_channel(Box::new(move |channel| {
         let channels = channels.clone();
@@ -929,7 +948,7 @@ pub async fn share(
             }).await.context("对方需要升级到支持远程桌面的版本")?.context("远程桌面通道不可用")?;
             wait_open(&video).await?;
             wait_open(&control).await?;
-            let (acks, mut ack) = mpsc::channel(6);
+            let (acks, mut ack) = mpsc::channel(32);
             let (events, mut input) = mpsc::channel(96);
             let overrun = Arc::new(AtomicBool::new(false));
             let fault = overrun.clone();
@@ -960,15 +979,25 @@ pub async fn share(
                 let mut pending=std::collections::VecDeque::<Instant>::new();
                 let mut governor=crate::network::Governor::new();
                 let mut clock=crate::network::FrameClock::new();
+                let mut desktop_unavailable: Option<Instant> = None;
                 loop {
                     let cycle=Instant::now();
                     while ack.try_recv().is_ok(){pending.pop_front();}
-                    if pending.len()>=6{timeout(Duration::from_secs(5),ack.recv()).await.context("屏幕画面确认超时")?.context("屏幕通道已关闭")?;pending.pop_front();}
+                    if pending.len()>=network.policy().in_flight(false){timeout(Duration::from_secs(5),ack.recv()).await.context("屏幕画面确认超时")?.context("屏幕通道已关闭")?;pending.pop_front();}
                     if pending.front().is_some_and(|t|t.elapsed()>Duration::from_secs(5)){bail!("屏幕画面确认超时");}
                     let policy=network.policy();
                     let requested=*display_settings.borrow_and_update();
                     let settings=governor.settings(requested,policy);
-                    let frame = tokio::task::spawn_blocking(move||windows::jpeg_with(settings)).await??;
+                    let frame = match tokio::task::spawn_blocking(move||windows::jpeg_with(settings)).await? {
+                        Ok(frame) => { desktop_unavailable=None; frame },
+                        Err(error) if windows::system_mode() => {
+                            let since=desktop_unavailable.get_or_insert_with(Instant::now);
+                            if since.elapsed()>Duration::from_secs(15){return Err(error.context("Windows 输入桌面持续不可用"));}
+                            sleep(Duration::from_millis(100)).await;
+                            continue;
+                        },
+                        Err(error) => return Err(error),
+                    };
                     network.frame(false,frame.len());
                     governor.observe(requested,frame.len(),cycle.elapsed(),network.desktop_budget(),policy);
                     ensure!(frame.len() <= MAX_JPEG, "屏幕画面超过传输上限");
@@ -981,7 +1010,7 @@ pub async fn share(
                         network.pace(false,packet.len(),&video).await?;
                         video.send(&packet.into()).await?;
                     }
-                    clock.wait(policy.desktop_fps).await;
+                    clock.wait(policy.fps(false)).await;
                 }
             };
             tokio::select! {
@@ -992,11 +1021,11 @@ pub async fn share(
                         tokio::select! {
                             event = input.recv() => {
                                 let event = event.context("键鼠通道已关闭")?;
-                                ensure!(windows::default_desktop() && !overrun.load(Ordering::Relaxed), "本机桌面不可用或键鼠队列已满");
+                                ensure!((windows::default_desktop() || windows::system_mode()) && !overrun.load(Ordering::Relaxed), "本机桌面不可用或键鼠队列已满");
                                 held.apply(event);
                             },
                             _ = check.tick() => {
-                                ensure!(windows::default_desktop() && !overrun.load(Ordering::Relaxed), "本机桌面不可用或键鼠队列已满");
+                                ensure!((windows::default_desktop() || windows::system_mode()) && !overrun.load(Ordering::Relaxed), "本机桌面不可用或键鼠队列已满");
                                 ensure!(control.ready_state() == RTCDataChannelState::Open && video.ready_state() == RTCDataChannelState::Open, "远程桌面已断开");
                             }
                         }

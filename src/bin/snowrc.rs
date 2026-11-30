@@ -1,3 +1,8 @@
+#![cfg_attr(
+    all(windows, feature = "desktop", not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
+
 use std::{
     fs::{self, OpenOptions},
     io::Write,
@@ -440,6 +445,10 @@ async fn host(backend: &Backend, unattended: bool) -> Result<()> {
 }
 
 fn main() -> Result<()> {
+    #[cfg(all(windows, feature = "desktop"))]
+    if desktop::windows_service::entry()? {
+        return Ok(());
+    }
     #[cfg(all(windows, feature = "desktop", debug_assertions))]
     if std::env::args().nth(1).as_deref() == Some("--snowrc-window-qa") {
         return remote::run_window_qa();
@@ -449,6 +458,14 @@ fn main() -> Result<()> {
         return Ok(());
     }
     let runtime = tokio::runtime::Runtime::new()?;
+    #[cfg(all(windows, feature = "desktop"))]
+    if desktop::windows_service::system_host::agent_entry(&runtime)? {
+        return Ok(());
+    }
+    #[cfg(all(windows, feature = "desktop"))]
+    if desktop::background::entry(&runtime)? {
+        return Ok(());
+    }
     #[cfg(all(windows, feature = "desktop"))]
     if std::env::args_os().len() == 1 {
         return desktop::run(runtime.handle().clone());

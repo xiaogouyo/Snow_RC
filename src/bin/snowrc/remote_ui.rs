@@ -28,38 +28,44 @@ impl Viewer {
         ui.menu_button("网络 ▾", |ui| {
             ui.set_min_width(275.0);
             ui.label(egui::RichText::new("两路共享的网络稳定策略").strong());
-            for (priority, label) in [
-                (crate::network::Priority::Desktop, "远控优先"),
-                (crate::network::Priority::Camera, "摄像头优先"),
-                (crate::network::Priority::Balanced, "两路均衡"),
-            ] {
-                ui.radio_value(&mut policy.priority, priority, label);
-            }
-            ui.separator();
-            for (camera, label) in [(false, "远控目标帧率"), (true, "摄像头目标帧率")]
-            {
-                ui.horizontal(|ui| {
-                    ui.label(label);
-                    let value = if camera {
-                        &mut policy.camera_fps
-                    } else {
-                        &mut policy.desktop_fps
-                    };
-                    egui::ComboBox::from_id_salt(("network_fps", camera))
-                        .selected_text(format!("{value} FPS"))
-                        .show_ui(ui, |ui| {
-                            for fps in [5, 10, 15, 24, 30] {
-                                ui.selectable_value(value, fps, format!("{fps} FPS"));
-                            }
-                        });
-                });
-            }
+            ui.checkbox(
+                &mut policy.smart_fps,
+                "智能帧率：前台最高 120 FPS，后台基础 30 FPS",
+            );
+            ui.add_enabled_ui(!policy.smart_fps, |ui| {
+                for (priority, label) in [
+                    (crate::network::Priority::Desktop, "远控优先"),
+                    (crate::network::Priority::Camera, "摄像头优先"),
+                    (crate::network::Priority::Balanced, "两路均衡"),
+                ] {
+                    ui.radio_value(&mut policy.priority, priority, label);
+                }
+                ui.separator();
+                for (camera, label) in [(false, "远控目标帧率"), (true, "摄像头目标帧率")]
+                {
+                    ui.horizontal(|ui| {
+                        ui.label(label);
+                        let value = if camera {
+                            &mut policy.camera_fps
+                        } else {
+                            &mut policy.desktop_fps
+                        };
+                        egui::ComboBox::from_id_salt(("network_fps", camera))
+                            .selected_text(format!("{value} FPS"))
+                            .show_ui(ui, |ui| {
+                                for fps in [30, 60, 90, 120] {
+                                    ui.selectable_value(value, fps, format!("{fps} FPS"));
+                                }
+                            });
+                    });
+                }
+            });
             ui.horizontal(|ui| {
                 ui.label("可用上传带宽预算");
                 egui::ComboBox::from_id_salt("network_upload_budget")
                     .selected_text(format!("{} Mbps", policy.upload_mbps))
                     .show_ui(ui, |ui| {
-                        for mbps in [1, 2, 4, 8, 16, 32, 64, 128] {
+                        for mbps in [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1000, 2500, 10000] {
                             ui.selectable_value(
                                 &mut policy.upload_mbps,
                                 mbps,
@@ -87,7 +93,7 @@ impl Viewer {
         }
         let policy = *self.network.borrow();
         let fps = self.network_frames.fps();
-        let target = policy.fps(self.camera);
+        let target = self.network_frames.target(policy.fps(self.camera));
         let supported = *self.network_supported.borrow();
         egui::TopBottomPanel::bottom(egui::Id::new(("session_network_status", self.camera)))
             .show_separator_line(false)
@@ -99,14 +105,13 @@ impl Viewer {
             .show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.small(format!(
-                        "{} · 实际 {:.1} FPS / 目标 {target} FPS",
+                        "{} · 实际 {:.1} FPS / 设备适配目标 {target:.2} FPS",
                         policy.label(),
                         fps
                     ));
                     if !supported {
                         ui.colored_label(MUTED, "等待对方确认网络设置；旧客户端需升级。");
-                    } else if self.started.elapsed() > Duration::from_secs(4)
-                        && fps < f64::from(target) * 0.8
+                    } else if self.started.elapsed() > Duration::from_secs(4) && fps < target * 0.8
                     {
                         ui.colored_label(
                             egui::Color32::from_rgb(170, 117, 35),

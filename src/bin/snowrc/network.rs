@@ -13,18 +13,27 @@ pub enum Priority {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Policy {
+    #[serde(default = "smart_default")]
+    pub smart_fps: bool,
+    #[serde(default)]
+    pub foreground_camera: Option<bool>,
     pub priority: Priority,
     pub desktop_fps: u8,
     pub camera_fps: u8,
     pub upload_mbps: u16,
     pub adaptive_desktop: bool,
 }
+fn smart_default() -> bool {
+    true
+}
 impl Default for Policy {
     fn default() -> Self {
         Self {
+            smart_fps: true,
+            foreground_camera: None,
             priority: Priority::Desktop,
             desktop_fps: 30,
-            camera_fps: 15,
+            camera_fps: 30,
             upload_mbps: 8,
             adaptive_desktop: true,
         }
@@ -32,18 +41,47 @@ impl Default for Policy {
 }
 impl Policy {
     pub fn valid(self) -> bool {
-        [5, 10, 15, 24, 30].contains(&self.desktop_fps)
-            && [5, 10, 15, 24, 30].contains(&self.camera_fps)
-            && (1..=128).contains(&self.upload_mbps)
+        [5, 10, 15, 24, 30, 60, 90, 120].contains(&self.desktop_fps)
+            && [5, 10, 15, 24, 30, 60, 90, 120].contains(&self.camera_fps)
+            && (1..=10000).contains(&self.upload_mbps)
     }
     pub fn fps(self, camera: bool) -> u8 {
+        if self.smart_fps {
+            return if self.foreground_camera == Some(camera) {
+                120
+            } else {
+                30
+            };
+        }
         if camera {
             self.camera_fps
         } else {
             self.desktop_fps
         }
     }
+    pub fn preferences(mut self) -> Self {
+        self.foreground_camera = None;
+        self
+    }
+    pub fn in_flight(self, camera: bool) -> usize {
+        usize::from(self.fps(camera)).div_ceil(4).clamp(6, 32)
+    }
+    pub fn focus(mut self, camera: bool, focused: bool) -> Self {
+        if focused {
+            self.foreground_camera = Some(camera);
+        } else if self.foreground_camera == Some(camera) {
+            self.foreground_camera = None;
+        }
+        self
+    }
     pub fn label(self) -> &'static str {
+        if self.smart_fps {
+            return match self.foreground_camera {
+                Some(false) => "智能帧率 · 远控前台",
+                Some(true) => "智能帧率 · 摄像头前台",
+                None => "智能帧率 · 双路基础",
+            };
+        }
         match self.priority {
             Priority::Desktop => "远控优先",
             Priority::Camera => "摄像头优先",
@@ -156,6 +194,29 @@ impl Scheduler {
             .max(16_000.0);
         let share = if !competing {
             1.0
+        } else if s.policy.smart_fps {
+            // Reserve each stream's measured native frame cost at 30 FPS before
+            // spending surplus bandwidth on the foreground stream. Insufficient
+            // bandwidth is shared proportionally; no fake/duplicate frames.
+            let bases = s
+                .frame_bytes
+                .map(|average| average.max(12_000.0) * 30.0 * 1.05);
+            let total = bases[0] + bases[1];
+            let i = usize::from(camera);
+            if total >= budget {
+                bases[i] / total
+            } else {
+                (bases[i]
+                    + (budget - total)
+                        * if s.policy.foreground_camera == Some(camera) {
+                            1.0
+                        } else if s.policy.foreground_camera.is_none() {
+                            0.5
+                        } else {
+                            0.0
+                        })
+                    / budget
+            }
         } else if s.policy.priority == Priority::Balanced {
             0.5
         } else {
@@ -220,7 +281,7 @@ impl Scheduler {
     }
     pub fn desktop_budget(&self) -> f64 {
         let s = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        Self::rate(&s, false, Instant::now()) / f64::from(s.policy.desktop_fps)
+        Self::rate(&s, false, Instant::now()) / f64::from(s.policy.fps(false))
     }
     pub fn frame(&self, camera: bool, bytes: usize) {
         let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -305,7 +366,7 @@ impl Governor {
             return;
         }
         let slow = bytes as f64 > budget * 0.9
-            || spent > Duration::from_secs_f64(1.0 / f64::from(policy.desktop_fps));
+            || spent > Duration::from_secs_f64(1.0 / f64::from(policy.fps(false)));
         if slow {
             self.good = 0;
             if self.last.elapsed() < Duration::from_millis(250) {
@@ -324,7 +385,7 @@ impl Governor {
             }
         } else {
             self.good += 1;
-            if self.good >= u32::from(policy.desktop_fps) * 5 {
+            if self.good >= u32::from(policy.fps(false)) * 5 {
                 self.good = 0;
                 self.last = Instant::now();
                 if self.effective.quality < requested.quality {
@@ -342,18 +403,45 @@ impl Governor {
     }
 }
 #[derive(Default)]
-pub struct Frames(Mutex<VecDeque<Instant>>);
+pub struct Frames(Mutex<VecDeque<Instant>>, Mutex<Option<f64>>);
 pub struct FrameClock {
     next: Instant,
+    precise: bool,
+}
+#[link(name = "winmm")]
+unsafe extern "system" {
+    fn timeBeginPeriod(period: u32) -> u32;
+    fn timeEndPeriod(period: u32) -> u32;
+}
+impl Drop for FrameClock {
+    fn drop(&mut self) {
+        if self.precise {
+            unsafe {
+                timeEndPeriod(1);
+            }
+        }
+    }
 }
 impl FrameClock {
     pub fn new() -> Self {
         Self {
             next: Instant::now(),
+            precise: false,
         }
     }
     pub async fn wait(&mut self, fps: u8) {
-        self.next += Duration::from_secs_f64(1.0 / f64::from(fps.max(1)));
+        self.wait_rate(f64::from(fps)).await;
+    }
+    pub async fn wait_rate(&mut self, fps: f64) {
+        if fps > 60.0 && !self.precise {
+            self.precise = unsafe { timeBeginPeriod(1) } == 0;
+        } else if fps <= 60.0 && self.precise {
+            unsafe {
+                timeEndPeriod(1);
+            }
+            self.precise = false;
+        }
+        self.next += Duration::from_secs_f64(1.0 / fps.clamp(1.0, 120.0));
         let now = Instant::now();
         if self.next < now {
             self.next = now;
@@ -362,6 +450,17 @@ impl FrameClock {
     }
 }
 impl Frames {
+    pub fn camera_rate(&self, rate: f64) {
+        if rate.is_finite() && rate > 0.0 {
+            *self.1.lock().unwrap_or_else(|e| e.into_inner()) = Some(rate);
+        }
+    }
+    pub fn target(&self, requested: u8) -> f64 {
+        self.1
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .map_or(f64::from(requested), |rate| rate.min(f64::from(requested)))
+    }
     pub fn received(&self) {
         let mut q = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
@@ -369,7 +468,7 @@ impl Frames {
         while q
             .front()
             .is_some_and(|t| now.duration_since(*t) > Duration::from_secs(2))
-            || q.len() > 120
+            || q.len() > 256
         {
             q.pop_front();
         }
@@ -395,8 +494,66 @@ impl Frames {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn smart_focus_preserves_both_baselines_and_does_not_let_lost_focus_steal_priority() {
+        let base = Policy::default();
+        assert_eq!((base.fps(false), base.fps(true)), (30, 30));
+        let desktop = base.focus(false, true);
+        assert_eq!((desktop.fps(false), desktop.fps(true)), (120, 30));
+        let camera = desktop.focus(true, true).focus(false, false);
+        assert_eq!((camera.fps(false), camera.fps(true)), (30, 120));
+        assert_eq!(camera.focus(true, false).foreground_camera, None);
+        assert_eq!(camera.preferences().foreground_camera, None);
+        assert!(camera.in_flight(true) >= 12);
+    }
+    #[test]
+    fn smart_bandwidth_reserves_both_30_fps_budgets_before_foreground_surplus() {
+        let scheduler = Scheduler::default();
+        let mut state = scheduler.0.lock().unwrap();
+        state.policy = Policy {
+            upload_mbps: 32,
+            ..Policy::default().focus(true, true)
+        };
+        state.active = [1, 1];
+        let now = Instant::now();
+        state.demand = [Some(now); 2];
+        state.frame_bytes = [12000.0, 24000.0];
+        let desktop = Scheduler::rate(&state, false, now);
+        let camera = Scheduler::rate(&state, true, now);
+        assert!(desktop >= 12000.0 * 30.0);
+        assert!(camera >= 24000.0 * 30.0);
+        assert!(camera > desktop);
+        state.policy = state.policy.focus(false, true);
+        assert!(Scheduler::rate(&state, true, now) >= 24000.0 * 30.0);
+    }
+    #[test]
+    fn fractional_sensor_cap_and_120_fps_telemetry_are_not_rounded_or_truncated() {
+        let frames = Frames::default();
+        frames.camera_rate(30000.0 / 1001.0);
+        assert!((frames.target(120) - 29.97002997).abs() < 0.0001);
+        let now = Instant::now();
+        *frames.0.lock().unwrap() = (0..240)
+            .map(|n| now - Duration::from_secs_f64(f64::from(239 - n) / 120.0))
+            .collect();
+        assert!(frames.fps() > 115.0);
+        assert!(
+            Policy {
+                desktop_fps: 120,
+                camera_fps: 120,
+                ..Policy::default()
+            }
+            .valid()
+        );
+    }
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn encrypted_parallel_traffic_keeps_desktop_target_with_delayed_acks() -> Result<()> {
+        synthetic(false).await
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn encrypted_smart_traffic_switches_120_30_targets_with_foreground() -> Result<()> {
+        synthetic(true).await
+    }
+    async fn synthetic(smart: bool) -> Result<()> {
         use std::sync::atomic::{AtomicUsize, Ordering};
         async fn pair() -> Result<(
             Arc<RTCPeerConnection>,
@@ -457,6 +614,12 @@ mod tests {
         let (a, b, desktop, display) = pair().await?;
         let (c, d, camera, preview) = pair().await?;
         let scheduler = Arc::new(Scheduler::default());
+        scheduler.set(Policy {
+            smart_fps: smart,
+            foreground_camera: Some(false),
+            upload_mbps: if smart { 32 } else { 8 },
+            ..Policy::default()
+        });
         let _desktop = scheduler.register(false);
         let _camera = scheduler.register(true);
         let desktop_frames = Arc::new(AtomicUsize::new(0));
@@ -482,17 +645,24 @@ mod tests {
             Box::pin(async {})
         }));
         let arrived = camera_bytes.clone();
+        let camera_frames = Arc::new(AtomicUsize::new(0));
+        let received_camera = camera_frames.clone();
         preview.on_message(Box::new(move |message| {
+            received_camera.fetch_add(1, Ordering::Relaxed);
             arrived.fetch_add(message.data.len(), Ordering::Relaxed);
             Box::pin(async {})
         }));
         let camera_scheduler = scheduler.clone();
         let uploading = tokio::spawn(async move {
+            let mut clock = FrameClock::new();
             let payload = vec![0u8; 12_288];
             loop {
-                camera_scheduler.frame(true, 120_000);
+                camera_scheduler.frame(true, if smart { 12_288 } else { 120_000 });
                 camera_scheduler.pace(true, payload.len(), &camera).await?;
                 camera.send(&payload.clone().into()).await?;
+                if smart {
+                    clock.wait(camera_scheduler.policy().fps(true)).await;
+                }
             }
             #[allow(unreachable_code)]
             Ok::<(), anyhow::Error>(())
@@ -503,10 +673,19 @@ mod tests {
             let mut pending = 0;
             let packet = vec![0u8; 12_000];
             while began.elapsed() < Duration::from_secs(3) {
+                if smart && began.elapsed() > Duration::from_millis(1500) {
+                    scheduler.set(scheduler.policy().focus(true, true));
+                }
                 while ack.try_recv().is_ok() {
                     pending -= 1;
                 }
-                if pending >= 6 {
+                if pending
+                    >= if smart {
+                        scheduler.policy().in_flight(false)
+                    } else {
+                        6
+                    }
+                {
                     timeout(Duration::from_secs(2), ack.recv())
                         .await?
                         .context("missing delayed ACK")?;
@@ -516,13 +695,26 @@ mod tests {
                 scheduler.pace(false, packet.len(), &desktop).await?;
                 pending += 1;
                 desktop.send(&packet.clone().into()).await?;
-                clock.wait(30).await;
+                clock
+                    .wait(if smart {
+                        scheduler.policy().fps(false)
+                    } else {
+                        30
+                    })
+                    .await;
             }
             let count = desktop_frames.load(Ordering::Relaxed);
             ensure!(
-                count >= 86,
+                count >= if smart { 200 } else { 86 },
                 "desktop target failed under camera load: {count} frames / 3 seconds"
             );
+            if smart {
+                ensure!(
+                    camera_frames.load(Ordering::Relaxed) >= 200,
+                    "camera failed to follow foreground rate: {}",
+                    camera_frames.load(Ordering::Relaxed)
+                );
+            }
             ensure!(
                 camera_bytes.load(Ordering::Relaxed) > 50_000,
                 "camera was starved"
@@ -566,6 +758,10 @@ mod tests {
     #[test]
     fn shared_budget_prioritizes_desktop_and_releases_capacity() {
         let scheduler = Arc::new(Scheduler::default());
+        scheduler.set(Policy {
+            smart_fps: false,
+            ..Policy::default()
+        });
         let desktop = scheduler.register(false);
         let camera = scheduler.register(true);
         let now = Instant::now();

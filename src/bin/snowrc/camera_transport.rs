@@ -10,6 +10,10 @@ enum Message {
         width: u32,
         height: u32,
         quality: u8,
+        #[serde(default)]
+        fps_num: u32,
+        #[serde(default)]
+        fps_den: u32,
     },
     Error {
         message: String,
@@ -68,6 +72,14 @@ pub(super) async fn view(
         let network_frames = network_frames.clone();
         Box::pin(async move {
             if message.is_string {
+                if let Ok(Message::Info {
+                    fps_num, fps_den, ..
+                }) = serde_json::from_slice(&message.data)
+                    && fps_num > 0
+                    && fps_den > 0
+                {
+                    network_frames.camera_rate(f64::from(fps_num) / f64::from(fps_den));
+                }
                 if crate::network::supported(&message.data) {
                     qos_supported.send_replace(true);
                 }
@@ -195,7 +207,7 @@ pub async fn share(
         .context("对方版本不支持摄像头，请升级")?
         .context("摄像头通道不可用")?;
     wait_open(&video).await?;
-    let (acks, mut ack) = mpsc::channel(6);
+    let (acks, mut ack) = mpsc::channel(32);
     let qos = network.clone();
     let weak_video = Arc::downgrade(&video);
     video.on_message(Box::new(move |message| {
@@ -216,6 +228,7 @@ pub async fn share(
     }));
     // Only this function, reached after explicit camera consent, starts capture.
     let mut capture = camera::Capture::start(device)?;
+    capture.request()?;
     let audio = async {
         if let Some(channel) = audio_channel.recv().await {
             let state = microphone_io.state.clone();
@@ -228,14 +241,14 @@ pub async fn share(
         std::future::pending::<()>().await
     };
     let upload = async {
-        let mut announced = false;
+        let mut announced = None;
         let mut pending = std::collections::VecDeque::<Instant>::new();
         let mut clock = crate::network::FrameClock::new();
         loop {
             while ack.try_recv().is_ok() {
                 pending.pop_front();
             }
-            if pending.len() >= 6 {
+            if pending.len() >= network.policy().in_flight(true) {
                 timeout(Duration::from_secs(60), ack.recv())
                     .await
                     .context("摄像头画面确认超时")?
@@ -249,26 +262,33 @@ pub async fn share(
                 bail!("摄像头画面确认超时");
             }
             let policy = network.policy();
-            capture.request()?;
             let frame = timeout(Duration::from_secs(15), capture.frames.recv())
                 .await
                 .context("摄像头采集超时")?
                 .context("摄像头采集已结束")?
                 .map_err(anyhow::Error::msg)?;
-            if !announced {
+            // Overlap the next native capture/encode with transport and pacing.
+            // The bounded single-frame queue prevents growing latency.
+            capture.request()?;
+            if announced != Some(frame.mode) {
                 let info = Message::Info {
                     name: frame.name.chars().take(100).collect(),
                     width: frame.mode.width,
                     height: frame.mode.height,
                     quality: 100,
+                    fps_num: frame.mode.fps_num,
+                    fps_den: frame.mode.fps_den,
                 };
                 video.send_text(serde_json::to_string(&info)?).await?;
-                announced = true;
+                announced = Some(frame.mode);
             }
             pending.push_back(Instant::now());
             network.frame(true, frame.jpeg.len());
             send_chunks(&video, &frame.jpeg, Some(&network)).await?;
-            clock.wait(policy.camera_fps).await;
+            let native = frame.mode.frame_rate().unwrap_or(30.0);
+            clock
+                .wait_rate(f64::from(policy.fps(true)).min(native))
+                .await;
         }
         #[allow(unreachable_code)]
         Ok::<(), anyhow::Error>(())

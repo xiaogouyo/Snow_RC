@@ -1098,4 +1098,99 @@ mod camera_session_tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn unattended_desktop_requires_target_grant_and_revocation_ends_access() -> Result<()> {
+        let store = Store::new(
+            Connection::open_in_memory()?,
+            Config {
+                stun: None,
+                turn: None,
+            },
+        )?;
+        store
+            .db
+            .execute("INSERT INTO accounts VALUES ('owner@example.test','!')", [])?;
+        let caller = "c".repeat(64);
+        let host = "d".repeat(64);
+        for (id, token) in [("controller", &caller), ("host", &host)] {
+            store.db.execute(
+                "INSERT INTO devices VALUES (?, 'owner@example.test', ?, ?, ?, ?)",
+                params![id, id, token_hash(token), now() + 3600, now()],
+            )?;
+        }
+        let ip = "127.0.0.1".parse()?;
+        let begin = || Request::Begin {
+            target: "host".into(),
+            unattended: true,
+            camera: false,
+        };
+        assert_eq!(
+            store.call(begin(), Some(&caller), false, ip).unwrap_err().0,
+            StatusCode::FORBIDDEN
+        );
+        let _ = store
+            .call(
+                Request::Trust {
+                    device: "controller".into(),
+                    enabled: true,
+                },
+                Some(&host),
+                false,
+                ip,
+            )
+            .unwrap();
+        let session: Session =
+            serde_json::from_value(store.call(begin(), Some(&caller), false, ip).unwrap().0)?;
+        assert_eq!(
+            store
+                .call(
+                    Request::Decide {
+                        id: session.id.clone(),
+                        accept: true
+                    },
+                    Some(&caller),
+                    false,
+                    ip
+                )
+                .unwrap_err()
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        let _ = store
+            .call(
+                Request::Decide {
+                    id: session.id.clone(),
+                    accept: true,
+                },
+                Some(&host),
+                false,
+                ip,
+            )
+            .unwrap();
+        assert_eq!(
+            store.session(&session.id, "host", now()).unwrap().status,
+            Status::Approved
+        );
+        let _ = store
+            .call(
+                Request::Trust {
+                    device: "controller".into(),
+                    enabled: false,
+                },
+                Some(&host),
+                false,
+                ip,
+            )
+            .unwrap();
+        assert_eq!(
+            store.session(&session.id, "host", now()).unwrap().status,
+            Status::Closed
+        );
+        assert_eq!(
+            store.call(begin(), Some(&caller), false, ip).unwrap_err().0,
+            StatusCode::FORBIDDEN
+        );
+        Ok(())
+    }
 }

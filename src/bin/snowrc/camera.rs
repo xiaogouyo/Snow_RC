@@ -29,6 +29,10 @@ pub struct Mode {
 }
 
 impl Mode {
+    pub fn frame_rate(self) -> Option<f64> {
+        (self.fps_num > 0 && self.fps_den > 0)
+            .then(|| f64::from(self.fps_num) / f64::from(self.fps_den))
+    }
     pub fn valid(self) -> bool {
         self.width > 0
             && self.height > 0
@@ -350,7 +354,6 @@ struct Source {
     reader: IMFSourceReader,
     source: IMFMediaSource,
     rx: sync::Receiver<Result<Option<Raw>, String>>,
-    selected: Mode,
     name: String,
 }
 impl Drop for Source {
@@ -422,9 +425,13 @@ impl Source {
                 }
                 types.sort_by_key(|(mode, raw, _)| {
                     let (area, fps) = mode.rank();
-                    std::cmp::Reverse((area, *raw, fps))
+                    std::cmp::Reverse((area, fps, *raw))
                 });
+                let highest_area = types.first().map(|(mode, _, _)| mode.rank().0);
                 for (candidate, _, native) in types {
+                    if Some(candidate.rank().0) != highest_area {
+                        break;
+                    }
                     if reader.SetCurrentMediaType(stream, None, &native).is_err() {
                         continue;
                     }
@@ -435,6 +442,12 @@ impl Source {
                         &MF_MT_FRAME_SIZE,
                         u64::from(candidate.width) << 32 | u64::from(candidate.height),
                     )?;
+                    if candidate.frame_rate().is_some() {
+                        output.SetUINT64(
+                            &MF_MT_FRAME_RATE,
+                            u64::from(candidate.fps_num) << 32 | u64::from(candidate.fps_den),
+                        )?;
+                    }
                     if reader.SetCurrentMediaType(stream, None, &output).is_err() {
                         continue;
                     }
@@ -454,12 +467,11 @@ impl Source {
                         reader,
                         source: source.clone(),
                         rx,
-                        selected: actual,
                         name,
                     });
                 }
             }
-            bail!("摄像头没有可用的 RGB 输出模式（当前最高支持 8K）")
+            bail!("摄像头最高分辨率没有可用的 RGB 输出模式，请检查设备驱动（当前最高支持 8K）")
         })();
         if opened.is_err() {
             unsafe {
@@ -538,7 +550,7 @@ impl Capture {
                         let jpeg = encode_raw(&raw)?;
                         let encoded = Encoded {
                             jpeg,
-                            mode: source.selected,
+                            mode: raw.mode,
                             name: source.name.clone(),
                         };
                         if frames.try_send(Ok(encoded)).is_err() {

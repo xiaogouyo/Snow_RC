@@ -316,12 +316,17 @@ pub fn install(prepared: &Prepared) -> Result<()> {
     fs::copy(std::env::current_exe()?, &helper)?;
     let manifest = folder.join("install.json");
     fs::write(&manifest, serde_json::to_vec(prepared)?)?;
-    std::process::Command::new(helper)
+    background::pause()?;
+    let launched = std::process::Command::new(helper)
         .arg("--snowrc-apply-update")
         .arg(manifest)
         .creation_flags(0x08000000)
         .spawn()
-        .context("无法启动更新程序；请检查程序目录写入权限")?;
+        .context("无法启动更新程序；请检查程序目录写入权限");
+    if let Err(error) = launched {
+        let _ = background::resume();
+        return Err(error);
+    }
     Ok(())
 }
 

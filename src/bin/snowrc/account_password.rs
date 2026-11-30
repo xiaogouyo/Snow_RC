@@ -85,7 +85,21 @@ impl Desktop {
                 ui.label("确认新密码");
                 ui.add(egui::TextEdit::singleline(&mut form.confirm).password(true));
             });
-            if !self.status.is_empty() {
+            let validation = if form.new_password.trim().chars().count() < 12 {
+                Some("新密码至少需要 12 个字符。")
+            } else if form.new_password.len() > 128 {
+                Some("新密码过长，请控制在 128 字节以内。")
+            } else if form.confirm.is_empty() {
+                Some("请再次输入新密码以确认。")
+            } else if form.new_password != form.confirm {
+                Some("两次输入的密码不一致，请检查。")
+            } else {
+                None
+            };
+            if let Some(message) = validation {
+                ui.colored_label(MUTED, message);
+            }
+            if !self.status.is_empty() && self.status != "首次登录必须修改密码" {
                 ui.colored_label(
                     if self.error {
                         egui::Color32::from_rgb(196, 65, 65)
@@ -104,6 +118,7 @@ impl Desktop {
                     .add_enabled(
                         !busy
                             && form.new_password.trim().chars().count() >= 12
+                            && form.new_password.len() <= 128
                             && form.new_password == form.confirm,
                         egui::Button::new(if busy {
                             "正在修改…"

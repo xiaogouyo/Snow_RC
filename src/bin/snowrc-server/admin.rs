@@ -125,20 +125,18 @@ fn random_token() -> String {
 }
 
 fn page(title: &str, body: &str) -> Html<String> {
+    let site_style = include_str!("../../../web/assets/site.css");
+    let admin_style = include_str!("../../../web/assets/admin.css");
+    let logo = include_str!("../../../web/assets/logo.svg");
+    let title = escape(title);
     Html(format!(
-        r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{title} · Snow_RC</title>
-<style>
-*{{box-sizing:border-box}}body{{margin:0;background:#0c1220;color:#e4ecf9;font:15px/1.55 system-ui,sans-serif}}
-main{{max-width:1050px;margin:auto;padding:40px 20px}}header{{color:#8fc4ff;letter-spacing:.09em;font-weight:700}}
-h1{{font-size:30px;margin:10px 0 18px}}h2{{margin-top:28px}}
-.panel,.stat{{background:#151f32;border:1px solid #293a56;border-radius:12px;padding:20px}}
-.login{{max-width:440px;margin:36px auto}}.stats{{display:flex;flex-wrap:wrap;gap:12px}}.stat{{flex:1;min-width:120px}}
-.stat strong{{font-size:26px;color:#8fc4ff;display:block}}label{{display:block;margin:10px 0}}
-input,button{{padding:9px 12px;border:1px solid #3b5577;border-radius:7px;font:inherit}}input{{width:100%;background:#0c1220;color:#fff}}
-button{{background:#8fc4ff;color:#0c1220;cursor:pointer}}.muted{{color:#a8b6cf}}.bad{{color:#ffb3aa}}
-.table{{overflow:auto}}table{{width:100%;border-collapse:collapse;text-align:left}}td,th{{padding:9px;border-bottom:1px solid #293a56;overflow-wrap:anywhere}}
-</style><main>{body}</main></html>"#
+        r##"<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{title} · SnowRC</title><style>{site_style}
+{admin_style}</style></head><body class="admin-shell">
+<a class="skip-link" href="#main">跳到主要内容</a>
+<header class="nav wrap"><a class="brand" href="/" aria-label="SnowRC 首页">{logo}SnowRC</a><nav aria-label="后台导航"><span class="console-label">管理控制台</span><a class="small-button" href="/">返回官网 ↗</a></nav></header>
+<main class="wrap admin-content" id="main">{body}</main>
+<footer class="footer wrap"><span>SnowRC · 轻盈连接，随时协助。</span><div><a href="/privacy">隐私说明</a><a href="/terms">使用说明</a></div></footer></body></html>"##
     ))
 }
 
@@ -150,7 +148,7 @@ fn login_page(status: StatusCode, notice: &str) -> Response {
             &format!(
                 r#"<section class="panel login"><header>SNOW_RC / 管理控制台</header>
 <h1>管理员登录</h1><p class="muted">使用管理员邮箱和密码登录。管理员账号在客户端仅具有普通远控用户权限。</p>
-<p class="bad">{notice}</p><form method="post" action="/admin/login">
+<p class="bad" role="alert">{notice}</p><form method="post" action="/admin/login">
 <label>账号<input name="username" required maxlength="254" autocomplete="username"></label>
 <label>密码<input name="password" type="password" required maxlength="128" autocomplete="current-password"></label>
 <button>安全登录</button></form></section>"#
@@ -398,8 +396,8 @@ fn dashboard(admin: &Admin, csrf: &str) -> Result<String> {
     )?;
     let hidden = format!(r#"<input type="hidden" name="csrf" value="{csrf}">"#);
     let mut body = format!(
-        r#"<header>SNOW_RC / 管理控制台</header><h1>服务概况</h1>
-<form method="post" action="/admin/logout">{hidden}<button>退出登录</button></form>
+        r#"<section class="dashboard-heading"><div><header>SNOWRC / 管理控制台</header><h1>服务概况</h1></div>
+<form method="post" action="/admin/logout">{hidden}<button>退出登录</button></form></section>
 <p class="muted">在线为最近 10 秒内与后台通信；刷新页面查看最新状态。</p>
 <div class="stats"><div class="stat"><strong>{accounts}</strong>注册账号</div><div class="stat"><strong>{devices}</strong>有效设备</div>
 <div class="stat"><strong>{online}</strong>在线设备</div><div class="stat"><strong>{active}</strong>进行中请求或会话</div></div>
@@ -407,7 +405,9 @@ fn dashboard(admin: &Admin, csrf: &str) -> Result<String> {
     );
     let mut statement = db.prepare("SELECT s.id,a.name,b.name,s.unattended,s.status FROM sessions s JOIN devices a ON a.id=s.caller JOIN devices b ON b.id=s.target WHERE s.status<2 AND s.expires>? ORDER BY s.expires DESC LIMIT 100")?;
     let mut rows = statement.query([time])?;
+    let mut has_sessions = false;
     while let Some(row) = rows.next()? {
+        has_sessions = true;
         let id = escape(&row.get::<_, String>(0)?);
         let from = escape(&row.get::<_, String>(1)?);
         let to = escape(&row.get::<_, String>(2)?);
@@ -425,6 +425,9 @@ fn dashboard(admin: &Admin, csrf: &str) -> Result<String> {
             body,
             r#"<tr><td>{from} → {to}</td><td>{mode}</td><td>{status}</td><td><form method="post" action="/admin/sessions/{id}/end">{hidden}<button>结束</button></form></td></tr>"#
         )?;
+    }
+    if !has_sessions {
+        body.push_str("<tr><td colspan=\"4\" class=\"muted\">暂无活动会话，新的远程请求会显示在这里。</td></tr>");
     }
     body.push_str("</table></div><h2>注册账号和设备</h2><div class=\"panel table\"><table><tr><th>邮箱</th><th>有效设备数</th><th>在线设备数</th></tr>");
     let mut statement = db.prepare("SELECT a.email,COUNT(d.id),COUNT(CASE WHEN d.seen>? THEN 1 END) FROM accounts a LEFT JOIN devices d ON a.email=d.email AND d.expires>? WHERE a.email NOT LIKE 'guest:%' GROUP BY a.email ORDER BY a.email LIMIT 100")?;
@@ -518,6 +521,24 @@ async fn change_password(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    #[ignore = "exports sanitized local HTML for visual inspection"]
+    async fn export_admin_visual_previews() {
+        let folder =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/admin-ui-preview");
+        std::fs::create_dir_all(&folder).unwrap();
+        for (name, response) in [
+            ("login", login_page(StatusCode::OK, "")),
+            ("password", password_form("preview-only", true, "")),
+        ] {
+            let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            std::fs::write(folder.join(format!("{name}.html")), bytes).unwrap();
+        }
+        let body = dashboard(&fixture(), "preview-only").unwrap();
+        std::fs::write(folder.join("dashboard.html"), page("服务概况", &body).0).unwrap();
+    }
     fn fixture() -> Arc<Admin> {
         let store = Store::new(
             Connection::open_in_memory().unwrap(),

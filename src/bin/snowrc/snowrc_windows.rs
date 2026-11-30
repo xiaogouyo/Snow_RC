@@ -12,6 +12,10 @@ use windows_sys::Win32::{
     UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 
+pub fn system_mode() -> bool {
+    super::super::desktop::windows_service::system_host::secure_desktop_allowed()
+}
+
 pub fn default_desktop() -> bool {
     unsafe {
         let desktop = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS);
@@ -28,14 +32,62 @@ pub fn default_desktop() -> bool {
             &mut length,
         );
         CloseDesktop(desktop);
+        let name = String::from_utf16_lossy(
+            &name[..name
+                .iter()
+                .position(|value| *value == 0)
+                .unwrap_or(name.len())],
+        );
         ok != 0
-            && String::from_utf16_lossy(
-                &name[..name
-                    .iter()
-                    .position(|value| *value == 0)
-                    .unwrap_or(name.len())],
-            )
-            .eq_ignore_ascii_case("Default")
+            && (name.eq_ignore_ascii_case("Default")
+                || (system_mode() && name.eq_ignore_ascii_case("Winlogon")))
+    }
+}
+
+/// A fresh capture/input worker attaches only for the native call, and restores
+/// its original desktop before returning to Tokio's shared blocking pool.
+struct DesktopGuard {
+    original: HDESK,
+    input: HDESK,
+}
+impl DesktopGuard {
+    fn attach() -> Result<Self> {
+        ensure!(default_desktop(), "Windows 输入桌面暂不可用");
+        if !system_mode() {
+            return Ok(Self {
+                original: null_mut(),
+                input: null_mut(),
+            });
+        }
+        unsafe {
+            let original =
+                GetThreadDesktop(windows_sys::Win32::System::Threading::GetCurrentThreadId());
+            ensure!(!original.is_null(), "无法获取当前线程桌面");
+            let input = OpenInputDesktop(
+                0,
+                0,
+                DESKTOP_READOBJECTS
+                    | DESKTOP_WRITEOBJECTS
+                    | DESKTOP_CREATEWINDOW
+                    | DESKTOP_SWITCHDESKTOP,
+            );
+            ensure!(!input.is_null(), "无法打开系统输入桌面");
+            if SetThreadDesktop(input) == 0 {
+                CloseDesktop(input);
+                anyhow::bail!("系统输入桌面正在切换");
+            }
+            Ok(Self { original, input })
+        }
+    }
+}
+impl Drop for DesktopGuard {
+    fn drop(&mut self) {
+        if !self.input.is_null() {
+            unsafe {
+                SetThreadDesktop(self.original);
+                CloseDesktop(self.input);
+            }
+        }
     }
 }
 
@@ -72,7 +124,7 @@ pub fn jpeg() -> Result<Vec<u8>> {
 
 pub fn jpeg_with(settings: super::DisplaySettings) -> Result<Vec<u8>> {
     ensure!(settings.valid(), "画面设置无效");
-    ensure!(default_desktop(), "Windows 桌面已锁定或不可用");
+    let _desktop = DesktopGuard::attach()?;
     let mut capture = Capture {
         screen: null_mut(),
         memory: null_mut(),
@@ -216,6 +268,9 @@ fn send(inputs: &[INPUT]) -> bool {
 
 impl Input {
     pub fn apply(&mut self, event: Event) {
+        let Ok(_desktop) = DesktopGuard::attach() else {
+            return;
+        };
         let move_to = |x: u16, y: u16| {
             mouse(
                 MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE,
@@ -275,6 +330,8 @@ impl Input {
 
 impl Drop for Input {
     fn drop(&mut self) {
-        self.release();
+        if let Ok(_desktop) = DesktopGuard::attach() {
+            self.release();
+        }
     }
 }

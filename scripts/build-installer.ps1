@@ -1,4 +1,4 @@
-param([string]$AppPath,[switch]$SkipAppBuild)
+param([string]$AppPath,[switch]$SkipAppBuild,[string]$OutputDirectory)
 $ErrorActionPreference='Stop'
 $repoRoot=Split-Path -Parent $PSScriptRoot
 $version=[regex]::Match([IO.File]::ReadAllText((Join-Path $repoRoot 'Cargo.toml')),'(?m)^version = "([^"]+)"').Groups[1].Value
@@ -12,7 +12,7 @@ if(!$SkipAppBuild){
 $compiler=Join-Path $env:WINDIR 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
 if(!(Test-Path -LiteralPath $compiler)){throw 'Windows .NET Framework compiler is required'}
 $work=Join-Path $repoRoot "target/installer/v$version"
-$release=Join-Path $repoRoot "target/releases/v$version"
+$release=if($OutputDirectory){[IO.Path]::GetFullPath($OutputDirectory)}else{Join-Path $repoRoot "target/releases/v$version"}
 New-Item -ItemType Directory -Path $work,$release -Force | Out-Null
 $payload=Join-Path $work 'SnowRC.exe.gz'
 $inputStream=[IO.File]::OpenRead($AppPath)

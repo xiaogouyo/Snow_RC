@@ -847,6 +847,15 @@ impl Desktop {
             }
             return;
         };
+        ui.scope_builder(
+            egui::UiBuilder::new().max_rect(at(o, 0.0, 151.0, w, 24.0)),
+            |ui| {
+                ui.checkbox(
+                    &mut self.outgoing_unattended,
+                    "无人值守连接（需对方预先授权本机）",
+                );
+            },
+        );
         let own = &backend.credentials.as_ref().expect("signed in").device;
         let query = self.device_search.to_lowercase();
         let mut devices: Vec<_> = self
@@ -1185,7 +1194,133 @@ impl Desktop {
                 false,
             );
             separator(ui, o, w, 634.0);
-            self.reference_about(ui, o, w, 662.0);
+            text(
+                ui,
+                o + egui::vec2(0.0, 662.0),
+                "后台与自启",
+                18.0,
+                INK,
+                true,
+            );
+            text(
+                ui,
+                o + egui::vec2(0.0, 702.0),
+                "开机自启（后台服务）",
+                14.0,
+                INK,
+                false,
+            );
+            let mut startup = self.startup_enabled;
+            ui.add_enabled_ui(
+                self.startup_change.is_none()
+                    && self.background_change.is_none()
+                    && !self.any_activity(),
+                |ui| {
+                    design::toggle(
+                        ui,
+                        "startup_service",
+                        at(o, w - 46.0, 700.0, 46.0, 24.0),
+                        &mut startup,
+                    );
+                },
+            );
+            if startup != self.startup_enabled {
+                self.startup_change = Some(self.runtime.spawn(async move {
+                    tokio::task::spawn_blocking(move || {
+                        if !startup {
+                            background::disable()?;
+                        }
+                        windows_service::set_enabled(startup)?;
+                        Ok(startup)
+                    })
+                    .await?
+                }));
+            }
+            text(
+                ui,
+                o + egui::vec2(0.0, 735.0),
+                "首次运行完成管理员初始化后，日常自启与无人值守切换无需再次提权。",
+                12.0,
+                MUTED,
+                false,
+            );
+            text(
+                ui,
+                o + egui::vec2(0.0, 798.0),
+                "后台接收远程桌面连接",
+                14.0,
+                INK,
+                false,
+            );
+            let mut desired = self.unattended;
+            ui.add_enabled_ui(
+                (self.unattended || (self.backend.is_some() && !self.guest))
+                    && !self.any_activity()
+                    && self.background_change.is_none()
+                    && self.startup_change.is_none(),
+                |ui| {
+                    design::toggle(
+                        ui,
+                        "unattended_background",
+                        at(o, w - 46.0, 796.0, 46.0, 24.0),
+                        &mut desired,
+                    );
+                },
+            );
+            if desired != self.unattended {
+                let backend = self.backend.clone();
+                let email = self.email.clone();
+                self.background_change = Some(self.runtime.spawn(async move {
+                    tokio::task::spawn_blocking(move || {
+                        if desired {
+                            background::enable(backend.context("请先登录账号")?.as_ref(), &email)?;
+                        } else {
+                            background::disable()?;
+                        }
+                        Ok(desired)
+                    })
+                    .await?
+                }));
+            }
+            for (y, label) in [
+                (
+                    831.0,
+                    "开启后自动打开开机自启，已授权同账号设备可免确认控制桌面。",
+                ),
+                (
+                    855.0,
+                    "关闭主界面、锁屏、注销或 Windows 登录前仍可连接；关闭自启会关闭无人值守。",
+                ),
+                (
+                    879.0,
+                    "在「我的设备 → 设备详情」授权控制端；摄像头和麦克风仍需确认。",
+                ),
+            ] {
+                text(ui, o + egui::vec2(0.0, y), label, 12.0, MUTED, false);
+            }
+            let status = if self.background_change.is_some() {
+                "正在应用后台设置…".to_owned()
+            } else if self.unattended {
+                format!("后台状态：{}", self.background_state.message)
+            } else if self.guest || self.backend.is_none() {
+                "请先登录账号，再开启无人值守。".into()
+            } else {
+                "未开启；临时协助仍需本机确认。".into()
+            };
+            text(
+                ui,
+                o + egui::vec2(0.0, 913.0),
+                &status,
+                12.0,
+                if self.unattended && self.background_state.connected {
+                    GOOD
+                } else {
+                    MUTED
+                },
+                false,
+            );
+            separator(ui, o, w, 960.0);
+            self.reference_about(ui, o, w, 988.0);
         } else {
             self.reference_about(ui, o, w, 183.0);
             if self.backend.is_some()
@@ -1394,13 +1529,13 @@ impl Desktop {
     fn settings_footer_y(&self) -> f32 {
         let panel_height = self.update_panel_height();
         if panel_height == 0.0 {
-            return if self.settings_about { 614.0 } else { 816.0 };
+            return if self.settings_about { 614.0 } else { 1142.0 };
         }
-        let about_y = if self.settings_about { 183.0 } else { 662.0 };
+        let about_y = if self.settings_about { 183.0 } else { 988.0 };
         (about_y + 150.0 + panel_height + 110.0).max(if self.settings_about {
             614.0
         } else {
-            816.0
+            1142.0
         })
     }
 
@@ -2037,7 +2172,8 @@ impl Desktop {
                     .and_then(|b| b.credentials.as_ref())
                     .is_some_and(|c| c.device != id)
                 {
-                    ui.label("授权仅用于无人值守连接测速。");
+                    ui.label("授权后，该设备可在本机开启无人值守时免确认查看和操作桌面。");
+                    ui.label("请在被控电脑上选择你信任的控制端进行授权；可随时撤销。");
                     ui.add_enabled_ui(!self.any_activity(), |ui| {
                         trust = ui.button("授权此设备").clicked();
                         revoke = ui.button("撤销授权").clicked();

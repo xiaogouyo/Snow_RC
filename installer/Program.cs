@@ -101,7 +101,7 @@ internal sealed class SetupWindow {
     private async Task Install() {
         if(busy)return;
         try {
-            installed=InstallerCore.NormalizePath(path.Text);InstallerCore.CheckDirectory(installed);
+            installed=InstallerCore.NormalizePath(path.Text);
             bool makeDesktop=desktop.IsChecked==true;SetBusy();
             await Task.Run(delegate {
                 InstallerCore.Install(installed,makeDesktop,new Scope(),delegate(string stage,long written,long total) {

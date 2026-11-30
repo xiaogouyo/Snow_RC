@@ -8,6 +8,8 @@ use std::future::Future;
 mod account_auth;
 #[path = "account_password.rs"]
 mod account_password;
+#[path = "background.rs"]
+pub(super) mod background;
 #[path = "ui.rs"]
 pub(super) mod design;
 #[path = "screens.rs"]
@@ -20,6 +22,8 @@ mod update_feed;
 mod update_mirrors;
 #[path = "updater.rs"]
 pub(super) mod updater;
+#[path = "windows_service.rs"]
+pub(super) mod windows_service;
 use design::{ACCENT, BACKGROUND, FIELD_LINE, GOOD, INK, LINE, MUTED, TINT};
 
 type Inbox<T> = tokio::task::JoinHandle<Result<T>>;
@@ -273,7 +277,7 @@ fn compact(text: &str, limit: usize) -> String {
 }
 
 #[derive(Serialize, Deserialize)]
-struct SavedDevice {
+pub(crate) struct SavedDevice {
     origin: String,
     email: String,
     credentials: Credentials,
@@ -485,6 +489,11 @@ struct Snapshot {
 }
 
 struct Desktop {
+    startup_enabled: bool,
+    startup_change: Option<Inbox<bool>>,
+    background_change: Option<Inbox<bool>>,
+    background_state: background::State,
+    next_background_state: Instant,
     password_change: Option<account_password::Form>,
     password_update: Option<Inbox<()>>,
     actions: Option<Inbox<String>>,
@@ -629,6 +638,11 @@ impl Desktop {
             |settings| settings.code,
         );
         let mut desktop = Self {
+            startup_enabled: windows_service::enabled(),
+            startup_change: None,
+            background_change: None,
+            background_state: background::State::default(),
+            next_background_state: Instant::now(),
             password_change: None,
             password_update: None,
             actions: None,
@@ -717,6 +731,14 @@ impl Desktop {
             && let Ok(saved) = serde_json::from_slice::<SavedDevice>(&clear)
             && saved.origin == desktop.server
         {
+            desktop.unattended = background::enabled_for(&saved.origin, &saved.credentials.device);
+            #[cfg(not(test))]
+            if desktop.unattended {
+                desktop.background_change = Some(desktop.runtime.spawn(async {
+                    tokio::task::spawn_blocking(background::restore).await??;
+                    Ok(true)
+                }));
+            }
             desktop.message("正在恢复设备登录…", false);
             desktop.auth = Some(desktop.runtime.spawn(async move {
                 let backend = client(&saved.origin, Some(saved.credentials), saved.access_code)?;
@@ -726,6 +748,10 @@ impl Desktop {
                     .context("无法恢复设备登录，请重新登录")?;
                 Ok(Some((saved.email, Arc::new(backend))))
             }));
+        }
+        #[cfg(not(test))]
+        if desktop.auth.is_none() {
+            desktop.guest_action(GuestAction::Generate);
         }
         desktop
     }
@@ -742,6 +768,12 @@ impl Desktop {
 
     fn sign_out(&mut self) -> Result<()> {
         ensure!(!self.any_activity(), "请先停止桌面和摄像头连接再退出账号");
+        ensure!(self.background_change.is_none(), "请等待后台设置完成");
+        ensure!(self.startup_change.is_none(), "请等待开机自启设置完成");
+        // SYSTEM owns an independent grant; always revoke it on application
+        // sign-out even if the per-user DPAPI marker was lost or corrupted.
+        background::disable()?;
+        self.unattended = false;
         if self.guest
             && let Some(backend) = self.backend.clone()
         {
@@ -990,7 +1022,7 @@ impl Desktop {
         }
         let (stop, mut stopped) = watch::channel(false);
         let mut connection_status = None;
-        let viewer = if session.is_none() && (!self.outgoing_unattended || camera) {
+        let viewer = if session.is_none() {
             let (mut viewer, io) =
                 remote::Viewer::with_network(stop.clone(), camera, self.network_policy.clone());
             viewer.set_title(
@@ -1202,18 +1234,7 @@ impl Desktop {
         if !self.receive || self.trust.is_some() {
             return;
         }
-        if self.unattended
-            && let Some(session) = self
-                .snapshot
-                .pending
-                .iter()
-                .find(|session| session.unattended && !session.camera && !self.kind_busy(false))
-        {
-            let id = session.id.clone();
-            self.snapshot.pending.retain(|session| session.id != id);
-            self.connection(backend.clone(), Some(id), String::new(), None);
-            return;
-        }
+        // The independent host owns unattended decisions, even while this UI is closed.
         if self.snapshot.pending.iter().any(|session| session.camera)
             && !self.camera_scanned
             && self.camera_enumeration.is_none()
@@ -1224,7 +1245,10 @@ impl Desktop {
             );
         }
         let mut choice = None;
-        let busy = [self.kind_busy(false), self.kind_busy(true)];
+        let busy = [
+            self.kind_busy(false) || self.background_state.sharing,
+            self.kind_busy(true),
+        ];
         for session in self
             .snapshot
             .pending
@@ -1329,7 +1353,7 @@ impl Desktop {
                 .resizable(false)
                 .show(ctx, |ui| {
                     ui.label(format!(
-                        "允许 {} 在本机开启无人值守时免确认连接？",
+                        "允许 {} 在本机开启无人值守时免确认查看并操作桌面？",
                         compact(&name, 27)
                     ));
                     ui.horizontal(|ui| {
@@ -1362,7 +1386,54 @@ impl Desktop {
 
 impl eframe::App for Desktop {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
-        let policy = *self.network_policy.borrow();
+        if let Some(result) = Self::collect(&self.runtime, &mut self.startup_change) {
+            let error = result.is_err();
+            self.startup_enabled = windows_service::enabled();
+            self.unattended = self
+                .backend
+                .as_ref()
+                .and_then(|b| b.credentials.as_ref())
+                .is_some_and(|c| background::enabled_for(&self.server, &c.device));
+            self.message(
+                match result {
+                    Ok(true) => "开机自启已开启：仅启动后台服务，不打开主界面。".into(),
+                    Ok(false) => "开机自启和无人值守已关闭。".into(),
+                    Err(error) => format!("无法设置开机自启：{error}"),
+                },
+                error,
+            );
+        }
+        if let Some(result) = Self::collect(&self.runtime, &mut self.background_change) {
+            match result {
+                Ok(enabled) => {
+                    self.unattended = enabled;
+                    self.startup_enabled = windows_service::enabled();
+                    self.next_background_state = Instant::now();
+                    self.message(
+                        if enabled {
+                            "无人值守已开启，关闭主界面后后台继续运行。"
+                        } else {
+                            "无人值守已关闭，后台远控已停止。"
+                        },
+                        false,
+                    );
+                }
+                Err(error) => {
+                    self.startup_enabled = windows_service::enabled();
+                    self.unattended = self
+                        .backend
+                        .as_ref()
+                        .and_then(|b| b.credentials.as_ref())
+                        .is_some_and(|c| background::enabled_for(&self.server, &c.device));
+                    self.message(format!("无法设置无人值守：{error}"), true);
+                }
+            }
+        }
+        if Instant::now() >= self.next_background_state {
+            self.background_state = background::state();
+            self.next_background_state = Instant::now() + Duration::from_secs(2);
+        }
+        let policy = self.network_policy.borrow().preferences();
         if policy != self.network_saved && policy.valid() {
             let saved = (|| -> Result<()> {
                 let folder = data_folder()?;
@@ -1468,6 +1539,23 @@ impl eframe::App for Desktop {
                         code: self.code.clone(),
                     };
                     self.backend = Some(backend);
+                    if !self.guest {
+                        let device = &self
+                            .backend
+                            .as_ref()
+                            .unwrap()
+                            .credentials
+                            .as_ref()
+                            .unwrap()
+                            .device;
+                        self.unattended = background::enabled_for(&self.server, device);
+                        if self.unattended && self.background_change.is_none() {
+                            self.background_change = Some(self.runtime.spawn(async {
+                                tokio::task::spawn_blocking(background::restore).await??;
+                                Ok(true)
+                            }));
+                        }
+                    }
                     self.next_refresh = Instant::now();
                     self.page = Page::Assist;
                     self.message(
@@ -1483,6 +1571,12 @@ impl eframe::App for Desktop {
                         && let Some(backend) = self.backend.clone()
                     {
                         self.perform_guest_action(backend, action);
+                    }
+                    if !self.guest
+                        && self.issuing.is_none()
+                        && let Some(backend) = self.backend.clone()
+                    {
+                        self.perform_guest_action(backend, GuestAction::Generate);
                     }
                 }
                 Ok(None) => {
@@ -1706,9 +1800,13 @@ impl eframe::App for Desktop {
             .is_some_and(|viewer| viewer.is_closed())
         {
             self.viewer = None;
+            self.network_policy
+                .send_modify(|p| *p = p.focus(false, false));
         }
         if self.camera_viewer.as_ref().is_some_and(|v| v.is_closed()) {
             self.camera_viewer = None;
+            self.network_policy
+                .send_modify(|p| *p = p.focus(true, false));
         }
         self.confirm_trust(ctx);
         self.microphone_permission(ctx);
@@ -1721,7 +1819,7 @@ impl eframe::App for Desktop {
                 .as_ref()
                 .is_some_and(|viewer| viewer.is_active())
         {
-            Some(Duration::from_millis(25))
+            Some(Duration::from_millis(8))
         } else if self.auth.is_some()
             || self.issuing.is_some()
             || self.activity.is_some()
@@ -1734,6 +1832,8 @@ impl eframe::App for Desktop {
             || self.recording_picker.is_some()
             || self.recording_save.is_some()
             || self.password_update.is_some()
+            || self.background_change.is_some()
+            || self.startup_change.is_some()
         {
             Some(Duration::from_millis(80))
         } else if self.backend.is_some() || self.issued_code.is_some() {
@@ -1792,6 +1892,7 @@ pub(super) fn configure_context(ctx: &egui::Context) {
 }
 
 pub fn run(runtime: tokio::runtime::Handle) -> Result<()> {
+    windows_service::initialize()?;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_decorations(false)

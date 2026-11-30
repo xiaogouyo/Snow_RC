@@ -1,6 +1,8 @@
 using System;
 using System.IO;
 using Microsoft.Win32;
+using System.Security.AccessControl;
+using System.Security.Principal;
 
 namespace SnowRC.Setup {
 internal static class InstallerTests {
@@ -13,11 +15,21 @@ internal static class InstallerTests {
         Directory.CreateDirectory(scope.Desktop);
         string install=Path.Combine(root,"installed path 安装");
         InstallerCore.VerifyPayload();
+        Check(InstallerCore.DefaultPath==@"C:\SnowRC","Default install must be on C drive");
         bool rejected=false;try{InstallerCore.NormalizePath(Path.GetPathRoot(root));}catch(IOException){rejected=true;}Check(rejected,"Root must be rejected");
         string unrelated=Path.Combine(root,"unrelated");Directory.CreateDirectory(unrelated);File.WriteAllText(Path.Combine(unrelated,"keep.txt"),"keep");
         rejected=false;try{InstallerCore.CheckDirectory(unrelated);}catch(IOException){rejected=true;}Check(rejected&&File.ReadAllText(Path.Combine(unrelated,"keep.txt"))=="keep","Non-owned directory must remain intact");
         System.Threading.Tasks.Task.Run(delegate{InstallerCore.Install(install,true,scope,delegate{});}).GetAwaiter().GetResult();
         Check(InstallerCore.HashFile(Path.Combine(install,"SnowRC.exe"))==BuildInfo.PayloadHash,"Installed hash mismatch");
+        DirectorySecurity permissions=Directory.GetAccessControl(install);
+        Check(permissions.AreAccessRulesProtected,"Client folder must not inherit other-user write access");
+        var rules=permissions.GetAccessRules(true,true,typeof(SecurityIdentifier));
+        Check(rules.Count==3,"Only owner, SYSTEM and Administrators may access the private client folder");
+        foreach(FileSystemAccessRule rule in rules) {
+            SecurityIdentifier sid=(SecurityIdentifier)rule.IdentityReference;
+            Check(sid.Equals(WindowsIdentity.GetCurrent().User)||sid.IsWellKnown(WellKnownSidType.LocalSystemSid)||sid.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid),"Unexpected client folder principal");
+            Check(rule.AccessControlType==AccessControlType.Allow&&rule.FileSystemRights==FileSystemRights.FullControl,"Unexpected client folder access mask");
+        }
         Check(File.Exists(Path.Combine(scope.Desktop,"SnowRC.lnk"))&&File.Exists(Path.Combine(scope.Programs,"SnowRC.lnk")),"Shortcuts missing");
         using(RegistryKey key=Registry.CurrentUser.OpenSubKey(scope.RegistryPath))Check(key!=null&&(string)key.GetValue("DisplayVersion")==BuildInfo.Version,"Registration missing");
         using(FileStream locked=new FileStream(Path.Combine(install,"SnowRC.exe"),FileMode.Open,FileAccess.Read,FileShare.None)){
