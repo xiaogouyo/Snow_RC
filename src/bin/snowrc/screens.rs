@@ -443,6 +443,7 @@ impl Desktop {
             design::toggle(
                 ui,
                 "receive",
+                "接收连接",
                 at(o, right + 152.0, 120.0, 38.0, 22.0),
                 &mut self.receive,
             );
@@ -810,21 +811,36 @@ impl Desktop {
             "搜索设备",
             false,
         );
-        ui.scope_builder(
-            egui::UiBuilder::new().max_rect(at(o, search.width() + 16.0, 110.0, 130.0, 36.0)),
-            |ui| {
-                egui::ComboBox::from_id_salt("device_filter")
-                    .width(116.0)
-                    .selected_text(["全部设备", "在线设备", "离线设备"][self.device_filter])
-                    .show_ui(ui, |ui| {
-                        for (index, label) in
-                            ["全部设备", "在线设备", "离线设备"].into_iter().enumerate()
-                        {
-                            ui.selectable_value(&mut self.device_filter, index, label);
-                        }
-                    });
-            },
-        );
+        let filters = at(o, search.width() + 14.0, 110.0, 168.0, 36.0);
+        ui.painter().rect_filled(filters, 18, SIDEBAR);
+        for (index, name) in ["全部", "在线", "离线"].iter().enumerate() {
+            let segment = at(filters.min, index as f32 * 56.0, 0.0, 56.0, 36.0);
+            let response = ui
+                .interact(
+                    segment,
+                    ui.id().with(("device_filter", index)),
+                    egui::Sense::click(),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if response.clicked() {
+                self.device_filter = index;
+            }
+            let selected = self.device_filter == index;
+            response.widget_info(|| {
+                egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, selected, *name)
+            });
+            if selected || response.has_focus() {
+                ui.painter()
+                    .rect_filled(segment.shrink(3.0), 15, Color32::WHITE);
+            }
+            ui.painter().text(
+                segment.center(),
+                egui::Align2::CENTER_CENTER,
+                name,
+                egui::FontId::proportional(13.0),
+                if selected { ACCENT } else { MUTED },
+            );
+        }
         let Some(backend) = backend else {
             icon(
                 ui,
@@ -852,17 +868,8 @@ impl Desktop {
             }
             return;
         };
-        ui.scope_builder(
-            egui::UiBuilder::new().max_rect(at(o, 0.0, 151.0, w, 24.0)),
-            |ui| {
-                ui.checkbox(
-                    &mut self.outgoing_unattended,
-                    "无人值守连接（需对方预先授权本机）",
-                );
-            },
-        );
         let own = &backend.credentials.as_ref().expect("signed in").device;
-        let query = self.device_search.to_lowercase();
+        let query = self.device_search.trim().to_lowercase();
         let mut devices: Vec<_> = self
             .snapshot
             .devices
@@ -873,136 +880,116 @@ impl Desktop {
             })
             .collect();
         devices.sort_by_key(|d| (&d.id != own, !d.online));
-        let mut connect = None;
-        let mut details = None;
-        if devices.is_empty() {
-            text(
-                ui,
-                o + egui::vec2(0.0, 210.0),
-                if self.snapshot.devices.is_empty() {
-                    "正在获取设备列表…"
-                } else {
-                    "没有符合条件的设备"
-                },
-                14.0,
-                MUTED,
-                false,
-            );
+        if !devices
+            .iter()
+            .any(|d| Some(&d.id) == self.details_device.as_ref())
+        {
+            self.details_device = devices.first().map(|d| d.id.clone());
         }
-        // Only visible rows are painted; the outer page scrolls for longer lists.
-        for (index, device) in devices.iter().enumerate() {
-            let y = 181.0 + index as f32 * 86.0;
-            let is_own = &device.id == own;
-            let glyph = at(o, 0.0, y, 54.0, 50.0);
-            ui.painter()
-                .rect_filled(glyph, 14.0, TINT.gamma_multiply(0.65));
-            icon(
-                ui,
-                glyph.shrink(15.0),
-                if is_own { Icon::Monitor } else { Icon::Laptop },
-                INK,
-            );
-            text(
-                ui,
-                o + egui::vec2(76.0, y + 2.0),
-                &compact(&device.name, 23),
-                17.0,
-                INK,
-                false,
-            );
-            text(
-                ui,
-                o + egui::vec2(76.0, y + 29.0),
-                if is_own {
-                    "当前设备"
-                } else {
-                    "同账号设备"
-                },
-                13.0,
-                MUTED,
-                false,
-            );
-            let color = if device.online {
-                Color32::from_rgb(0, 192, 126)
-            } else {
-                MUTED
-            };
-            ui.painter()
-                .circle_filled(o + egui::vec2(w - 254.0, y + 25.0), 4.0, color);
-            text(
-                ui,
-                o + egui::vec2(w - 239.0, y + 14.0),
-                if device.online { "在线" } else { "离线" },
-                14.0,
-                if device.online { INK } else { MUTED },
-                false,
-            );
-            if is_own {
-                text(
-                    ui,
-                    o + egui::vec2(w - 172.0, y + 14.0),
-                    "本机",
-                    13.0,
-                    MUTED,
-                    false,
-                );
-            } else if button(
-                ui,
-                at(o, w - 154.0, y + 7.0, 84.0, 32.0),
-                device.online && !self.kind_busy(false),
-                "连接",
-            )
-            .clicked()
-            {
-                connect = Some((device.id.clone(), false));
-            }
-            if !is_own
-                && device.online
-                && !self.kind_busy(true)
-                && link(
-                    ui,
-                    &format!("device_camera_{}", device.id),
-                    at(o, w - 145.0, y + 47.0, 76.0, 18.0),
-                    "摄像头",
-                    11.0,
-                )
-                .clicked()
-            {
-                connect = Some((device.id.clone(), true));
-            }
-            if icon_button(
-                ui,
-                ("device_details", &device.id),
-                at(o, w - 36.0, y + 8.0, 30.0, 30.0),
-                Icon::Chevron,
-                "设备详情",
-            )
-            .clicked()
-            {
-                details = Some(device.id.clone());
-            }
-            separator(ui, o, w, y + 69.0);
-        }
-        let count = devices.len();
-        drop(devices);
-        let footer_y = (181.0 + count as f32 * 86.0 + 24.0).max(445.0);
-        icon(ui, at(o, 0.0, footer_y, 19.0, 19.0), Icon::Lock, MUTED);
-        text(
-            ui,
-            o + egui::vec2(30.0, footer_y),
-            "登录同一账号，即可发现自己的设备。",
-            12.0,
-            MUTED,
-            false,
-        );
-        ui.expand_to_include_rect(at(o, 0.0, footer_y, 1.0, 30.0));
-        if let Some((target, camera)) = connect {
-            self.outgoing_camera = camera;
-            self.connection(backend.clone(), None, target, None);
-        }
-        if let Some(id) = details {
-            self.details_device = Some(id);
-        }
+        let left = (w * 0.43).min(400.0);
+        let y = 170.0;
+        let height = (ui.clip_rect().bottom() - o.y - y - 20.0).clamp(330.0, 920.0);
+        let list = at(o, 0.0, y, left, height);
+        ui.scope_builder(egui::UiBuilder::new().max_rect(list), |ui| {
+            ui.set_width(left);
+            egui::ScrollArea::vertical()
+                .id_salt("device_list")
+                .max_height(height)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    if devices.is_empty() {
+                        ui.colored_label(
+                            MUTED,
+                            if self.snapshot.devices.is_empty() {
+                                "暂无设备"
+                            } else {
+                                "没有符合条件的设备"
+                            },
+                        );
+                    }
+                    for device in devices {
+                        let current = &device.id == own;
+                        let (row, _) = ui.allocate_exact_size(
+                            egui::vec2(ui.available_width(), 59.0),
+                            egui::Sense::hover(),
+                        );
+                        let response = ui
+                            .interact(
+                                row,
+                                ui.id().with(("device", &device.id)),
+                                egui::Sense::click(),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if response.clicked() {
+                            self.details_device = Some(device.id.clone());
+                        }
+                        let selected = Some(&device.id) == self.details_device.as_ref();
+                        response.widget_info(|| {
+                            egui::WidgetInfo::selected(
+                                egui::WidgetType::SelectableLabel,
+                                true,
+                                selected,
+                                &device.name,
+                            )
+                        });
+                        if selected || response.hovered() || response.has_focus() {
+                            ui.painter().rect_filled(
+                                row,
+                                10,
+                                if selected { TINT } else { SIDEBAR },
+                            );
+                        }
+                        let color = if selected { ACCENT } else { INK };
+                        icon(
+                            ui,
+                            at(row.min, 12.0, 18.0, 23.0, 23.0),
+                            if current { Icon::Monitor } else { Icon::Laptop },
+                            color,
+                        );
+                        let label = at(row.min, 46.0, 6.0, row.width() - 59.0, 23.0);
+                        ui.painter_at(label).text(
+                            label.min,
+                            egui::Align2::LEFT_TOP,
+                            &device.name,
+                            egui::FontId::proportional(15.0),
+                            color,
+                        );
+                        let online = if device.online { "在线" } else { "离线" };
+                        ui.painter().circle_filled(
+                            row.min + egui::vec2(50.0, 41.0),
+                            3.0,
+                            if device.online { GOOD } else { MUTED },
+                        );
+                        text(
+                            ui,
+                            row.min + egui::vec2(59.0, 31.0),
+                            &if current {
+                                format!("{online} · 本机")
+                            } else {
+                                online.into()
+                            },
+                            12.0,
+                            MUTED,
+                            false,
+                        );
+                        ui.add_space(2.0);
+                    }
+                });
+        });
+        let detail = at(o, left + 20.0, y, w - left - 20.0, height);
+        ui.scope_builder(egui::UiBuilder::new().max_rect(detail), |ui| {
+            ui.set_width(detail.width());
+            egui::Frame::new()
+                .fill(Color32::WHITE)
+                .corner_radius(14)
+                .stroke(egui::Stroke::new(1.0_f32, LINE))
+                .inner_margin(18)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    self.device_inspector(ui, backend, own);
+                });
+        });
+        ui.expand_to_include_rect(list);
     }
 
     pub(super) fn reference_settings(&mut self, ui: &mut egui::Ui) {
@@ -1107,6 +1094,7 @@ impl Desktop {
             if design::toggle(
                 ui,
                 "reduce_motion",
+                "减少动态效果",
                 at(o, w - 46.0, 347.0, 46.0, 24.0),
                 &mut self.reduce_motion,
             )
@@ -1215,6 +1203,17 @@ impl Desktop {
                 INK,
                 false,
             );
+            if std::mem::take(&mut self.scroll_to_background) {
+                ui.scroll_to_rect(at(o, 0.0, 656.0, w, 28.0), Some(egui::Align::Min));
+            }
+            text(
+                ui,
+                o + egui::vec2(0.0, 728.0),
+                &self.service_status,
+                12.0,
+                MUTED,
+                false,
+            );
             let mut startup = self.startup_enabled;
             ui.add_enabled_ui(
                 self.startup_init.is_none()
@@ -1225,6 +1224,7 @@ impl Desktop {
                     design::toggle(
                         ui,
                         "startup_service",
+                        "开机自启",
                         at(o, w - 46.0, 700.0, 46.0, 24.0),
                         &mut startup,
                     );
@@ -1246,17 +1246,20 @@ impl Desktop {
                 && let Some(issue) = &self.startup_issue
             {
                 ui.put(
-                    at(o, 0.0, 731.0, w - 120.0, 52.0),
-                    egui::Label::new(RichText::new(issue).size(12.0).color(INK)).wrap(),
+                    at(o, 0.0, 750.0, w - 120.0, 42.0),
+                    egui::Label::new(RichText::new(issue).size(12.0).color(INK))
+                        .halign(egui::Align::Min)
+                        .wrap(),
                 )
                 .on_hover_text(issue);
-                if self.startup_change.is_none()
+                if !self.transition_timeout
+                    && self.startup_change.is_none()
                     && self.background_change.is_none()
                     && !self.any_activity()
                     && link(
                         ui,
                         "retry_service_setup",
-                        at(o, w - 110.0, 731.0, 110.0, 28.0),
+                        at(o, w - 110.0, 750.0, 110.0, 28.0),
                         "重试初始化",
                         13.0,
                     )
@@ -1270,7 +1273,7 @@ impl Desktop {
                 } else {
                     "首次运行完成管理员初始化后，日常自启与无人值守切换无需再次提权。"
                 };
-                text(ui, o + egui::vec2(0.0, 735.0), hint, 12.0, MUTED, false);
+                text(ui, o + egui::vec2(0.0, 754.0), hint, 12.0, MUTED, false);
             }
             text(
                 ui,
@@ -1291,6 +1294,7 @@ impl Desktop {
                     design::toggle(
                         ui,
                         "unattended_background",
+                        "后台接收远程桌面连接",
                         at(o, w - 46.0, 796.0, 46.0, 24.0),
                         &mut desired,
                     );
@@ -1348,8 +1352,33 @@ impl Desktop {
                 },
                 false,
             );
-            separator(ui, o, w, 960.0);
-            self.reference_about(ui, o, w, 988.0);
+            text(
+                ui,
+                o + egui::vec2(0.0, 960.0),
+                "发起无人值守桌面连接",
+                14.0,
+                INK,
+                false,
+            );
+            ui.add_enabled_ui(self.backend.is_some() && !self.guest, |ui| {
+                design::toggle(
+                    ui,
+                    "outgoing_unattended",
+                    "发起无人值守桌面连接",
+                    at(o, w - 46.0, 958.0, 46.0, 24.0),
+                    &mut self.outgoing_unattended,
+                );
+            });
+            text(
+                ui,
+                o + egui::vec2(0.0, 992.0),
+                "登录后可开启。对方需预先授权本机。",
+                12.0,
+                MUTED,
+                false,
+            );
+            separator(ui, o, w, 1035.0);
+            self.reference_about(ui, o, w, 1063.0);
         } else {
             self.reference_about(ui, o, w, 183.0);
             if self.backend.is_some()
@@ -1558,13 +1587,13 @@ impl Desktop {
     fn settings_footer_y(&self) -> f32 {
         let panel_height = self.update_panel_height();
         if panel_height == 0.0 {
-            return if self.settings_about { 614.0 } else { 1142.0 };
+            return if self.settings_about { 614.0 } else { 1217.0 };
         }
-        let about_y = if self.settings_about { 183.0 } else { 988.0 };
+        let about_y = if self.settings_about { 183.0 } else { 1063.0 };
         (about_y + 150.0 + panel_height + 110.0).max(if self.settings_about {
             614.0
         } else {
-            1142.0
+            1217.0
         })
     }
 
@@ -2190,62 +2219,225 @@ impl Desktop {
         }
     }
 
-    pub(super) fn reference_details(&mut self, ctx: &egui::Context) {
-        let Some(id) = self.details_device.clone() else {
+    fn device_inspector(&mut self, ui: &mut egui::Ui, backend: &Arc<Backend>, own: &str) {
+        let selected = self
+            .details_device
+            .as_ref()
+            .and_then(|id| self.snapshot.devices.iter().find(|d| &d.id == id));
+        let Some(device) = selected else {
+            ui.colored_label(MUTED, "选择设备以查看详情");
             return;
         };
-        let Some(device) = self.snapshot.devices.iter().find(|d| d.id == id) else {
-            self.details_device = None;
+        let current = device.id == own;
+        ui.label(
+            RichText::new(if current {
+                "当前设备"
+            } else {
+                "设备详情"
+            })
+            .size(13.0)
+            .color(MUTED),
+        );
+        ui.add_space(5.0);
+        ui.label(
+            egui::RichText::new(&device.name)
+                .strong()
+                .size(20.0)
+                .color(INK),
+        );
+        ui.add_space(12.0);
+        ui.colored_label(
+            if device.online { GOOD } else { MUTED },
+            if device.online {
+                "设备在线"
+            } else {
+                "设备离线"
+            },
+        );
+        ui.add_space(8.0);
+        ui.colored_label(MUTED, "设备 ID");
+        ui.add(
+            egui::Label::new(RichText::new(&device.id).size(13.0).color(INK))
+                .selectable(true)
+                .wrap(),
+        );
+        ui.add_space(12.0);
+        ui.separator();
+        ui.add_space(8.0);
+        if current {
+            ui.colored_label(
+                INK,
+                if self.unattended {
+                    "后台接收远程桌面连接已开启"
+                } else {
+                    "后台接收远程桌面连接已关闭"
+                },
+            );
+            if ui.link("打开后台与自启设置").clicked() {
+                self.settings_about = false;
+                self.open_page(Page::Settings);
+                self.scroll_to_background = true;
+            }
             return;
-        };
+        }
+        let id = device.id.clone();
         let name = device.name.clone();
-        let mut open = true;
-        let mut trust = false;
-        let mut revoke = false;
-        egui::Window::new("设备详情")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-            .show(ctx, |ui| {
-                ui.heading(&name);
-                ui.label(&id);
-                ui.add_space(12.0);
-                if self
-                    .backend
-                    .as_ref()
-                    .and_then(|b| b.credentials.as_ref())
-                    .is_some_and(|c| c.device != id)
-                {
-                    ui.label("授权后，该设备可在本机开启无人值守时免确认查看和操作桌面。");
-                    ui.label("请在被控电脑上选择你信任的控制端进行授权；可随时撤销。");
-                    ui.add_enabled_ui(!self.any_activity(), |ui| {
-                        trust = ui.button("授权此设备").clicked();
-                        revoke = ui.button("撤销授权").clicked();
-                    });
+        let online = device.online;
+        ui.colored_label(INK, "远程连接");
+        ui.add_space(6.0);
+        let mut connect = None;
+        ui.horizontal_wrapped(|ui| {
+            for (camera, label) in [(false, "远程桌面"), (true, "摄像头")] {
+                let enabled = online && !self.kind_busy(camera);
+                if action(ui, enabled, label, egui::vec2(88.0, 32.0)).clicked() && enabled {
+                    connect = Some(camera);
+                }
+            }
+        });
+        if let Some(camera) = connect {
+            self.outgoing_camera = camera;
+            self.connection(backend.clone(), None, id.clone(), None);
+        }
+        if !online {
+            ui.colored_label(MUTED, "设备离线，上线后可连接。");
+        }
+        ui.add_space(16.0);
+        ui.separator();
+        ui.add_space(8.0);
+        ui.colored_label(INK, "本机访问授权");
+        ui.colored_label(MUTED, "授权后，此设备可在本机开启无人值守时连接本机桌面。");
+        ui.add_enabled_ui(!self.any_activity(), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if ui.link("授权此设备").clicked() {
+                    self.trust = Some((id.clone(), name));
+                }
+                ui.add_space(8.0);
+                if ui.link("撤销授权").clicked() {
+                    let backend = backend.clone();
+                    self.start(
+                        async move {
+                            backend
+                                .change(Request::Trust {
+                                    device: id,
+                                    enabled: false,
+                                })
+                                .await?;
+                            Ok("已撤销无人值守授权。".into())
+                        },
+                        "正在撤销…",
+                    );
                 }
             });
-        if !open {
-            self.details_device = None;
-        }
-        if trust {
-            self.details_device = None;
-            self.trust = Some((id.clone(), name));
-        }
-        if revoke && let Some(backend) = self.backend.clone() {
-            self.start(
-                async move {
-                    backend
-                        .change(Request::Trust {
-                            device: id,
-                            enabled: false,
-                        })
-                        .await?;
-                    Ok("已撤销无人值守授权。".into())
-                },
-                "正在撤销…",
+        });
+    }
+}
+
+#[cfg(test)]
+mod device_page_tests {
+    use super::*;
+
+    fn labels(output: &egui::FullOutput) -> Vec<(String, egui::Pos2)> {
+        output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some((text.galley.job.text.clone(), text.pos)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn list_selection_filter_and_detail_actions_share_one_page() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let mut desktop = Desktop::new(runtime.handle().clone());
+        let backend = Arc::new(Backend {
+            http: Client::new(),
+            url: "http://localhost/".parse().unwrap(),
+            credentials: Some(Credentials {
+                device: "own-id".into(),
+                token: String::new(),
+            }),
+            diagnostics: PathBuf::new(),
+            access_code: None,
+        });
+        desktop.snapshot.devices = vec![
+            Device {
+                id: "other-id".into(),
+                name: "Notebook".into(),
+                online: false,
+            },
+            Device {
+                id: "own-id".into(),
+                name: "Workstation".into(),
+                online: true,
+            },
+        ];
+        let ctx = egui::Context::default();
+        configure_context(&ctx);
+        let frame = |app: &mut Desktop, events: Vec<egui::Event>| {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(620.0, 660.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let output = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default()
+                    .show(ctx, |ui| app.reference_devices(ui, Some(&backend)));
+            });
+            assert_eq!(output.viewport_output.len(), 1);
+            labels(&output)
+        };
+        let rows = frame(&mut desktop, vec![]);
+        let pos = |text: &str| rows.iter().find(|(s, _)| s == text).unwrap().1;
+        assert!(pos("当前设备").x > pos("Notebook").x + 130.0);
+        assert_eq!(desktop.details_device.as_deref(), Some("own-id"));
+        assert!(!rows.iter().any(|(s, _)| s.contains("发起无人值守桌面连接")));
+        let click = pos("Notebook") + egui::vec2(6.0, 6.0);
+        for pressed in [true, false] {
+            frame(
+                &mut desktop,
+                vec![
+                    egui::Event::PointerMoved(click),
+                    egui::Event::PointerButton {
+                        pos: click,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
             );
         }
+        let selected = frame(&mut desktop, vec![]);
+        assert_eq!(desktop.details_device.as_deref(), Some("other-id"));
+        for label in [
+            "设备详情",
+            "other-id",
+            "远程桌面",
+            "摄像头",
+            "设备离线，上线后可连接。",
+            "授权此设备",
+        ] {
+            assert!(selected.iter().any(|(s, _)| s == label), "missing {label}");
+        }
+        desktop.device_filter = 1;
+        frame(&mut desktop, vec![]);
+        assert_eq!(desktop.details_device.as_deref(), Some("own-id"));
+        desktop.device_search = "missing".into();
+        let empty = frame(&mut desktop, vec![]);
+        assert!(desktop.details_device.is_none());
+        assert!(empty.iter().any(|(s, _)| s == "没有符合条件的设备"));
+        let output = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| desktop.reference_settings(ui));
+        });
+        assert!(
+            labels(&output)
+                .iter()
+                .any(|(s, _)| s == "发起无人值守桌面连接")
+        );
     }
 }
 

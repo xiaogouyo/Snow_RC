@@ -496,6 +496,9 @@ struct Snapshot {
 struct Desktop {
     tray: Option<tray::Tray>,
     quitting: bool,
+    service_status: String,
+    transition_timeout: bool,
+    scroll_to_background: bool,
     startup_enabled: bool,
     startup_init: Option<std::sync::mpsc::Receiver<Result<()>>>,
     startup_issue: Option<String>,
@@ -649,6 +652,9 @@ impl Desktop {
         let mut desktop = Self {
             tray: None,
             quitting: false,
+            service_status: String::new(),
+            transition_timeout: false,
+            scroll_to_background: false,
             startup_enabled: windows_service::enabled(),
             startup_init: None,
             startup_issue: None,
@@ -1213,6 +1219,10 @@ impl Desktop {
         };
         self.startup_init = None;
         self.startup_enabled = windows_service::enabled();
+        self.transition_timeout = result
+            .as_ref()
+            .err()
+            .is_some_and(|e| e.is::<windows_service::TransitionTimeout>());
         self.startup_issue = result.err().map(|error| format!("{error:#}"));
         if self.auth.is_none() {
             self.restore_background_if_ready();
@@ -1623,6 +1633,16 @@ impl eframe::App for Desktop {
         }
         if Instant::now() >= self.next_background_state {
             self.background_state = background::state();
+            if self.page == Page::Settings {
+                let (label, stable) = windows_service::display_status();
+                self.service_status = format!("Windows 服务 · {label}");
+                if stable && self.transition_timeout {
+                    self.transition_timeout = false;
+                    self.startup_issue = (!windows_service::initialized())
+                        .then(|| "服务状态已稳定，可以重试初始化。".into());
+                }
+                self.startup_enabled = windows_service::enabled();
+            }
             self.next_background_state = Instant::now() + Duration::from_secs(2);
         }
         let policy = self.network_policy.borrow().preferences();
@@ -1962,7 +1982,6 @@ impl eframe::App for Desktop {
                             });
                     });
             });
-        self.reference_details(ctx);
         if let Some(viewer) = &mut self.viewer {
             viewer.set_recording_directory(self.recording_directory.clone());
             viewer.show_window(ctx);

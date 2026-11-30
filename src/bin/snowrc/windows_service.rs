@@ -123,7 +123,7 @@ pub(super) fn installed() -> bool {
         found
     }
 }
-fn initialized() -> bool {
+pub(super) fn initialized() -> bool {
     installed()
         && controls_available()
         && owner()
@@ -154,21 +154,91 @@ fn controls_available() -> bool {
     }
 }
 pub(super) fn initialize() -> Result<()> {
+    let sid = owner()?;
+    wait_until_stable(|| query_status(&sid), std::thread::sleep, Instant::now)?;
     if initialized() {
         return Ok(());
     }
-    check_transition(service_state())?;
     privileged_setup(true)
 }
 
-fn check_transition(state: Option<u32>) -> Result<()> {
-    match state {
-        Some(SERVICE_START_PENDING) => bail!("Windows 正在启动旧版后台服务，请在状态稳定后重试。"),
-        Some(SERVICE_STOP_PENDING) => bail!("Windows 正在停止旧版后台服务，请在状态稳定后重试。"),
-        Some(SERVICE_PAUSE_PENDING | SERVICE_CONTINUE_PENDING) => {
-            bail!("后台服务正在切换状态，请稍后重试。")
+#[derive(Debug)]
+pub(super) struct TransitionTimeout;
+
+impl std::fmt::Display for TransitionTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("等待 Windows 服务切换状态超时。请在 Windows「服务」中查看 SnowRC；状态恢复后可重试初始化。")
+    }
+}
+
+impl std::error::Error for TransitionTimeout {}
+
+fn pending(state: u32) -> bool {
+    matches!(
+        state,
+        SERVICE_START_PENDING
+            | SERVICE_STOP_PENDING
+            | SERVICE_PAUSE_PENDING
+            | SERVICE_CONTINUE_PENDING
+    )
+}
+
+fn wait_until_stable(
+    mut query: impl FnMut() -> Result<Option<SERVICE_STATUS>>,
+    mut sleep: impl FnMut(Duration),
+    mut now: impl FnMut() -> Instant,
+) -> Result<Option<SERVICE_STATUS>> {
+    let start = now();
+    let mut progress = None;
+    let mut last_change = start;
+    loop {
+        let status = query()?;
+        let Some(value) = status.as_ref().filter(|s| pending(s.dwCurrentState)) else {
+            return Ok(status);
+        };
+        let point = (value.dwCurrentState, value.dwCheckPoint);
+        let time = now();
+        if progress != Some(point) {
+            progress = Some(point);
+            last_change = time;
         }
-        _ => Ok(()),
+        let hint = if value.dwWaitHint == 0 {
+            10_000
+        } else {
+            value.dwWaitHint.clamp(1_000, 60_000)
+        };
+        if time.duration_since(last_change) >= Duration::from_millis(hint.into())
+            || time.duration_since(start) >= Duration::from_secs(60)
+        {
+            return Err(TransitionTimeout.into());
+        }
+        sleep(Duration::from_millis(500));
+    }
+}
+
+pub(super) fn display_status() -> (String, bool) {
+    match owner().and_then(|sid| query_status(&sid)) {
+        Err(_) => ("无法读取状态".into(), false),
+        Ok(None) => ("未安装".into(), true),
+        Ok(Some(s)) => {
+            let label = match s.dwCurrentState {
+                SERVICE_RUNNING => "正在运行",
+                SERVICE_START_PENDING => "正在启动",
+                SERVICE_STOP_PENDING => "正在停止",
+                SERVICE_PAUSE_PENDING => "正在暂停",
+                SERVICE_CONTINUE_PENDING => "正在恢复",
+                SERVICE_PAUSED => "已暂停",
+                SERVICE_STOPPED if s.dwWin32ExitCode != 0 => {
+                    return (
+                        format!("已停止（Windows 错误 {}）", s.dwWin32ExitCode),
+                        true,
+                    );
+                }
+                SERVICE_STOPPED => "已停止",
+                _ => return ("状态未知".into(), false),
+            };
+            (label.into(), !pending(s.dwCurrentState))
+        }
     }
 }
 
@@ -336,27 +406,37 @@ pub(super) fn worker_executable() -> Result<PathBuf> {
     worker(&owner()?)
 }
 pub(super) fn running() -> bool {
-    service_state() == Some(SERVICE_RUNNING)
+    owner()
+        .and_then(|sid| query_status(&sid))
+        .ok()
+        .flatten()
+        .is_some_and(|s| s.dwCurrentState == SERVICE_RUNNING)
 }
-fn service_state() -> Option<u32> {
-    let sid = owner().ok()?;
+
+fn query_status(sid: &str) -> Result<Option<SERVICE_STATUS>> {
     unsafe {
         let manager = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
         if manager.is_null() {
-            return None;
+            return Err(std::io::Error::last_os_error()).context("无法连接 Windows 服务管理器");
         }
-        let service = OpenServiceW(
-            manager,
-            wide(&identity(&sid)).as_ptr(),
-            SERVICE_QUERY_STATUS,
-        );
+        let service = OpenServiceW(manager, wide(&identity(sid)).as_ptr(), SERVICE_QUERY_STATUS);
+        if service.is_null() {
+            let error = std::io::Error::last_os_error();
+            CloseServiceHandle(manager);
+            if error.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST as i32) {
+                return Ok(None);
+            }
+            return Err(error).context("无法打开 SnowRC 服务状态");
+        }
         let mut value: SERVICE_STATUS = std::mem::zeroed();
-        let queried = !service.is_null() && QueryServiceStatus(service, &mut value) != 0;
-        if !service.is_null() {
-            CloseServiceHandle(service);
-        }
+        let ok = QueryServiceStatus(service, &mut value);
+        let error = std::io::Error::last_os_error();
+        CloseServiceHandle(service);
         CloseServiceHandle(manager);
-        queried.then_some(value.dwCurrentState)
+        if ok == 0 {
+            return Err(error).context("无法读取 SnowRC 服务状态");
+        }
+        Ok(Some(value))
     }
 }
 pub(super) fn is_worker() -> bool {
@@ -524,6 +604,14 @@ fn configure(sid: &str, install: bool) -> Result<()> {
         ],
     )?;
     checked("sc.exe", &["start", &name])?;
+    let status = wait_until_stable(|| query_status(sid), std::thread::sleep, Instant::now)?
+        .context("后台服务在初始化期间被移除")?;
+    ensure!(
+        status.dwCurrentState == SERVICE_RUNNING,
+        "后台服务未完成启动（Windows 状态 {}，错误 {}）",
+        status.dwCurrentState,
+        status.dwWin32ExitCode
+    );
     fs::write(
         folder.join("owner.json"),
         serde_json::to_vec(&Owner {
@@ -595,7 +683,7 @@ fn privileged_setup(install: bool) -> Result<()> {
     Ok(())
 }
 
-fn status(state: u32) {
+fn report_status(state: u32, exit_code: u32) {
     let handle = STATUS.load(Ordering::SeqCst);
     if handle.is_null() {
         return;
@@ -608,14 +696,10 @@ fn status(state: u32) {
         } else {
             0
         },
-        dwWin32ExitCode: 0,
+        dwWin32ExitCode: exit_code,
         dwServiceSpecificExitCode: 0,
-        dwCheckPoint: 0,
-        dwWaitHint: if state == SERVICE_STOP_PENDING {
-            10000
-        } else {
-            0
-        },
+        dwCheckPoint: u32::from(pending(state)),
+        dwWaitHint: if pending(state) { 10000 } else { 0 },
     };
     unsafe {
         SetServiceStatus(handle, &value);
@@ -628,25 +712,30 @@ unsafe extern "system" fn control(code: u32) {
     }
     if code == SERVICE_CONTROL_STOP || code == SERVICE_CONTROL_SHUTDOWN {
         STOP.store(true, Ordering::SeqCst);
-        status(SERVICE_STOP_PENDING);
-    } else if code == SERVICE_CONTROL_INTERROGATE {
-        status(SERVICE_RUNNING);
+        report_status(SERVICE_STOP_PENDING, 0);
     }
 }
-unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
+unsafe extern "system" fn service_main(argc: u32, argv: *mut *mut u16) {
+    // SCM supplies the service name in argv[0]. Register before fallible file IO
+    // so even a missing or invalid owner record can report a terminal error.
+    if argc == 0 || argv.is_null() || unsafe { (*argv).is_null() } {
+        return;
+    }
+    let handle = unsafe { RegisterServiceCtrlHandlerW(*argv, Some(control)) };
+    if handle.is_null() {
+        return;
+    }
+    STATUS.store(handle, Ordering::SeqCst);
+    STOP.store(false, Ordering::SeqCst);
+    report_status(SERVICE_START_PENDING, 0);
     let result = (|| -> Result<()> {
         let exe = std::env::current_exe()?.canonicalize()?;
         let owner: Owner = serde_json::from_slice(&fs::read(
             exe.parent().context("服务目录缺失")?.join("owner.json"),
         )?)?;
         ensure!(exe == worker(&owner.sid)?.canonicalize()?, "服务路径无效");
-        let name = identity(&owner.sid);
-        let handle = unsafe { RegisterServiceCtrlHandlerW(wide(&name).as_ptr(), Some(control)) };
-        ensure!(!handle.is_null(), "服务控制器注册失败");
-        STATUS.store(handle, Ordering::SeqCst);
-        STOP.store(false, Ordering::SeqCst);
-        status(SERVICE_RUNNING);
         let mut host = system_host::Supervisor::new(&owner.sid)?;
+        report_status(SERVICE_RUNNING, 0);
         while !STOP.load(Ordering::SeqCst) {
             let request = REQUEST.swap(0, Ordering::SeqCst);
             if (request == ENABLE_BOOT || request == DISABLE_BOOT)
@@ -654,7 +743,7 @@ unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
                 && request == DISABLE_BOOT
             {
                 STOP.store(true, Ordering::SeqCst);
-                status(SERVICE_STOP_PENDING);
+                report_status(SERVICE_STOP_PENDING, 0);
                 continue;
             }
             host.tick()?;
@@ -666,7 +755,12 @@ unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
     if result.is_err() {
         STOP.store(true, Ordering::SeqCst);
     }
-    status(SERVICE_STOPPED);
+    let exit_code = result.as_ref().err().map_or(0, |err| {
+        err.downcast_ref::<std::io::Error>()
+            .and_then(|e| e.raw_os_error())
+            .map_or(ERROR_GEN_FAILURE, |code| code as u32)
+    });
+    report_status(SERVICE_STOPPED, exit_code);
 }
 
 pub(crate) fn entry() -> Result<bool> {
@@ -705,18 +799,70 @@ pub(crate) fn entry() -> Result<bool> {
 mod tests {
     use super::*;
     #[test]
-    fn service_migration_waits_for_windows_to_finish_transitions() {
+    fn migration_observes_checkpoints_and_returns_the_terminal_state() {
+        use std::cell::Cell;
+        fn simulated(states: &[(u32, u32)], repeat_last: bool) -> Result<Option<SERVICE_STATUS>> {
+            let elapsed = Cell::new(Duration::ZERO);
+            let start = Instant::now();
+            let mut index = 0;
+            wait_until_stable(
+                || {
+                    let entry = states
+                        .get(index)
+                        .or_else(|| if repeat_last { states.last() } else { None });
+                    index += 1;
+                    Ok(entry.map(|&(state, checkpoint)| SERVICE_STATUS {
+                        dwCurrentState: state,
+                        dwCheckPoint: checkpoint,
+                        dwWaitHint: 1000,
+                        ..unsafe { std::mem::zeroed() }
+                    }))
+                },
+                |d| elapsed.set(elapsed.get() + d),
+                || start + elapsed.get(),
+            )
+        }
         for state in [
             SERVICE_START_PENDING,
             SERVICE_STOP_PENDING,
             SERVICE_PAUSE_PENDING,
             SERVICE_CONTINUE_PENDING,
         ] {
-            assert!(check_transition(Some(state)).is_err());
+            assert!(
+                simulated(&[(state, 0)], true)
+                    .err()
+                    .unwrap()
+                    .is::<TransitionTimeout>()
+            );
+            let stable = simulated(
+                &[
+                    (state, 0),
+                    (state, 0),
+                    (state, 1),
+                    (state, 1),
+                    (SERVICE_RUNNING, 0),
+                ],
+                true,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(stable.dwCurrentState, SERVICE_RUNNING);
         }
-        for state in [None, Some(SERVICE_STOPPED), Some(SERVICE_RUNNING)] {
-            assert!(check_transition(state).is_ok());
-        }
+        assert!(simulated(&[], false).unwrap().is_none());
+        assert_eq!(
+            simulated(&[(SERVICE_STOPPED, 0)], true)
+                .unwrap()
+                .unwrap()
+                .dwCurrentState,
+            SERVICE_STOPPED
+        );
+        let advancing: Vec<_> = (0..130).map(|n| (SERVICE_START_PENDING, n)).collect();
+        assert!(
+            simulated(&advancing, true)
+                .err()
+                .unwrap()
+                .is::<TransitionTimeout>()
+        );
     }
 
     #[test]

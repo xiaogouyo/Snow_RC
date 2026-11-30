@@ -46,7 +46,6 @@ pub enum Icon {
     Refresh,
     Shield,
     Search,
-    Chevron,
     Mail,
     Lock,
     Close,
@@ -127,10 +126,6 @@ pub fn icon(ui: &egui::Ui, rect: egui::Rect, kind: Icon, color: Color32) {
                 stroke,
                 egui::StrokeKind::Inside,
             );
-        }
-        Icon::Chevron => {
-            line((-3.0, -5.0), (2.0, 0.0));
-            line((2.0, 0.0), (-3.0, 5.0));
         }
         Icon::Arrow => {
             line((-9.0, 0.0), (9.0, 0.0));
@@ -249,6 +244,7 @@ pub fn icon_button(
 pub fn toggle(
     ui: &mut egui::Ui,
     id: impl std::hash::Hash,
+    label: &str,
     rect: egui::Rect,
     value: &mut bool,
 ) -> egui::Response {
@@ -279,12 +275,7 @@ pub fn toggle(
         );
     }
     response.widget_info(|| {
-        egui::WidgetInfo::selected(
-            egui::WidgetType::Checkbox,
-            ui.is_enabled(),
-            *value,
-            "减少动态效果",
-        )
+        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), *value, label)
     });
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
