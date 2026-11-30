@@ -308,13 +308,13 @@ async fn bootstrap_identity_works_on_public_client_http_without_web_privileges()
     );
     let invalid = client
         .post(format!("{origin}/v1/auth/password/change"))
-        .json(&json!({"ticket":ticket,"new_password":"admin"}))
+        .json(&json!({"ticket":ticket,"new_password":"12345678"}))
         .send()
         .await?;
     ensure!(invalid.status() == StatusCode::BAD_REQUEST);
     let changed = client
         .post(format!("{origin}/v1/auth/password/change"))
-        .json(&json!({"ticket":ticket,"new_password":"new-password-2026"}))
+        .json(&json!({"ticket":ticket,"new_password":"Or7!m2Qa"}))
         .send()
         .await?;
     ensure!(changed.status() == StatusCode::OK);
@@ -326,9 +326,7 @@ async fn bootstrap_identity_works_on_public_client_http_without_web_privileges()
     ensure!(replay.status() == StatusCode::UNAUTHORIZED);
     api.expect(None, login("admin"), StatusCode::UNAUTHORIZED)
         .await?;
-    let value = api
-        .expect(None, login("new-password-2026"), StatusCode::OK)
-        .await?;
+    let value = api.expect(None, login("Or7!m2Qa"), StatusCode::OK).await?;
     ensure!(value.get("role").is_none() && value.get("web_admin").is_none());
     let credentials: Credentials = serde_json::from_value(value)?;
     api.expect(Some(&credentials), Request::Devices, StatusCode::OK)
@@ -356,10 +354,7 @@ async fn bootstrap_identity_works_on_public_client_http_without_web_privileges()
     let web = client
         .post(format!("{origin}/admin/login"))
         .header("Origin", "https://admin.example.test")
-        .form(&[
-            ("username", "admin@example.test"),
-            ("password", "new-password-2026"),
-        ])
+        .form(&[("username", "admin@example.test"), ("password", "Or7!m2Qa")])
         .send()
         .await?;
     ensure!(web.status() == StatusCode::SEE_OTHER);

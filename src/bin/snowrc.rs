@@ -524,7 +524,12 @@ async fn cli(args: Args) -> Result<()> {
                 "无法发送注册验证码，请检查服务端邮件配置"
             );
             println!("Verification code sent to your email.");
-            let password = rpassword::prompt_password("Password (at least 12 bytes): ")?;
+            let password = rpassword::prompt_password("密码（至少 8 个字符，强度中或高）: ")?;
+            let strength = snow_rc::password::assess(&password);
+            println!("密码强度：{}", strength.label());
+            if let Some(message) = strength.error() {
+                bail!(message);
+            }
             ensure!(
                 password == rpassword::prompt_password("Repeat password: ")?,
                 "passwords do not match"

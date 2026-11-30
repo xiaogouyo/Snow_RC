@@ -97,18 +97,20 @@ pub(super) fn challenge(db: &Connection, email: &str, revision: i64) -> Result<V
     )?;
     Ok(json!({"must_change_password":true,"ticket":ticket,"expires_in":600}))
 }
+pub(super) fn validate_new_password(password: &str) -> Result<(), Failure> {
+    match snow_rc::password::assess(password).error() {
+        Some(message) => Err(Failure(StatusCode::BAD_REQUEST, message)),
+        None => Ok(()),
+    }
+}
+
 pub(super) fn rotate(
     db: &Connection,
     email: &str,
     revision: i64,
     password: &str,
 ) -> Result<(), Failure> {
-    if password.len() > 128 || password.trim().chars().count() < 12 {
-        return Err(Failure(
-            StatusCode::BAD_REQUEST,
-            "新密码至少 12 个字符、不超过 128 字节，且不能全为空格",
-        ));
-    }
+    validate_new_password(password)?;
     let state = security(db, email)?;
     if state.revision != revision {
         return Err(LOGIN);

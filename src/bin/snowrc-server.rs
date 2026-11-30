@@ -147,10 +147,10 @@ impl Store {
                 }) || email.starts_with(GUEST_PREFIX)
                     || email.len() > 254
                     || email.chars().any(char::is_whitespace)
-                    || !(12..=128).contains(&password.len())
                 {
                     return Err(BAD);
                 }
+                identity::validate_new_password(&password)?;
                 auth::verify_code(&self.db, &email, "register", &[], &code)?;
                 let password = Argon2::default()
                     .hash_password(password.as_bytes(), &SaltString::generate(&mut OsRng))

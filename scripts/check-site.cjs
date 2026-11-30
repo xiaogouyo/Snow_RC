@@ -20,7 +20,7 @@ async function post(path, body, expected) {
     assert.ok((await response.text()).includes(text), path);
     results.push({ path, status: 200 });
   }
-  for (const path of ['/assets/site.css', '/assets/account.js', '/assets/logo.svg']) {
+  for (const path of ['/assets/site.css', '/assets/account.js', '/assets/snowrc.png', '/assets/password-strength.js']) {
     const response = await request(path);
     assert.equal(response.status, 200, path);
     assert.ok((await response.arrayBuffer()).byteLength > 100);

@@ -1979,16 +1979,32 @@ impl Desktop {
                     }
                 }
                 if register {
+                    let strength = snow_rc::password::assess(&self.password);
+                    let hint = if binding && self.password.is_empty() {
+                        "新邮箱可留空，已有邮箱填写原密码".to_owned()
+                    } else if binding {
+                        format!(
+                            "密码强度：{}　·　新密码须中或高，已有邮箱填原密码",
+                            strength.label()
+                        )
+                    } else if self.password.is_empty() {
+                        "至少 8 个字符，强度须达到中或高".to_owned()
+                    } else {
+                        format!(
+                            "密码强度：{}　·　至少 8 个字符，接受中或高",
+                            strength.label()
+                        )
+                    };
                     text(
                         ui,
                         o + egui::vec2(0.0, 278.0),
-                        if binding {
-                            "可选；绑定已有邮箱需填写原账号密码"
-                        } else {
-                            "至少 12 个字符"
-                        },
+                        &hint,
                         11.0,
-                        MUTED,
+                        if !binding && !self.password.is_empty() && strength.error().is_some() {
+                            Color32::from_rgb(196, 65, 65)
+                        } else {
+                            MUTED
+                        },
                         false,
                     );
                 }
@@ -2062,10 +2078,10 @@ impl Desktop {
                     && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if ready && (submit.clicked() || enter) {
                     if register
-                        && (!binding || !self.password.is_empty())
-                        && self.password.chars().count() < 12
+                        && !binding
+                        && let Some(message) = snow_rc::password::assess(&self.password).error()
                     {
-                        self.message("密码至少需要 12 个字符。", true);
+                        self.message(message, true);
                     } else if binding {
                         self.bind_qq();
                     } else {

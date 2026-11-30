@@ -590,7 +590,7 @@ async fn bind(
     Json(r): Json<Bind>,
 ) -> Reply {
     let address = email(&r.email).ok_or(BAD)?;
-    if !r.password.is_empty() && !(12..=128).contains(&r.password.len()) {
+    if r.password.len() > 128 {
         return Err(BAD);
     }
     let store = a.store.lock().map_err(|_| INTERNAL)?;
@@ -631,10 +631,13 @@ async fn bind(
             stored
         }
         None if r.password.is_empty() => "!".into(),
-        None => Argon2::default()
-            .hash_password(r.password.as_bytes(), &SaltString::generate(&mut OsRng))
-            .map_err(|_| INTERNAL)?
-            .to_string(),
+        None => {
+            identity::validate_new_password(&r.password)?;
+            Argon2::default()
+                .hash_password(r.password.as_bytes(), &SaltString::generate(&mut OsRng))
+                .map_err(|_| INTERNAL)?
+                .to_string()
+        }
     };
     let tx = store.db.unchecked_transaction()?;
     tx.execute(

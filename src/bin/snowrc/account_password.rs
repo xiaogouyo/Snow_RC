@@ -59,20 +59,9 @@ impl Form {
     }
 
     fn validation_error(&self) -> Option<(&'static str, String)> {
-        let length = self.new_password.trim().chars().count();
-        if self.new_password.len() > 128 {
-            Some((
-                "forced_new_password",
-                "新密码超过 128 字节，请缩短后重试。".into(),
-            ))
-        } else if length < 12 {
-            Some((
-                "forced_new_password",
-                format!(
-                    "新密码至少 12 个字符，当前 {length} 个，还差 {} 个。",
-                    12 - length
-                ),
-            ))
+        let strength = snow_rc::password::assess(&self.new_password);
+        if let Some(message) = strength.error() {
+            Some(("forced_new_password", message.into()))
         } else if self.confirm.is_empty() {
             Some(("forced_confirm_password", "请再次输入新密码。".into()))
         } else if self.new_password != self.confirm {
@@ -187,11 +176,26 @@ impl Desktop {
                             ui.checkbox(&mut form.visible, "显示密码");
                         });
                         let red = egui::Color32::from_rgb(196, 65, 65);
+                        let strength = snow_rc::password::assess(&form.new_password);
+                        if form.new_password.is_empty() {
+                            ui.label("至少 8 个字符，强度达到中或高即可。");
+                        } else {
+                            ui.colored_label(
+                                if strength.error().is_some() {
+                                    red
+                                } else {
+                                    GOOD
+                                },
+                                format!("密码强度：{}", strength.label()),
+                            );
+                        }
                         if let Some(error) = &form.failure {
                             ui.colored_label(red, error);
-                        } else if let Some((_, message)) = form.validation_error() {
+                        } else if (form.attempted || !form.new_password.is_empty())
+                            && let Some((_, message)) = form.validation_error()
+                        {
                             ui.colored_label(if form.attempted { red } else { MUTED }, message);
-                        } else {
+                        } else if !form.confirm.is_empty() {
                             ui.colored_label(GOOD, "两次密码一致，可以确认修改。");
                         }
                     });
@@ -338,7 +342,7 @@ mod tests {
         click(&mut app);
         let form = app.password_change.as_mut().unwrap();
         assert!(form.attempted && app.password_update.is_none());
-        assert!(form.validation_error().unwrap().1.contains("还差 4 个"));
+        assert!(form.validation_error().unwrap().1.contains("密码强度低"));
         form.new_password = "1234567890密码".into();
         click(&mut app);
         assert!(app.password_update.is_none());

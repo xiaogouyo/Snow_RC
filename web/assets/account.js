@@ -29,7 +29,10 @@
     ticket = ""; binding = false; clearTimeout(timer); $("password").value = ""; $("code").value = "";
     $("title").textContent = "创建 SnowRC 账号"; $("subtitle").textContent = "一个账号，连接你的所有设备。";
     $("password-label").textContent = "密码"; $("password").required = true; $("password").placeholder = "设置登录密码";
-    $("password-help").textContent = "至少 12 个字符，请勿与其他服务重复使用。";
+    $("password-help").textContent = "至少 8 个字符，强度达到中或高即可。";
+    $("password").minLength = 8;
+    delete $("password").dataset.binding;
+    $("password").dispatchEvent(new Event("input"));
     $("submit").textContent = "注册账号"; sync();
   }
   function complete(data) {
@@ -50,8 +53,11 @@
       binding = true; $("title").textContent = "绑定邮箱";
       $("subtitle").textContent = "QQ 已授权，可以绑定任意支持的邮箱，也可以跳过。";
       $("password-label").textContent = "密码（新邮箱可留空）"; $("password").required = false;
+      $("password").removeAttribute("minlength");
+      $("password").dataset.binding = "true";
+      $("password").dispatchEvent(new Event("input"));
       $("password").placeholder = "已有邮箱账号请填原账号密码";
-      $("password-help").textContent = "已有邮箱需原密码确认；新邮箱不强制设置密码。";
+      $("password-help").textContent = "已有邮箱填写原密码。新密码至少 8 个字符，强度中或高。";
       $("submit").textContent = "绑定并完成";
       notice(capabilities.email_registration ? "请填写邮箱和验证码完成绑定，或选择暂不绑定。" : "邮箱验证码服务尚未开通，可以选择暂不绑定，继续 QQ 登录。");
       sync();
@@ -71,6 +77,7 @@
     try {
       const data = await api(binding ? "/v1/auth/qq/bind" : "/v1/auth/register", { email: $("email").value.trim(), password: $("password").value, code: $("code").value, ...(binding ? { ticket } : {}) });
       $("password").value = ""; $("code").value = "";
+      $("password").dispatchEvent(new Event("input"));
       if (wasBinding) complete(data); else notice("注册成功！请在 SnowRC 客户端使用邮箱和密码登录。");
     } catch (error) { notice(error.message, true); }
     finally { busy = false; sync(); }

@@ -77,6 +77,24 @@ pub(super) fn init(store: Arc<Mutex<Store>>) -> Result<Option<Router>> {
     }
     Ok(Some(
         Router::new()
+            .route(
+                "/assets/snowrc.png",
+                get(|| async {
+                    (
+                        [(header::CONTENT_TYPE, "image/png")],
+                        include_bytes!("../../../web/assets/snowrc.png").as_slice(),
+                    )
+                }),
+            )
+            .route(
+                "/assets/password-strength.js",
+                get(|| async {
+                    (
+                        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                        include_str!("../../../web/assets/password-strength.js"),
+                    )
+                }),
+            )
             .route("/admin", get(index))
             .route("/admin/login", post(login))
             .route("/admin/logout", post(logout))
@@ -100,10 +118,11 @@ fn safe(response: impl IntoResponse) -> Response {
     for (name, value) in [
         ("cache-control", "no-store"),
         ("x-content-type-options", "nosniff"),
-        ("referrer-policy", "no-referrer"),
+        // Same-origin form POSTs need a non-null Origin for CSRF validation.
+        ("referrer-policy", "same-origin"),
         (
             "content-security-policy",
-            "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+            "default-src 'none'; img-src 'self'; script-src 'self'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
         ),
     ] {
         headers.insert(name, HeaderValue::from_static(value));
@@ -127,14 +146,13 @@ fn random_token() -> String {
 fn page(title: &str, body: &str) -> Html<String> {
     let site_style = include_str!("../../../web/assets/site.css");
     let admin_style = include_str!("../../../web/assets/admin.css");
-    let logo = include_str!("../../../web/assets/logo.svg");
     let title = escape(title);
     Html(format!(
         r##"<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{title} · SnowRC</title><style>{site_style}
+<title>{title} · SnowRC</title><link rel="icon" href="/assets/snowrc.png" type="image/png"><style>{site_style}
 {admin_style}</style></head><body class="admin-shell">
 <a class="skip-link" href="#main">跳到主要内容</a>
-<header class="nav wrap"><a class="brand" href="/" aria-label="SnowRC 首页">{logo}SnowRC</a><nav aria-label="后台导航"><span class="console-label">管理控制台</span><a class="small-button" href="/">返回官网 ↗</a></nav></header>
+<header class="nav wrap"><a class="brand" href="/" aria-label="SnowRC 首页"><img src="/assets/snowrc.png" alt="" width="36" height="36">SnowRC</a><nav aria-label="后台导航"><span class="console-label">管理控制台</span><a class="small-button" href="/">返回官网 ↗</a></nav></header>
 <main class="wrap admin-content" id="main">{body}</main>
 <footer class="footer wrap"><span>SnowRC · 轻盈连接，随时协助。</span><div><a href="/privacy">隐私说明</a><a href="/terms">使用说明</a></div></footer></body></html>"##
     ))
@@ -205,7 +223,10 @@ async fn login(
     Form(form): Form<LoginForm>,
 ) -> Response {
     if !origin_ok(&admin, &headers) {
-        return safe(StatusCode::FORBIDDEN);
+        return login_page(
+            StatusCode::FORBIDDEN,
+            "无法验证登录请求的来源。请从本站管理入口重新打开登录页后再试。",
+        );
     }
     if form.username.len() > 254 || form.password.len() > 128 {
         return login_page(StatusCode::UNAUTHORIZED, "用户名或密码不正确。");
@@ -457,7 +478,7 @@ fn password_form(csrf: &str, forced: bool, notice: &str) -> Response {
     safe(page(
         "修改账号密码",
         &format!(
-            r#"<section class="panel login"><header>SNOWRC / 账号安全</header><h1>{}</h1><p class="muted">完成修改后请使用新密码重新登录网页或客户端。新密码至少 12 个字符。</p><p class="bad">{}</p><form method="post" action="/admin/password"><input type="hidden" name="csrf" value="{}"><label>当前密码<input name="current_password" type="password" maxlength="128" autocomplete="current-password" {}></label><label>新密码<input name="new_password" type="password" required minlength="12" maxlength="128" autocomplete="new-password"></label><label>确认新密码<input name="confirm_password" type="password" required minlength="12" maxlength="128" autocomplete="new-password"></label><button>修改密码并重新登录</button></form><form method="post" action="/admin/logout"><input type="hidden" name="csrf" value="{}"><p><button>取消登录</button></p></form></section>"#,
+            r#"<section class="panel login"><header>SNOWRC / 账号安全</header><h1>{}</h1><p class="muted">完成修改后请使用新密码重新登录网页或客户端。新密码至少 8 个字符，强度达到中或高即可。</p><p class="bad">{}</p><form method="post" action="/admin/password"><input type="hidden" name="csrf" value="{}"><label>当前密码<input name="current_password" type="password" maxlength="128" autocomplete="current-password" {}></label><label>新密码<input name="new_password" data-new-password aria-describedby="password-strength" type="password" required minlength="8" maxlength="128" autocomplete="new-password"></label><output id="password-strength" aria-live="polite"></output><label>确认新密码<input name="confirm_password" type="password" required minlength="8" maxlength="128" autocomplete="new-password"></label><button>修改密码并重新登录</button></form><form method="post" action="/admin/logout"><input type="hidden" name="csrf" value="{}"><p><button>取消登录</button></p></form></section><script src="/assets/password-strength.js" defer></script>"#,
             if forced {
                 "首次登录，必须修改密码"
             } else {
@@ -588,6 +609,32 @@ mod tests {
         h.insert(header::COOKIE, HeaderValue::from_str(&cookie).unwrap());
         h
     }
+    #[tokio::test]
+    async fn admin_forms_preserve_same_origin_and_reject_untrusted_submissions() {
+        let admin = fixture();
+        let response = index(State(admin.clone()), HeaderMap::new()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::REFERRER_POLICY], "same-origin");
+        for value in [None, Some("null"), Some("https://other.example.test")] {
+            let mut headers = HeaderMap::new();
+            if let Some(value) = value {
+                headers.insert(header::ORIGIN, HeaderValue::from_static(value));
+            }
+            let response = login(
+                State(admin.clone()),
+                headers,
+                Form(LoginForm {
+                    username: "admin@example.test".into(),
+                    password: "admin".into(),
+                }),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            assert!(!response.headers().contains_key(header::SET_COOKIE));
+        }
+        assert!(admin.attempts.lock().unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn first_web_login_has_no_admin_actions_until_password_rotation() {
         let admin = fixture();
