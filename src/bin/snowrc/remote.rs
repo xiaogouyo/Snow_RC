@@ -1654,6 +1654,7 @@ mod tests {
     async fn transfers_a_real_view_only_frame() -> Result<()> {
         use axum::{Json, Router, extract::State, routing::post};
         let state = Arc::new(std::sync::Mutex::new(Session {
+            invitation: false,
             id: "test".into(),
             caller: "viewer".into(),
             target: "host".into(),

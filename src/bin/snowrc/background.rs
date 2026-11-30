@@ -270,6 +270,7 @@ fn permitted(session: &Session, device: &str) -> bool {
     session.target == device
         && session.caller != device
         && session.unattended
+        && !session.invitation
         && !session.camera
         && session.status == Status::Pending
 }
@@ -658,6 +659,7 @@ mod tests {
     #[test]
     fn only_unattended_desktop_for_this_device_can_be_auto_approved() {
         let mut session = Session {
+            invitation: false,
             id: "test".into(),
             caller: "trusted".into(),
             target: "host".into(),

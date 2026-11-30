@@ -7,6 +7,11 @@ pub enum Request {
         name: String,
     },
     IssueCode,
+    CreateInvitation {
+        verification: Option<String>,
+        #[serde(default)]
+        replace_pending: bool,
+    },
     CancelCode,
     JoinCode {
         code: String,
@@ -65,6 +70,10 @@ pub struct AssistanceCode {
     pub valid_for: u64,
 }
 
+pub fn valid_verification(value: &str) -> bool {
+    value.len() == 8 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct Device {
     pub id: String,
@@ -94,6 +103,8 @@ pub struct Session {
     pub unattended: bool,
     #[serde(default)]
     pub camera: bool,
+    #[serde(default)]
+    pub invitation: bool,
     pub status: Status,
     pub offer: Option<String>,
     pub answer: Option<String>,

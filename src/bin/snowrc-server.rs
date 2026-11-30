@@ -90,6 +90,7 @@ fn read_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
         target: row.get(2)?,
         unattended: row.get(3)?,
         camera: row.get(7)?,
+        invitation: row.get(8)?,
         status: match row.get::<_, i64>(4)? {
             0 => Status::Pending,
             1 => Status::Approved,
@@ -119,6 +120,7 @@ impl Store {
             CREATE INDEX IF NOT EXISTS guest_origins_network ON guest_origins(network);")?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS session_media(session TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,camera INTEGER NOT NULL CHECK(camera IN (0,1)));")?;
         auth::schema(&db)?;
+        db.execute_batch("CREATE TABLE IF NOT EXISTS invitation_sessions(session TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE);")?;
         identity::schema(&db)?;
         Ok(Self { db, config })
     }
@@ -245,7 +247,8 @@ impl Store {
     fn session(&self, id: &str, device: &str, time: i64) -> Result<Session, Failure> {
         self.db.query_row("SELECT id,caller,target,unattended,CASE WHEN expires<=? THEN 2 ELSE status END,
             CASE WHEN expires>? AND status=1 THEN offer END, CASE WHEN expires>? AND status=1 THEN answer END,
-            COALESCE((SELECT camera FROM session_media WHERE session=sessions.id),0)
+            COALESCE((SELECT camera FROM session_media WHERE session=sessions.id),0),
+            EXISTS(SELECT 1 FROM invitation_sessions WHERE session=sessions.id)
             FROM sessions WHERE id=? AND (caller=? OR target=?)", params![time,time,time,id,device,device], read_session)
             .optional()?.ok_or(DENIED)
     }
@@ -265,28 +268,52 @@ impl Store {
     fn authorized(&self, request: Request, device: &str, email: &str, time: i64) -> Reply {
         let guest = email.starts_with(GUEST_PREFIX);
         match request {
-            Request::IssueCode if guest => {
-                let code = Uuid::new_v4().simple().to_string()[..20].to_uppercase();
-                self.db.execute(
+            Request::IssueCode if !guest => Err(DENIED),
+            Request::IssueCode | Request::CreateInvitation { .. } => {
+                let mut code = Uuid::new_v4().simple().to_string()[..20].to_uppercase();
+                let replace_pending = matches!(
+                    &request,
+                    Request::CreateInvitation {
+                        replace_pending: true,
+                        ..
+                    }
+                );
+                if let Request::CreateInvitation {
+                    verification: Some(value),
+                    ..
+                } = request
+                {
+                    if !snow_rc::protocol::valid_verification(&value) {
+                        return Err(BAD);
+                    }
+                    code.replace_range(12.., &value.to_ascii_uppercase());
+                }
+                let tx = self.db.unchecked_transaction()?;
+                tx.execute(
                     "INSERT INTO assistance_codes VALUES (?,?,?) ON CONFLICT(device)
                     DO UPDATE SET digest=excluded.digest, expires=excluded.expires",
                     params![device, token_hash(&code), time + 300],
                 )?;
+                if replace_pending {
+                    tx.execute("UPDATE sessions SET status=2 WHERE target=? AND status=0 AND (? OR id IN (SELECT session FROM invitation_sessions))", params![device, guest])?;
+                }
+                tx.commit()?;
                 Ok(Json(json!(AssistanceCode {
                     code,
                     valid_for: 300
                 })))
             }
-            Request::CancelCode if guest => {
-                self.db
-                    .execute("DELETE FROM assistance_codes WHERE device=?", [device])?;
-                self.db.execute(
-                    "UPDATE sessions SET status=2 WHERE target=? AND status=0",
-                    [device],
+            Request::CancelCode => {
+                let tx = self.db.unchecked_transaction()?;
+                tx.execute("DELETE FROM assistance_codes WHERE device=?", [device])?;
+                tx.execute(
+                    "UPDATE sessions SET status=2 WHERE target=? AND status=0 AND (? OR id IN (SELECT session FROM invitation_sessions))",
+                    params![device, guest],
                 )?;
+                tx.commit()?;
                 Ok(Json(json!({})))
             }
-            Request::JoinCode { code, camera } if guest => {
+            Request::JoinCode { code, camera } => {
                 let code: String = code
                     .chars()
                     .filter(|value| !value.is_ascii_whitespace() && *value != '-')
@@ -322,6 +349,7 @@ impl Store {
                     "INSERT INTO sessions VALUES (?,?,?,0,0,?,NULL,NULL)",
                     params![id, device, target, time + 90],
                 )?;
+                tx.execute("INSERT INTO invitation_sessions VALUES (?)", [&id])?;
                 tx.execute(
                     "INSERT INTO session_media VALUES (?,?)",
                     params![id, camera],
@@ -400,7 +428,7 @@ impl Store {
                 Ok(Json(json!(self.session(&id, device, time)?)))
             }
             Request::Pending => {
-                let mut statement = self.db.prepare("SELECT id,caller,target,unattended,status,NULL,NULL,COALESCE((SELECT camera FROM session_media WHERE session=sessions.id),0) FROM sessions WHERE target=? AND status=0 AND expires>? ORDER BY expires LIMIT 20")?;
+                let mut statement = self.db.prepare("SELECT id,caller,target,unattended,status,NULL,NULL,COALESCE((SELECT camera FROM session_media WHERE session=sessions.id),0),EXISTS(SELECT 1 FROM invitation_sessions WHERE session=sessions.id) FROM sessions WHERE target=? AND status=0 AND expires>? ORDER BY expires LIMIT 20")?;
                 let sessions = statement
                     .query_map(params![device, time], read_session)?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -444,7 +472,8 @@ impl Store {
                 Ok(Json(json!({})))
             }
             Request::Ice { id } => {
-                if self.session(&id, device, time)?.status != Status::Approved {
+                let session = self.session(&id, device, time)?;
+                if session.status != Status::Approved {
                     return Err(DENIED);
                 }
                 let mut servers = Vec::new();
@@ -456,7 +485,7 @@ impl Store {
                     });
                 }
                 if let Some((urls, secret)) = &self.config.turn {
-                    let expires = if guest {
+                    let expires = if guest || session.invitation {
                         self.db
                             .execute("DELETE FROM guest_relay_leases WHERE expires<=?", [time])?;
                         let lease: Option<i64> = self
@@ -552,11 +581,7 @@ async fn handle(
     if public_account
         && matches!(
             request,
-            Request::Guest { .. }
-                | Request::Register { .. }
-                | Request::IssueCode
-                | Request::CancelCode
-                | Request::JoinCode { .. }
+            Request::Guest { .. } | Request::Register { .. } | Request::IssueCode
         )
     {
         return Err(DENIED);
@@ -577,7 +602,10 @@ async fn handle(
         || public_account
         || matches!(
             request,
-            Request::Guest { .. } | Request::IssueCode | Request::JoinCode { .. }
+            Request::Guest { .. }
+                | Request::IssueCode
+                | Request::CreateInvitation { .. }
+                | Request::JoinCode { .. }
         ))
         && !state
             .risk
@@ -759,6 +787,101 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod camera_session_tests {
     use super::*;
+
+    #[test]
+    fn guest_can_request_signed_in_desktop_only_with_current_invitation_and_host_approval()
+    -> Result<()> {
+        let store = Store::new(
+            Connection::open_in_memory()?,
+            Config {
+                stun: None,
+                turn: None,
+            },
+        )?;
+        let ip = "127.0.0.1".parse()?;
+        let token = "b".repeat(64);
+        store
+            .db
+            .execute("INSERT INTO accounts VALUES ('host@example.test','!')", [])?;
+        store.db.execute(
+            "INSERT INTO devices VALUES ('host','host@example.test','host',?,?,?)",
+            params![token_hash(&token), now() + 3600, now()],
+        )?;
+        let guest: Credentials = serde_json::from_value(
+            store
+                .call(
+                    Request::Guest {
+                        name: "viewer".into(),
+                    },
+                    None,
+                    true,
+                    ip,
+                )
+                .unwrap()
+                .0,
+        )?;
+        let host = |request| store.call(request, Some(&token), false, ip);
+        let visitor = |request| store.call(request, Some(&guest.token), true, ip);
+        let issue = |value: &str| -> Result<AssistanceCode> {
+            Ok(serde_json::from_value(
+                host(Request::CreateInvitation {
+                    verification: Some(value.into()),
+                    replace_pending: true,
+                })
+                .unwrap()
+                .0,
+            )?)
+        };
+        let join = |code: &str| {
+            visitor(Request::JoinCode {
+                code: code.into(),
+                camera: false,
+            })
+        };
+        let old = issue("1234abcd")?;
+        assert!(old.code.ends_with("1234ABCD"));
+        assert!(join(&format!("{}00000000", &old.code[..12])).is_err());
+        let pending: Session = serde_json::from_value(join(&old.code).unwrap().0)?;
+        assert!(pending.invitation && !pending.unattended && pending.status == Status::Pending);
+        assert!(
+            visitor(Request::Decide {
+                id: pending.id.clone(),
+                accept: true
+            })
+            .is_err()
+        );
+        assert!(
+            visitor(Request::Ice {
+                id: pending.id.clone()
+            })
+            .is_err()
+        );
+        let new = issue("FEDC9876")?;
+        assert!(join(&old.code).is_err());
+        assert!(
+            host(Request::Decide {
+                id: pending.id,
+                accept: true
+            })
+            .is_err()
+        );
+        let pending: Session = serde_json::from_value(join(&new.code).unwrap().0)?;
+        assert!(join(&new.code).is_err());
+        let accepted: Session = serde_json::from_value(
+            host(Request::Decide {
+                id: pending.id.clone(),
+                accept: true,
+            })
+            .unwrap()
+            .0,
+        )?;
+        assert_eq!(accepted.status, Status::Approved);
+        assert!(visitor(Request::Ice { id: pending.id }).is_ok());
+        let last = issue("FEDC9876")?;
+        let _ = host(Request::CancelCode).unwrap();
+        assert!(join(&last.code).is_err());
+        Ok(())
+    }
     #[test]
     fn guest_allows_one_desktop_and_one_camera_only_for_same_pair() -> Result<()> {
         let store = Store::new(

@@ -13,6 +13,7 @@ pub fn guest_operation(request: &Request) -> bool {
         request,
         Request::Guest { .. }
             | Request::IssueCode
+            | Request::CreateInvitation { .. }
             | Request::CancelCode
             | Request::JoinCode { .. }
             | Request::Devices
@@ -112,7 +113,7 @@ impl Limiter {
         }
         let (action, ip_limit, token_limit) = match request {
             Request::Guest { .. } => (Action::Create, 12, 0),
-            Request::IssueCode => (Action::Code, 30, 6),
+            Request::IssueCode | Request::CreateInvitation { .. } => (Action::Code, 30, 6),
             Request::JoinCode { .. } => (Action::Join, 50, 10),
             Request::Ice { .. } => (Action::Relay, 60, 8),
             _ => return true,

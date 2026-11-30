@@ -374,6 +374,7 @@ mod tests {
     async fn encrypted_camera_channel_transfers_native_size_without_input() -> Result<()> {
         use axum::{Json, Router, extract::State, routing::post};
         let state = Arc::new(std::sync::Mutex::new(Session {
+            invitation: false,
             id: "camera-test".into(),
             caller: "viewer".into(),
             target: "host".into(),

@@ -29,6 +29,8 @@ mod update_feed;
 mod update_mirrors;
 #[path = "updater.rs"]
 pub(super) mod updater;
+#[path = "verification.rs"]
+mod verification;
 #[path = "windows_service.rs"]
 pub(super) mod windows_service;
 use design::{ACCENT, BACKGROUND, FIELD_LINE, GOOD, INK, LINE, MUTED, TINT};
@@ -349,10 +351,7 @@ fn account_target(identifier: &str, verification: &str) -> Result<String> {
         );
         return Ok(id.to_string());
     }
-    if join_identifier(identifier, verification).is_ok() {
-        bail!("这是临时协助码，请在免登录模式中使用。");
-    }
-    bail!("请输入完整的同账号设备识别码，可在对方的远程协助页复制。");
+    bail!("请输入完整的识别码和验证码，或在「我的设备」选择同账号设备。");
 }
 
 /// Parse only explicit fields or a complete code, never hex fragments from URLs.
@@ -590,6 +589,9 @@ struct Desktop {
     recent: Vec<RecentDevice>,
     pending_recent: Option<RecentDevice>,
     notice_since: Instant,
+    fixed_verification: Option<String>,
+    verification_draft: String,
+    changing_verification: Option<Option<String>>,
     issued_code: Option<(String, Instant)>,
     issuing: Option<Inbox<AssistanceCode>>,
     backend: Option<Arc<Backend>>,
@@ -757,6 +759,9 @@ impl Desktop {
             recent: load_recent(),
             pending_recent: None,
             notice_since: Instant::now(),
+            fixed_verification: None,
+            verification_draft: String::new(),
+            changing_verification: None,
             issued_code: None,
             issuing: None,
             backend: None,
@@ -790,6 +795,7 @@ impl Desktop {
                 Ok(Some((saved.email, Arc::new(backend))))
             }));
         }
+        desktop.load_verification();
         #[cfg(not(test))]
         if desktop.auth.is_none() {
             desktop.guest_action(GuestAction::Generate);
@@ -815,9 +821,7 @@ impl Desktop {
         // sign-out even if the per-user DPAPI marker was lost or corrupted.
         background::disable()?;
         self.unattended = false;
-        if self.guest
-            && let Some(backend) = self.backend.clone()
-        {
+        if let Some(backend) = self.backend.clone() {
             self.runtime.spawn(async move {
                 let _ = backend.change(Request::CancelCode).await;
             });
@@ -834,6 +838,8 @@ impl Desktop {
             task.abort();
         }
         self.guest_action = None;
+        self.changing_verification = None;
+        self.verification_draft.clear();
         self.backend = None;
         self.snapshot = Snapshot::default();
         self.receive = false;
@@ -873,6 +879,7 @@ impl Desktop {
         self.server.clone_from(&settings.server);
         self.code.clone_from(&settings.code);
         self.draft = settings;
+        self.load_verification();
         Ok(())
     }
 
@@ -996,15 +1003,47 @@ impl Desktop {
         }));
     }
 
+    fn load_verification(&mut self) {
+        self.verification_draft.clear();
+        match verification::load(&self.server) {
+            Ok(value) => self.fixed_verification = value,
+            Err(_) => {
+                self.fixed_verification = None;
+                self.message("无法读取已保存的验证码，请在设置中重新设置。", true);
+            }
+        }
+    }
+
+    fn issue_invitation(&mut self, backend: Arc<Backend>, change: Option<Option<String>>) {
+        if self.issuing.is_some() {
+            return;
+        }
+        let verification = change
+            .clone()
+            .unwrap_or_else(|| self.fixed_verification.clone());
+        let request = Request::CreateInvitation {
+            verification,
+            replace_pending: change.is_some(),
+        };
+        self.changing_verification = change;
+        self.issuing = Some(
+            self.runtime
+                .spawn(async move { backend.call(request).await }),
+        );
+        self.message("正在更新协助邀请…", false);
+    }
+
+    fn refresh_invitation(&mut self) {
+        if let Some(backend) = self.backend.clone() {
+            self.issue_invitation(backend, None);
+        } else if self.auth.is_none() {
+            self.guest_action(GuestAction::Generate);
+        }
+    }
+
     fn perform_guest_action(&mut self, backend: Arc<Backend>, action: GuestAction) {
         match action {
-            GuestAction::Generate => {
-                self.issuing = Some(
-                    self.runtime
-                        .spawn(async move { backend.call(Request::IssueCode).await }),
-                );
-                self.message("正在生成协助码…", false);
-            }
+            GuestAction::Generate => self.issue_invitation(backend, None),
             GuestAction::Connect(code) => self.connection(backend, None, code, None, false),
         }
     }
@@ -1049,7 +1088,10 @@ impl Desktop {
         } else {
             None
         };
-        let pending_recent = if session.is_none() && !self.guest {
+        let invitation = session.is_none()
+            && (self.guest
+                || (target.len() == 20 && target.bytes().all(|b| b.is_ascii_hexdigit())));
+        let pending_recent = if session.is_none() && !invitation {
             Some(RecentDevice {
                 device: target.clone(),
                 name: self
@@ -1104,7 +1146,6 @@ impl Desktop {
             None
         };
         let unattended = preauthorized_desktop && session.is_none() && !self.guest && !camera;
-        let guest = self.guest;
         let network = self.network_scheduler.clone();
         let task = async move {
             let hosting = session.is_some();
@@ -1112,7 +1153,7 @@ impl Desktop {
                 Some(id) => id,
                 None => {
                     let created = backend
-                        .call::<Session>(if guest {
+                        .call::<Session>(if invitation {
                             Request::JoinCode {
                                 code: target,
                                 camera,
@@ -1778,6 +1819,7 @@ impl eframe::App for Desktop {
                             task.abort();
                         }
                         self.guest_action = None;
+                        self.changing_verification = None;
                         if self.guest
                             && let Some(previous) = self.backend.clone()
                         {
@@ -1786,7 +1828,7 @@ impl eframe::App for Desktop {
                             });
                         }
                         self.snapshot = Snapshot::default();
-                        self.receive = false;
+                        self.receive = true;
                         self.issued_code = None;
                         self.remote_code.clear();
                         self.remote_verification.clear();
@@ -1832,6 +1874,8 @@ impl eframe::App for Desktop {
                         && let Some(action) = self.guest_action.take()
                     {
                         self.guest_action(action);
+                    } else if !self.guest {
+                        self.refresh_invitation();
                     }
                 }
                 Ok(None) => {
@@ -1860,10 +1904,23 @@ impl eframe::App for Desktop {
                 }
             }
         }
+        if self
+            .issued_code
+            .as_ref()
+            .is_some_and(|(_, until)| Instant::now() >= *until)
+            && self.issuing.is_none()
+            && self.auth.is_none()
+            && self.actions.is_none()
+        {
+            self.issued_code = None;
+            self.refresh_invitation();
+        }
         if let Some(result) = Self::collect(&self.runtime, &mut self.issuing) {
+            let change = self.changing_verification.take();
             match result {
                 Ok(code)
-                    if code.code.len() == 20
+                    if (1..=300).contains(&code.valid_for)
+                        && code.code.len() == 20
                         && code.code.bytes().all(|b| b.is_ascii_hexdigit()) =>
                 {
                     self.issued_code = Some((
@@ -1872,7 +1929,21 @@ impl eframe::App for Desktop {
                     ));
                     self.receive = true;
                     self.next_refresh = Instant::now();
-                    self.message("协助码已生成，仅供一次连接。", false);
+                    if let Some(task) = self.refresh.take() {
+                        task.abort();
+                    }
+                    if let Some(value) = change {
+                        self.fixed_verification = value;
+                        self.verification_draft.clear();
+                        match verification::save(&self.server, self.fixed_verification.as_deref()) {
+                            Ok(()) => self.message("验证码设置已保存，旧邀请已失效。", false),
+                            Err(_) => {
+                                self.message("本次邀请已更新，但验证码设置未能保存到本机。", true)
+                            }
+                        }
+                    } else {
+                        self.message("协助邀请已生成，连接前需本机确认。", false);
+                    }
                 }
                 Ok(_) => self.message("服务器返回了无效的协助码。", true),
                 Err(error) => self.message(error.to_string(), true),
@@ -1954,7 +2025,14 @@ impl eframe::App for Desktop {
                         tray.show();
                         self.open_page(Page::Assist);
                     }
-                    if self.guest && !snapshot.pending.is_empty() {
+                    if snapshot.pending.iter().any(|s| {
+                        s.invitation
+                            && !self
+                                .snapshot
+                                .pending
+                                .iter()
+                                .any(|previous| previous.id == s.id)
+                    }) {
                         self.issued_code = None;
                     }
                     self.snapshot = snapshot;
@@ -2192,7 +2270,7 @@ mod developer_tests {
     use super::*;
 
     #[test]
-    fn switching_from_guest_to_account_only_requests_codes_as_guest() {
+    fn switching_from_guest_to_account_advertises_an_attended_invitation() {
         use axum::{Json, Router, http::StatusCode, routing::post};
         use eframe::App;
         use serde_json::{Value, json};
@@ -2202,7 +2280,7 @@ mod developer_tests {
         let guest = post(|Json(request): Json<Value>| async move {
             Json(match request["op"].as_str().unwrap() {
                 "guest" => json!({"device":"guest-device","token":"guest-test"}),
-                "issue_code" => json!({"code":"ABCDEF1234567890ABCD","valid_for":300}),
+                "create_invitation" => json!({"code":"ABCDEF1234567890ABCD","valid_for":300}),
                 "devices" | "pending" => json!([]),
                 "cancel_code" => json!({}),
                 other => panic!("unexpected guest operation: {other}"),
@@ -2212,7 +2290,15 @@ mod developer_tests {
             let op = request["op"].as_str().unwrap().to_owned();
             requests.send(op.clone()).unwrap();
             async move {
-                if op == "devices" {
+                if op == "create_invitation" {
+                    let value = request["verification"].as_str().unwrap_or("12345678");
+                    (
+                        StatusCode::OK,
+                        Json(json!({"code":format!("123456ABCDEF{value}"),"valid_for":300})),
+                    )
+                } else if op == "pending" {
+                    (StatusCode::OK, Json(json!([])))
+                } else if op == "devices" {
                     (
                         StatusCode::OK,
                         Json(json!([{"id":"own-device","name":"Test","online":true}])),
@@ -2260,8 +2346,29 @@ mod developer_tests {
         render_until(&mut app, |app| {
             !app.guest && app.issuing.is_none() && !app.snapshot.devices.is_empty()
         });
-        assert_eq!(received.try_iter().collect::<Vec<_>>(), ["devices"]);
-        assert!(app.issued_code.is_none() && !app.receive && !app.error);
+        let requests: Vec<_> = received.try_iter().collect();
+        assert!(
+            requests.iter().any(|op| op == "create_invitation")
+                && requests.iter().any(|op| op == "pending")
+        );
+        assert!(
+            requests
+                .iter()
+                .all(|op| matches!(op.as_str(), "create_invitation" | "devices" | "pending"))
+        );
+        assert_eq!(app.issued_code.as_ref().unwrap().0, "123456ABCDEF12345678");
+        assert!(app.receive && !app.error);
+        let backend = app.backend.clone().unwrap();
+        app.issue_invitation(backend.clone(), Some(Some("FACE2026".into())));
+        render_until(&mut app, |app| app.issuing.is_none());
+        assert_eq!(app.issued_code.as_ref().unwrap().0, "123456ABCDEFFACE2026");
+        assert_eq!(
+            verification::load(&origin).unwrap().as_deref(),
+            Some("FACE2026")
+        );
+        app.issue_invitation(backend, Some(None));
+        render_until(&mut app, |app| app.issuing.is_none());
+        assert!(verification::load(&origin).unwrap().is_none());
 
         let denied = runtime
             .block_on(app.backend.as_ref().unwrap().session("test-session"))
@@ -2278,12 +2385,7 @@ mod developer_tests {
         let id = "c735c221-0713-4546-a9f5-dc50da531ede";
         assert_eq!(account_target(&id.to_uppercase(), "").unwrap(), id);
         assert!(account_target(id, "12345678").is_err());
-        assert!(
-            account_target("1234 ABCD 5678", "9ABCDEF0")
-                .unwrap_err()
-                .to_string()
-                .contains("免登录")
-        );
+        assert!(account_target("1234 ABCD 5678", "9ABCDEF0").is_err());
         assert!(account_target("invalid", "").is_err());
         assert!(
             join_identifier(id, "")

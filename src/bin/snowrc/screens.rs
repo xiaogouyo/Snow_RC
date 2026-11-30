@@ -358,12 +358,7 @@ impl Desktop {
             .issued_code
             .clone()
             .filter(|(_, until)| *until > Instant::now());
-        let signed_id = account
-            .and_then(|b| b.credentials.as_ref())
-            .map(|c| c.device.clone());
-        let displayed = if let Some(id) = &signed_id {
-            compact(id, 12)
-        } else if let Some((code, _)) = &active {
+        let displayed = if let Some((code, _)) = &active {
             format!("{} {} {}", &code[..4], &code[4..8], &code[8..12])
         } else {
             "— — —".into()
@@ -388,17 +383,14 @@ impl Desktop {
             "copy_code",
             copy,
             Icon::Copy,
-            "复制协助邀请（含临时验证码）",
+            "复制协助邀请（含验证码）",
         )
         .clicked()
         {
-            if let Some(id) = signed_id {
-                ui.ctx().copy_text(format!("我的识别码：{id}\n使用 SnowRC 登录同一账号，即可对我发起远程协助。\nSnowRC 下载地址：https://github.com/xiaogouyo/Snow_RC/releases/latest"));
-                self.message("已复制同账号协助邀请。", false);
-            } else if let Some((code, until)) = &active {
+            if let Some((code, until)) = &active {
                 let seconds = until.saturating_duration_since(Instant::now()).as_secs();
-                ui.ctx().copy_text(format!("我的识别码：{}\n临时验证码：{}\n使用 SnowRC 即可对我发起远程协助，无需登录账号。\n验证码剩余有效时间：{:02}:{:02}，仅限本次协助，连接前需我确认。\nSnowRC 下载地址：https://github.com/xiaogouyo/Snow_RC/releases/latest",&code[..12],&code[12..],seconds/60,seconds%60));
-                self.message("已复制识别码、临时验证码和下载地址。", false);
+                ui.ctx().copy_text(format!("我的识别码：{}\n验证码：{}\n使用 SnowRC 即可对我发起远程协助，无需登录账号。\n本次邀请剩余有效时间：{:02}:{:02}，仅限本次协助，连接前需我确认。\nSnowRC 下载地址：https://github.com/xiaogouyo/Snow_RC/releases/latest",&code[..12],&code[12..],seconds/60,seconds%60));
+                self.message("已复制识别码、验证码和下载地址。", false);
             } else {
                 self.message("请先生成有效的临时识别信息。", true);
             }
@@ -412,8 +404,8 @@ impl Desktop {
         text(
             ui,
             o + egui::vec2(right, 86.0),
-            if account.is_some() {
-                "同账号连接"
+            if self.fixed_verification.is_some() {
+                "固定验证码"
             } else {
                 "临时验证码"
             },
@@ -421,37 +413,15 @@ impl Desktop {
             MUTED,
             false,
         );
-        if account.is_some() {
-            text(
-                ui,
-                o + egui::vec2(right, 117.0),
-                if self.receive {
-                    "接收已开启"
-                } else {
-                    "接收未开启"
-                },
-                20.0,
-                INK,
-                false,
-            );
-            let previous = self.receive;
-            design::toggle(
-                ui,
-                "receive",
-                "接收连接",
-                at(o, right + 152.0, 120.0, 38.0, 22.0),
-                &mut self.receive,
-            );
-            if previous != self.receive {
-                self.next_refresh = Instant::now();
-            }
-        } else {
-            let secret = if self.show_code {
+        {
+            let secret = if active.is_none() {
+                "— — —".into()
+            } else if self.show_code {
                 active
                     .as_ref()
                     .map_or("— — —".into(), |(code, _)| code[12..].to_owned())
             } else {
-                "● ● ● ● ● ●".into()
+                "••••••••".into()
             };
             text(ui, o + egui::vec2(right, 117.0), &secret, 19.0, INK, false);
             if icon_button(
@@ -475,7 +445,7 @@ impl Desktop {
             .clicked()
                 && ready
             {
-                self.guest_action(GuestAction::Generate);
+                self.refresh_invitation();
             }
         }
         icon(ui, at(o, 0.0, 171.0, 19.0, 19.0), Icon::Shield, MUTED);
@@ -516,24 +486,23 @@ impl Desktop {
                     "正在取消…",
                 );
                 self.issued_code = None;
-                self.receive = false;
+                self.receive = account.is_some();
             }
-        } else if account.is_none()
-            && link(
-                ui,
-                "generate",
-                at(o, right, 171.0, 140.0, 17.0),
-                if ready {
-                    "生成临时识别信息"
-                } else {
-                    "正在生成…"
-                },
-                11.0,
-            )
-            .clicked()
+        } else if link(
+            ui,
+            "generate",
+            at(o, right, 171.0, 140.0, 17.0),
+            if ready {
+                "生成临时识别信息"
+            } else {
+                "正在生成…"
+            },
+            11.0,
+        )
+        .clicked()
             && ready
         {
-            self.guest_action(GuestAction::Generate);
+            self.refresh_invitation();
         }
         separator(ui, o, width, 225.0);
         text(
@@ -641,9 +610,15 @@ impl Desktop {
             && ui.input(|i| i.key_pressed(egui::Key::Enter));
         if connect_ready && (connect.clicked() || enter) {
             if let Some(backend) = account {
-                match account_target(&self.remote_code, &self.remote_verification) {
-                    Ok(target) => self.connection(backend.clone(), None, target, None, false),
-                    Err(error) => self.message(error.to_string(), true),
+                if let Ok(invitation) =
+                    join_identifier(&self.remote_code, &self.remote_verification)
+                {
+                    self.connection(backend.clone(), None, invitation, None, false);
+                } else {
+                    match account_target(&self.remote_code, &self.remote_verification) {
+                        Ok(target) => self.connection(backend.clone(), None, target, None, false),
+                        Err(error) => self.message(error.to_string(), true),
+                    }
                 }
             } else {
                 match join_identifier(&self.remote_code, &self.remote_verification) {
@@ -1141,10 +1116,10 @@ impl Desktop {
                 INK,
                 false,
             );
-            let input = at(o, 0.0, 525.0, (w - 182.0).max(100.0), 36.0);
-            ui.scope_builder(egui::UiBuilder::new().max_rect(input), |ui| {
+            let recording_rect = at(o, 0.0, 525.0, (w - 182.0).max(100.0), 36.0);
+            ui.scope_builder(egui::UiBuilder::new().max_rect(recording_rect), |ui| {
                 ui.add_sized(
-                    input.size(),
+                    recording_rect.size(),
                     egui::TextEdit::singleline(&mut self.recording_draft)
                         .hint_text("选择录像保存目录"),
                 );
@@ -1363,7 +1338,76 @@ impl Desktop {
                 false,
             );
             separator(ui, o, w, 950.0);
-            self.reference_about(ui, o, w, 978.0);
+            text(
+                ui,
+                o + egui::vec2(0.0, 976.0),
+                "协助验证码",
+                18.0,
+                INK,
+                true,
+            );
+            let fixed = self.fixed_verification.is_some();
+            let mode = if fixed {
+                "当前使用固定验证码"
+            } else {
+                "当前使用随机验证码"
+            };
+            text(ui, o + egui::vec2(0.0, 1012.0), mode, 14.0, INK, false);
+            text(
+                ui,
+                o + egui::vec2(0.0, 1040.0),
+                "固定码为 8 位数字或 A–F。每份邀请限用一次，访客连接前需本机确认。",
+                12.0,
+                MUTED,
+                false,
+            );
+            let width = (w - 232.0).clamp(100.0, 270.0);
+            let rect = at(o, 0.0, 1070.0, width, 34.0);
+            input_outline(ui, rect, false);
+            input(
+                ui,
+                rect.shrink2(egui::vec2(8.0, 1.0)),
+                "fixed_verification",
+                &mut self.verification_draft,
+                "输入新验证码",
+                true,
+            );
+            let ready = self.issuing.is_none()
+                && self.auth.is_none()
+                && self.actions.is_none()
+                && self.backend.is_some();
+            let valid = snow_rc::protocol::valid_verification(&self.verification_draft);
+            if button(
+                ui,
+                at(o, width + 8.0, 1070.0, 98.0, 34.0),
+                ready && valid,
+                "保存固定码",
+            )
+            .clicked()
+                && ready
+                && valid
+                && let Some(backend) = self.backend.clone()
+            {
+                self.issue_invitation(
+                    backend,
+                    Some(Some(self.verification_draft.to_ascii_uppercase())),
+                );
+            }
+            if button(
+                ui,
+                at(o, width + 114.0, 1070.0, 98.0, 34.0),
+                ready && fixed,
+                "恢复随机",
+            )
+            .clicked()
+                && ready
+                && fixed
+                && let Some(backend) = self.backend.clone()
+            {
+                self.issue_invitation(backend, Some(None));
+            }
+            separator(ui, o, w, 1128.0);
+            self.reference_about(ui, o, w, 1156.0);
         } else {
             self.reference_about(ui, o, w, 183.0);
             if self.backend.is_some()
@@ -1572,13 +1616,13 @@ impl Desktop {
     fn settings_footer_y(&self) -> f32 {
         let panel_height = self.update_panel_height();
         if panel_height == 0.0 {
-            return if self.settings_about { 614.0 } else { 1132.0 };
+            return if self.settings_about { 614.0 } else { 1310.0 };
         }
-        let about_y = if self.settings_about { 183.0 } else { 978.0 };
+        let about_y = if self.settings_about { 183.0 } else { 1156.0 };
         (about_y + 150.0 + panel_height + 110.0).max(if self.settings_about {
             614.0
         } else {
-            1132.0
+            1310.0
         })
     }
 
