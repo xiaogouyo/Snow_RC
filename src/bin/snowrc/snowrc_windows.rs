@@ -138,8 +138,9 @@ pub fn jpeg_with(settings: super::DisplaySettings) -> Result<Vec<u8>> {
         let scale = (f64::from(settings.width) / f64::from(source_w))
             .min(f64::from(settings.height) / f64::from(source_h))
             .min(1.0);
-        let width = (f64::from(source_w) * scale).max(1.0) as i32;
-        let height = (f64::from(source_h) * scale).max(1.0) as i32;
+        // Both live display and MP4 consume this same encoder-aligned image.
+        let width = ((f64::from(source_w) * scale) as i32 & !1).max(2);
+        let height = ((f64::from(source_h) * scale) as i32 & !1).max(2);
         capture.screen = GetDC(null_mut());
         ensure!(!capture.screen.is_null(), "无法读取主屏幕");
         capture.memory = CreateCompatibleDC(capture.screen);

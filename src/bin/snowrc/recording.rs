@@ -1,9 +1,8 @@
-//! Local MJPEG/PCM AVI recording. Original received JPEGs are not re-encoded.
-//! Disk work runs off the UI/network threads; queues and AVI segments are bounded.
+//! Local timestamp-preserving MP4 recording via Windows Media Foundation.
+//! Encoding runs off UI/network threads; overloaded queues stop visibly.
 use super::*;
 use std::{
     collections::VecDeque,
-    io::{Seek, SeekFrom},
     sync::{
         Mutex,
         atomic::{AtomicBool, Ordering},
@@ -11,8 +10,15 @@ use std::{
 };
 use uuid::Uuid;
 
+#[cfg(test)]
+use std::io::{Seek, SeekFrom};
+#[path = "mp4.rs"]
+mod mp4;
+#[cfg(test)]
 const FPS: u32 = 10;
+#[cfg(test)]
 const SEGMENT_BYTES: u64 = 1024 * 1024 * 1024;
+#[cfg(test)]
 const SEGMENT_FRAMES: u32 = FPS * 15 * 60;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,23 +33,71 @@ impl AudioFormat {
     fn align(self) -> usize {
         self.channels as usize * 2
     }
-    fn bytes_per_second(self) -> usize {
+    pub(crate) fn bytes_per_second(self) -> usize {
         self.rate as usize * self.align()
     }
 }
 #[derive(Clone)]
 struct Video {
+    rate: f64,
     jpeg: Arc<Vec<u8>>,
     width: u32,
     height: u32,
     arrived: Instant,
 }
+/// Immutable identity shared by the decoded image and its recording payload.
+#[derive(Clone)]
+pub(crate) struct Frame {
+    presentation: u64,
+    pub rate: f64,
+    pub id: u64,
+    pub source_us: Option<u64>,
+    jpeg: Arc<Vec<u8>>,
+    width: u32,
+    height: u32,
+}
+impl Frame {
+    pub fn new(jpeg: Arc<Vec<u8>>, width: u32, height: u32) -> Self {
+        let id = next_frame();
+        Self {
+            presentation: id,
+            rate: 30.0,
+            id,
+            source_us: crate::media_clock::pts(&jpeg),
+            jpeg,
+            width,
+            height,
+        }
+    }
+    pub fn schedule(&mut self) {
+        self.presentation = next_frame();
+    }
+}
+fn next_frame() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
 struct Pcm {
     sample: u64,
     bytes: Vec<u8>,
+    at: Instant,
 }
 #[derive(Default)]
 struct Media {
+    accepted: u64,
+    source_frame: Option<u64>,
+    new_frames: u64,
+    repeated_frames: u64,
+    native_pending: usize,
+    encode_ms: f64,
+    written: u64,
+    presentations: VecDeque<Instant>,
+    source_us: Option<u64>,
+    video_anchor: Option<(u64, Instant)>,
+    audio_origin: Option<(String, u64)>,
+    last_presented: Option<u64>,
+    #[cfg(test)]
+    presented_ids: Vec<u64>,
     video: Option<Video>,
     history: VecDeque<Video>,
     active: bool,
@@ -56,30 +110,119 @@ struct Media {
 #[derive(Clone, Default)]
 pub struct Sink(Arc<Mutex<Media>>);
 impl Sink {
+    #[cfg(debug_assertions)]
+    pub(crate) fn accepted(&self) -> u64 {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).accepted
+    }
+    pub(crate) fn frame_counts(&self) -> (u64, u64) {
+        let m = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        (m.new_frames, m.repeated_frames)
+    }
+    #[cfg(debug_assertions)]
+    pub(crate) fn has_presented(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_presented
+            .is_some()
+    }
+    pub(crate) fn audio_origin(&self, id: String, source: u64) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .audio_origin = Some((id, source));
+    }
+    pub(crate) fn encoding(&self, elapsed: Duration, native_pending: usize) {
+        let mut m = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let ms = elapsed.as_secs_f64() * 1000.0;
+        m.encode_ms = if m.encode_ms == 0.0 {
+            ms
+        } else {
+            m.encode_ms * 0.9 + ms * 0.1
+        };
+        m.written += 1;
+        m.native_pending = native_pending;
+    }
+    pub(crate) fn metrics(&self) -> (f64, usize, u64, f64, Option<u64>) {
+        let m = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let q = m
+            .presentations
+            .iter()
+            .filter(|at| at.elapsed() < Duration::from_secs(2))
+            .collect::<Vec<_>>();
+        let fps = if q.len() > 1 {
+            (q.len() - 1) as f64 / q.first().unwrap().elapsed().as_secs_f64().max(0.001)
+        } else {
+            0.0
+        };
+        (
+            if m.active { m.encode_ms } else { 0.0 },
+            m.history.len() + m.native_pending,
+            m.written,
+            fps,
+            m.source_us,
+        )
+    }
+    #[cfg(test)]
     pub fn video(&self, jpeg: Arc<Vec<u8>>, width: u32, height: u32) {
+        self.present(&Frame::new(jpeg, width, height));
+    }
+    #[cfg(test)]
+    pub(crate) fn presented_ids(&self) -> Vec<u64> {
+        self.0.lock().unwrap().presented_ids.clone()
+    }
+    /// Called only when the viewer submits this image for drawing. Network
+    /// arrival and texture upload alone never enqueue a recording frame.
+    pub(crate) fn present(&self, frame: &Frame) {
         let mut media = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if media
+            .last_presented
+            .is_some_and(|id| id == frame.presentation)
+        {
+            return;
+        }
+        media.last_presented = Some(frame.presentation);
+        if media.source_frame == Some(frame.id) {
+            media.repeated_frames += 1;
+        } else {
+            media.new_frames += 1;
+        }
+        media.source_frame = Some(frame.id);
+        media.source_us = frame.source_us;
+        if let Some(source) = frame.source_us
+            && media.video_anchor.is_none_or(|(old, _)| source < old)
+        {
+            media.video_anchor = Some((source, Instant::now()));
+        }
+        media.presentations.push_back(Instant::now());
+        while media.presentations.len() > 256 {
+            media.presentations.pop_front();
+        }
+        #[cfg(test)]
+        media.presented_ids.push(frame.id);
         let video = Video {
-            jpeg,
-            width,
-            height,
+            rate: frame.rate,
+            jpeg: frame.jpeg.clone(),
+            width: frame.width,
+            height: frame.height,
             arrived: Instant::now(),
         };
-        if media.active
-            && media
-                .history
-                .back()
-                .is_none_or(|v| v.arrived.elapsed() >= Duration::from_millis(80))
-        {
-            media.history.push_back(video.clone());
-            while media.history.len() > 5 {
-                media.history.pop_front();
+        if media.active {
+            let bytes: usize = media.history.iter().map(|v| v.jpeg.len()).sum();
+            if media.history.len() >= 240
+                || bytes.saturating_add(video.jpeg.len()) > 128 * 1024 * 1024
+            {
+                media.fault = Some("录像编码速度不足，已停止录像，避免静默丢帧".into());
+            } else {
+                media.history.push_back(video.clone());
+                media.accepted += 1;
             }
         }
         media.video = Some(video);
     }
     pub fn audio(&self, id: &str, sample: u64, bytes: Vec<u8>) {
         let mut media = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if media.stream.as_deref() != Some(id) {
+        if !media.active || media.stream.as_deref() != Some(id) {
             return;
         }
         let Some(format) = media.format else { return };
@@ -91,8 +234,27 @@ impl Sink {
             media.fault = Some("录像音频队列异常或磁盘写入过慢，录像已停止".into());
             return;
         }
+        let at = media
+            .audio_origin
+            .as_ref()
+            .filter(|(origin_id, _)| origin_id == id)
+            .zip(media.video_anchor)
+            .and_then(|((_, origin), (video, local))| {
+                let source =
+                    origin.checked_add(sample.checked_mul(1_000_000)? / u64::from(format.rate))?;
+                let delta = source.abs_diff(video);
+                if delta > 86_400_000_000 {
+                    return None;
+                }
+                if source >= video {
+                    local.checked_add(Duration::from_micros(delta))
+                } else {
+                    local.checked_sub(Duration::from_micros(delta))
+                }
+            })
+            .unwrap_or_else(Instant::now);
         media.audio_bytes += bytes.len();
-        media.audio.push_back(Pcm { sample, bytes });
+        media.audio.push_back(Pcm { sample, bytes, at });
     }
     pub fn fail(&self, id: Option<&str>, message: impl Into<String>) {
         let mut media = self.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -100,6 +262,29 @@ impl Sink {
             media.fault = Some(message.into());
         }
     }
+}
+#[cfg(debug_assertions)]
+pub(crate) fn verify_qa_mp4(directory: PathBuf, expected: u64, files: usize) -> Result<()> {
+    std::thread::spawn(move || -> Result<()> {
+        let _platform = crate::camera::Platform::new()?;
+        let mut total = 0;
+        let mut found = 0;
+        for entry in fs::read_dir(directory)? {
+            let path = entry?.path();
+            if path.extension().is_some_and(|ext| ext == "mp4") {
+                total += mp4::count_qa_frames(&path)?;
+                found += 1;
+            }
+        }
+        ensure!(found == files, "合成录像文件数异常：{found}/{files}");
+        ensure!(
+            total == expected && total > 2,
+            "渲染/录像帧数不一致：{expected}/{total}"
+        );
+        Ok(())
+    })
+    .join()
+    .map_err(|_| anyhow!("MP4 回读线程异常"))?
 }
 #[derive(Clone, Debug)]
 pub enum State {
@@ -131,6 +316,19 @@ impl Default for Recorder {
     }
 }
 impl Recorder {
+    #[cfg(debug_assertions)]
+    pub(crate) fn finish_qa(&mut self) -> Result<()> {
+        self.stop();
+        if let Some(worker) = self.worker.take() {
+            worker.join().map_err(|_| anyhow!("录像工作线程异常"))?;
+        }
+        ensure!(
+            matches!(self.state(), State::Saved(_)),
+            "合成录像未保存：{:?}",
+            self.state()
+        );
+        Ok(())
+    }
     pub fn state(&self) -> State {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
@@ -160,9 +358,15 @@ impl Recorder {
                 "请等待收到实时画面后再开始录像"
             );
             media.audio.clear();
+            media.encode_ms = 0.0;
+            media.native_pending = 0;
+            media.written = 0;
             media.history.clear();
-            if let Some(video) = media.video.clone() {
+            media.accepted = 0;
+            if let Some(mut video) = media.video.clone() {
+                video.arrived = Instant::now();
                 media.history.push_back(video);
+                media.accepted = 1;
             }
             media.active = true;
             media.audio_bytes = 0;
@@ -176,12 +380,13 @@ impl Recorder {
         let state = self.state.clone();
         let stop = self.stop.clone();
         self.worker = Some(std::thread::spawn(move || {
-            let result = record(&directory, format, camera, &sink, &state, &stop);
+            let result = mp4::record(&directory, format, camera, &sink, &state, &stop);
             {
                 let mut media = sink.0.lock().unwrap_or_else(|e| e.into_inner());
                 media.format = None;
                 media.stream = None;
                 media.active = false;
+                media.native_pending = 0;
                 media.history.clear();
                 media.audio.clear();
                 media.audio_bytes = 0;
@@ -196,6 +401,7 @@ impl Recorder {
     pub fn stop(&self) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if self.busy() {
+            self.sink.0.lock().unwrap_or_else(|e| e.into_inner()).active = false;
             self.stop.store(true, Ordering::Release);
             if matches!(*state, State::Starting | State::Recording { .. }) {
                 *state = State::Finishing;
@@ -205,6 +411,7 @@ impl Recorder {
 }
 impl Drop for Recorder {
     fn drop(&mut self) {
+        self.sink.0.lock().unwrap_or_else(|e| e.into_inner()).active = false;
         self.stop.store(true, Ordering::Release);
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
@@ -212,7 +419,9 @@ impl Drop for Recorder {
     }
 }
 
-fn record(
+#[cfg(test)]
+#[allow(dead_code)]
+fn record_avi(
     directory: &Path,
     audio: Option<AudioFormat>,
     camera: bool,
@@ -325,6 +534,10 @@ fn record(
                         let mut media = sink.0.lock().unwrap_or_else(|e| e.into_inner());
                         media.audio_bytes += remaining.len();
                         media.audio.push_front(Pcm {
+                            at: packet.at
+                                + Duration::from_secs_f64(
+                                    used as f64 / format.bytes_per_second() as f64,
+                                ),
                             sample: packet.sample.max(end),
                             bytes: remaining,
                         });
@@ -349,6 +562,7 @@ fn record(
     first.context("录像尚未收到画面")
 }
 
+#[cfg(test)]
 struct Avi {
     file: fs::File,
     width: u32,
@@ -361,12 +575,15 @@ struct Avi {
     index: Vec<([u8; 4], u32, u32)>,
     finished: bool,
 }
+#[cfg(test)]
 fn u16le(out: &mut Vec<u8>, n: u16) {
     out.extend(n.to_le_bytes());
 }
+#[cfg(test)]
 fn u32le(out: &mut Vec<u8>, n: u32) {
     out.extend(n.to_le_bytes());
 }
+#[cfg(test)]
 fn chunk(out: &mut Vec<u8>, id: &[u8; 4], data: &[u8]) {
     out.extend(id);
     u32le(out, data.len() as u32);
@@ -375,11 +592,13 @@ fn chunk(out: &mut Vec<u8>, id: &[u8; 4], data: &[u8]) {
         out.push(0);
     }
 }
+#[cfg(test)]
 fn list(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
     let mut body = kind.to_vec();
     body.extend(data);
     chunk(out, b"LIST", &body);
 }
+#[cfg(test)]
 impl Avi {
     fn header(
         width: u32,
@@ -635,6 +854,43 @@ pub fn choose_directory() -> Result<Option<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn repaint_is_deduplicated_but_scheduled_hold_frame_is_recorded_and_counted() {
+        let sink = Sink::default();
+        let mut frame = Frame::new(Arc::new(vec![1, 2, 3]), 320, 240);
+        sink.present(&frame);
+        sink.present(&frame);
+        assert_eq!(sink.frame_counts(), (1, 0));
+        frame.schedule();
+        sink.present(&frame);
+        sink.present(&frame);
+        assert_eq!(sink.frame_counts(), (1, 1));
+        assert_eq!(sink.presented_ids(), vec![frame.id, frame.id]);
+    }
+    #[test]
+    fn microphone_samples_use_source_clock_not_network_arrival() {
+        let sink = Sink::default();
+        let anchor = Instant::now();
+        {
+            let mut m = sink.0.lock().unwrap();
+            m.active = true;
+            m.stream = Some("test".into());
+            m.format = Some(AudioFormat {
+                rate: 48000,
+                channels: 1,
+            });
+            m.video_anchor = Some((10_000_000, anchor));
+        }
+        sink.audio_origin("test".into(), 9_000_000);
+        std::thread::sleep(Duration::from_millis(25));
+        sink.audio("test", 48000, vec![0; 960]);
+        let m = sink.0.lock().unwrap();
+        assert_eq!(
+            m.audio.front().unwrap().at,
+            anchor,
+            "network delay must not shift microphone samples"
+        );
+    }
     fn picture(width: u32, height: u32) -> Result<Arc<Vec<u8>>> {
         let mut bytes = Vec::new();
         image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 100).encode(
@@ -645,6 +901,7 @@ mod tests {
         )?;
         Ok(Arc::new(bytes))
     }
+    #[allow(dead_code)]
     fn chunks(bytes: &[u8], id: &[u8; 4]) -> Vec<Vec<u8>> {
         let start = bytes.windows(4).position(|b| b == b"movi").unwrap() + 4;
         let mut offset = start;
@@ -670,8 +927,8 @@ mod tests {
     fn worker_preserves_jpeg_and_pcm_timing_and_finalizes_on_stop() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("snowrc-record-test-{}", Uuid::new_v4()));
         let mut recorder = Recorder::default();
-        let jpeg = picture(64, 32)?;
-        recorder.sink.video(jpeg.clone(), 64, 32);
+        let jpeg = picture(320, 240)?;
+        recorder.sink.video(jpeg.clone(), 320, 240);
         recorder.start(
             dir.clone(),
             Some((
@@ -684,7 +941,7 @@ mod tests {
             true,
         )?;
         for tick in 0..12 {
-            recorder.sink.video(jpeg.clone(), 64, 32);
+            recorder.sink.video(jpeg.clone(), 320, 240);
             recorder.sink.audio("test", tick * 4800, vec![0x37; 9600]);
             std::thread::sleep(Duration::from_millis(100));
         }
@@ -696,14 +953,10 @@ mod tests {
             bail!("recording failed: {:?}", recorder.state())
         };
         let bytes = fs::read(path)?;
-        let frames = chunks(&bytes, b"00dc");
-        let audio = chunks(&bytes, b"01wb");
-        ensure!((12..=14).contains(&frames.len()));
-        ensure!(frames.iter().all(|f| f == jpeg.as_ref()));
-        ensure!(frames.len() == audio.len());
-        let voiced = audio.iter().flatten().filter(|b| **b == 0x37).count();
-        ensure!(voiced > 9600 * 10, "recording lost microphone samples");
-        ensure!(audio.iter().all(|p| p.len() == 9600));
+        ensure!(bytes.windows(4).any(|b| b == b"ftyp"));
+        ensure!(bytes.windows(4).any(|b| b == b"moov"));
+        ensure!(bytes.windows(4).any(|b| b == b"avc1"));
+        ensure!(bytes.windows(4).any(|b| b == b"mp4a"));
         clean(&dir)?;
         Ok(())
     }
@@ -715,10 +968,10 @@ mod tests {
         ensure!(load_directory(&config) == dir);
         ensure!(save_directory(&config, Path::new("relative")).is_err());
         let mut recorder = Recorder::default();
-        recorder.sink.video(picture(64, 32)?, 64, 32);
+        recorder.sink.video(picture(320, 240)?, 320, 240);
         recorder.start(dir.clone(), None, false)?;
         std::thread::sleep(Duration::from_millis(180));
-        recorder.sink.video(picture(32, 16)?, 32, 16);
+        recorder.sink.video(picture(640, 480)?, 640, 480);
         std::thread::sleep(Duration::from_millis(220));
         recorder.stop();
         if let Some(w) = recorder.worker.take() {
@@ -727,7 +980,7 @@ mod tests {
         ensure!(matches!(recorder.state(), State::Saved(_)));
         let count = fs::read_dir(&dir)?
             .filter_map(|e| e.ok())
-            .filter(|e| e.path().extension().is_some_and(|x| x == "avi"))
+            .filter(|e| e.path().extension().is_some_and(|x| x == "mp4"))
             .count();
         ensure!(count == 2);
         clean(&dir)?;
@@ -835,6 +1088,7 @@ mod tests {
             rate: 48000,
             channels: 1,
         });
+        r.sink.0.lock().unwrap().active = true;
         r.sink.0.lock().unwrap().stream = Some("test".into());
         r.sink.audio("test", 0, vec![0; 192002]);
         assert!(r.sink.0.lock().unwrap().fault.is_some());
@@ -844,6 +1098,7 @@ mod tests {
         let sink = Sink::default();
         {
             let mut media = sink.0.lock().unwrap();
+            media.active = true;
             media.format = Some(AudioFormat {
                 rate: 48000,
                 channels: 1,

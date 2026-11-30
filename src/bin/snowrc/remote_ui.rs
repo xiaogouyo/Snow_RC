@@ -93,7 +93,12 @@ impl Viewer {
         }
         let policy = *self.network.borrow();
         let fps = self.network_frames.fps();
-        let target = self.network_frames.target(policy.fps(self.camera));
+        let (encode_ms, queue, written, display_fps, source) = self.recorder.sink.metrics();
+        let (fresh, repeated) = self.recorder.sink.frame_counts();
+        let target = self
+            .network_frames
+            .target(policy.fps(self.camera))
+            .min(self.feedback.borrow().fps);
         let supported = *self.network_supported.borrow();
         egui::TopBottomPanel::bottom(egui::Id::new(("session_network_status", self.camera)))
             .show_separator_line(false)
@@ -105,10 +110,13 @@ impl Viewer {
             .show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.small(format!(
-                        "{} · 实际 {:.1} FPS / 设备适配目标 {target:.2} FPS",
+                        "{} · 接收 {:.1} FPS / 协商目标 {target:.2} FPS",
                         policy.label(),
                         fps
                     ));
+                    ui.small(format!("显示 {display_fps:.1} FPS · 编码 {encode_ms:.1} ms · 待写 {queue} 帧 · 已提交编码 {written} 帧"));
+                    ui.small(format!("窗口新帧 {fresh} · 保持/重复帧 {repeated}"));
+                    if source.is_none(){ui.colored_label(MUTED,"旧端未提供源时钟，使用本地显示时间轴");}
                     if !supported {
                         ui.colored_label(MUTED, "等待对方确认网络设置；旧客户端需升级。");
                     } else if self.started.elapsed() > Duration::from_secs(4) && fps < target * 0.8

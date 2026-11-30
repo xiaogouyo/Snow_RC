@@ -12,11 +12,16 @@ use std::sync::{
 
 pub enum Packet {
     Ready(AudioFormat),
-    Samples(Vec<u8>),
+    Samples { bytes: Vec<u8>, source_us: u64 },
+}
+struct CapturedAudio {
+    bytes: Vec<u8>,
+    pts: i64,
+    callback_us: u64,
 }
 #[implement(IMFSourceReaderCallback)]
 struct Callback {
-    tx: sync::SyncSender<Result<Option<Vec<u8>>, String>>,
+    tx: sync::SyncSender<Result<Option<CapturedAudio>, String>>,
 }
 impl IMFSourceReaderCallback_Impl for Callback_Impl {
     fn OnReadSample(
@@ -24,10 +29,10 @@ impl IMFSourceReaderCallback_Impl for Callback_Impl {
         status: HRESULT,
         _stream: u32,
         flags: u32,
-        _timestamp: i64,
+        timestamp: i64,
         sample: Ref<IMFSample>,
     ) -> ::windows::core::Result<()> {
-        let result = (|| -> Result<Option<Vec<u8>>> {
+        let result = (|| -> Result<Option<CapturedAudio>> {
             status
                 .ok()
                 .context("麦克风读取失败，请检查权限或设备占用")?;
@@ -55,7 +60,13 @@ impl IMFSourceReaderCallback_Impl for Callback_Impl {
             unsafe {
                 let _ = buffer.Unlock();
             }
-            bytes.map(Some)
+            bytes.map(|bytes| {
+                Some(CapturedAudio {
+                    bytes,
+                    pts: timestamp,
+                    callback_us: crate::media_clock::source_us(),
+                })
+            })
         })()
         .map_err(|e| format!("{e:#}"));
         let _ = self.tx.try_send(result);
@@ -71,7 +82,7 @@ impl IMFSourceReaderCallback_Impl for Callback_Impl {
 struct Source {
     reader: IMFSourceReader,
     source: IMFMediaSource,
-    rx: sync::Receiver<Result<Option<Vec<u8>>, String>>,
+    rx: sync::Receiver<Result<Option<CapturedAudio>, String>>,
     format: AudioFormat,
 }
 impl Drop for Source {
@@ -154,7 +165,7 @@ impl Source {
             opened
         }
     }
-    fn read(&self, stop: &AtomicBool) -> Result<Option<Vec<u8>>> {
+    fn read(&self, stop: &AtomicBool) -> Result<Option<CapturedAudio>> {
         unsafe {
             self.reader.ReadSample(
                 MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32,
@@ -172,7 +183,13 @@ impl Source {
             }
             match self.rx.recv_timeout(Duration::from_millis(50)) {
                 Ok(Ok(Some(bytes))) => return Ok(Some(bytes)),
-                Ok(Ok(None)) => return Ok(Some(Vec::new())),
+                Ok(Ok(None)) => {
+                    return Ok(Some(CapturedAudio {
+                        bytes: Vec::new(),
+                        pts: 0,
+                        callback_us: crate::media_clock::source_us(),
+                    }));
+                }
                 Ok(Err(e)) => bail!("{e}"),
                 Err(sync::RecvTimeoutError::Disconnected) => bail!("麦克风读取已关闭"),
                 Err(sync::RecvTimeoutError::Timeout) => {
@@ -197,7 +214,13 @@ impl Capture {
                 channels: 1,
             })));
             while !stopped.load(Ordering::Acquire) {
-                if tx.try_send(Ok(Packet::Samples(vec![0x37; 960]))).is_err() {
+                if tx
+                    .try_send(Ok(Packet::Samples {
+                        bytes: vec![0x37; 960],
+                        source_us: crate::media_clock::source_us().saturating_sub(10_000),
+                    }))
+                    .is_err()
+                {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(10));
@@ -217,10 +240,24 @@ impl Capture {
                     let source = Source::open()?;
                     tx.try_send(Ok(Packet::Ready(source.format)))
                         .map_err(|_| anyhow!("麦克风通道已关闭"))?;
+                    let mut anchor: Option<(i64, u64)> = None;
                     while !stopped.load(Ordering::Acquire) {
-                        let Some(bytes) = source.read(&stopped)? else {
+                        let Some(captured) = source.read(&stopped)? else {
                             break;
                         };
+                        let bytes = captured.bytes;
+                        if bytes.is_empty() {
+                            continue;
+                        }
+                        let duration = bytes.len() as u64 * 1_000_000
+                            / source.format.bytes_per_second() as u64;
+                        let (first_pts, first_clock) = *anchor.get_or_insert((
+                            captured.pts,
+                            captured.callback_us.saturating_sub(duration),
+                        ));
+                        ensure!(captured.pts >= first_pts, "麦克风源时间戳倒退");
+                        let source_us =
+                            first_clock.saturating_add((captured.pts - first_pts) as u64 / 10);
                         if bytes.is_empty() {
                             continue;
                         }
@@ -230,7 +267,7 @@ impl Capture {
                                 .is_multiple_of(source.format.channels as usize * 2),
                             "麦克风 PCM 对齐异常"
                         );
-                        tx.try_send(Ok(Packet::Samples(bytes)))
+                        tx.try_send(Ok(Packet::Samples { bytes, source_us }))
                             .map_err(|_| anyhow!("麦克风音频队列拥堵，已停止采集"))?;
                     }
                     Ok(())

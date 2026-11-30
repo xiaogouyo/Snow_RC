@@ -56,6 +56,7 @@ impl HostAudio {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Message {
+    Clock { id: String, source_us: u64 },
     Hello,
     Supported,
     Start { id: String },
@@ -96,6 +97,7 @@ pub(super) async fn view(
         if let Some(id) = desired {
             if packet.is_string && packet.data.len() <= 1024 {
                 match serde_json::from_slice::<Message>(&packet.data) {
+                    Ok(Message::Clock{id:reply,source_us}) if reply==id => {audio_sink.audio_origin(reply,source_us);}
                     Ok(Message::Granted { id: reply, format }) if reply == id && format.valid() => {
                         received_state.send_replace(AudioState::Ready { id:reply,format });
                     }
@@ -241,6 +243,7 @@ async fn share_inner(
     let mut id: Option<String> = None;
     let mut pending = None;
     let mut sample = 0u64;
+    let mut last_clock = 0u64;
     let mut format = None;
     let mut last_request = None;
     let mut check = tokio::time::interval(Duration::from_millis(50));
@@ -270,8 +273,13 @@ async fn share_inner(
                 let Some(current)=id.clone() else{continue};
                 match packet {
                     Some(Ok(crate::microphone::Packet::Ready(actual)))=>{format=Some(actual);if let Some(network)=&network{network.audio(actual.rate as usize*actual.channels as usize*2);}send(&channel,Message::Granted{id:current.clone(),format:actual}).await?;io.state.send_replace(HostState::Active(current));},
-                    Some(Ok(crate::microphone::Packet::Samples(bytes)))=>{
+                    Some(Ok(crate::microphone::Packet::Samples {bytes,source_us}))=>{
                         let f=format.context("麦克风格式未就绪")?;
+                        if sample==0 || source_us.saturating_sub(last_clock)>1_000_000 {
+                            let origin=source_us.saturating_sub(sample*1_000_000/u64::from(f.rate));
+                            send(&channel,Message::Clock{id:current.clone(),source_us:origin}).await?;
+                            last_clock=source_us;
+                        }
                         if channel.buffered_amount().await>f.rate as usize*f.channels as usize*4 {capture=None;id=None;io.state.send_replace(HostState::Failed("麦克风传输拥堵，采集已停止".into()));send(&channel,Message::Denied{id:current,message:"麦克风传输拥堵，有声录像已停止".into()}).await?;continue;}
                         let uuid=Uuid::parse_str(&current)?;let align=f.channels as usize*2;
                         for piece in bytes.chunks(16*1024/align*align){let mut packet=uuid.as_bytes().to_vec();packet.extend(sample.to_le_bytes());packet.extend(piece);channel.send(&packet.into()).await?;sample+= (piece.len()/align) as u64;}

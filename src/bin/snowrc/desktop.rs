@@ -1384,6 +1384,19 @@ impl Desktop {
     }
 }
 
+impl Drop for Desktop {
+    fn drop(&mut self) {
+        // Signal both recorders before either worker is joined during field drop.
+        // Otherwise the second stream can time out while the first drains.
+        if let Some(viewer) = &mut self.viewer {
+            viewer.prepare_shutdown();
+        }
+        if let Some(camera) = &mut self.camera_viewer {
+            camera.prepare_shutdown();
+        }
+    }
+}
+
 impl eframe::App for Desktop {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         if let Some(result) = Self::collect(&self.runtime, &mut self.startup_change) {

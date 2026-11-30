@@ -1,7 +1,4 @@
-#![cfg_attr(
-    all(windows, feature = "desktop", not(debug_assertions)),
-    windows_subsystem = "windows"
-)]
+#![cfg_attr(all(windows, feature = "desktop"), windows_subsystem = "windows")]
 
 use std::{
     fs::{self, OpenOptions},
@@ -42,6 +39,9 @@ mod desktop;
 #[cfg(all(windows, feature = "desktop"))]
 #[path = "snowrc/camera.rs"]
 mod camera;
+#[cfg(all(windows, feature = "desktop"))]
+#[path = "snowrc/media_clock.rs"]
+mod media_clock;
 #[cfg(all(windows, feature = "desktop"))]
 #[path = "snowrc/microphone.rs"]
 mod microphone;

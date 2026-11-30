@@ -61,9 +61,11 @@ pub enum Access {
     Camera,
 }
 
+#[derive(Clone)]
 struct Picture {
-    image: egui::ColorImage,
+    image: Arc<egui::ColorImage>,
     control: bool,
+    recording: Option<crate::recording::Frame>,
 }
 
 #[derive(Default)]
@@ -134,12 +136,26 @@ fn decode_mode(bytes: impl AsRef<[u8]>, control: bool, camera: bool) -> Result<P
     );
     let image = reader().decode()?.into_rgb8();
     Ok(Picture {
-        image: egui::ColorImage::from_rgb([width as usize, height as usize], image.as_raw()),
+        recording: None,
+        image: Arc::new(egui::ColorImage::from_rgb(
+            [width as usize, height as usize],
+            image.as_raw(),
+        )),
         control: control && !camera,
     })
 }
 
 pub struct Viewer {
+    presentation_queue: std::collections::VecDeque<Picture>,
+    #[cfg(test)]
+    paint_commits: Vec<crate::recording::Frame>,
+    pacer: crate::media_clock::Pacer,
+    feedback: watch::Sender<crate::network::Feedback>,
+    feedback_next: Instant,
+    feedback_good: u8,
+    feedback_desired: f64,
+    feedback_hold: Instant,
+    display_hz: f64,
     network: watch::Sender<crate::network::Policy>,
     network_supported: watch::Receiver<bool>,
     network_frames: Arc<crate::network::Frames>,
@@ -158,6 +174,7 @@ pub struct Viewer {
     input: mpsc::Sender<Event>,
     move_input: watch::Sender<Option<Event>>,
     texture: Option<egui::TextureHandle>,
+    pending_presentation: Option<crate::recording::Frame>,
     control: bool,
     focused: bool,
     dragging: bool,
@@ -173,6 +190,7 @@ pub struct Viewer {
 }
 
 pub struct ViewerIo {
+    feedback: watch::Receiver<crate::network::Feedback>,
     network: watch::Receiver<crate::network::Policy>,
     network_supported: watch::Sender<bool>,
     network_frames: Arc<crate::network::Frames>,
@@ -197,8 +215,12 @@ impl Drop for Viewer {
 }
 
 impl Viewer {
+    pub fn prepare_shutdown(&mut self) {
+        self.stop_recording();
+    }
     pub fn new(stop: watch::Sender<bool>) -> (Self, ViewerIo) {
         let (network, network_rx) = watch::channel(crate::network::Policy::default());
+        let (feedback, feedback_rx) = watch::channel(crate::network::Feedback::default());
         let (supported, supported_rx) = watch::channel(false);
         let network_frames = Arc::new(crate::network::Frames::default());
         let recorder = crate::recording::Recorder::default();
@@ -213,6 +235,16 @@ impl Viewer {
         let (status, _) = watch::channel(ConnectionStatus::phase(ConnectionStage::Requesting));
         (
             Self {
+                presentation_queue: std::collections::VecDeque::new(),
+                #[cfg(test)]
+                paint_commits: Vec::new(),
+                pacer: crate::media_clock::Pacer::new(),
+                feedback,
+                feedback_next: Instant::now(),
+                feedback_good: 0,
+                feedback_desired: 0.0,
+                feedback_hold: Instant::now() + Duration::from_secs(4),
+                display_hz: 60.0,
                 network,
                 network_supported: supported_rx,
                 network_frames: network_frames.clone(),
@@ -231,6 +263,7 @@ impl Viewer {
                 input,
                 move_input: moves,
                 texture: None,
+                pending_presentation: None,
                 control: false,
                 focused: false,
                 dragging: false,
@@ -245,6 +278,7 @@ impl Viewer {
                 keyboard: true,
             },
             ViewerIo {
+                feedback: feedback_rx,
                 network: network_rx,
                 network_supported: supported,
                 network_frames,
@@ -426,9 +460,106 @@ impl Viewer {
     }
 
     pub fn show(&mut self, ui: &mut egui::Ui) {
-        if self.frames.has_changed().unwrap_or(false) {
-            let latest = self.frames.borrow_and_update();
-            if let Some(frame) = latest.as_ref() {
+        if Instant::now() >= self.feedback_next {
+            self.feedback_next = Instant::now() + Duration::from_secs(1);
+            self.display_hz = crate::media_clock::monitor_hz();
+            let policy = *self.network.borrow();
+            let requested = self
+                .network_frames
+                .target(policy.fps(self.camera))
+                .min(self.display_hz);
+            let (ms, queue, _, display_fps, _) = self.recorder.sink.metrics();
+            let mut feedback = *self.feedback.borrow();
+            if !self.recorder.busy() {
+                feedback.max_width = 1920;
+            }
+            if (self.feedback_desired - requested).abs() > 0.01 {
+                self.feedback_desired = requested;
+                feedback.fps = requested;
+                self.feedback_hold = Instant::now() + Duration::from_secs(4);
+            }
+            let received = self.network_frames.fps();
+            let rendering_slow = Instant::now() > self.feedback_hold
+                && display_fps > 0.0
+                && received > 0.0
+                && display_fps.min(received) < feedback.fps * 0.8;
+            let stressed = queue > 4 || ms * feedback.fps > 800.0 || rendering_slow;
+            if stressed {
+                self.feedback_good = 0;
+                self.feedback_hold = Instant::now() + Duration::from_secs(3);
+                if !self.camera && policy.adaptive_desktop && feedback.max_width > 640 {
+                    feedback.max_width = match feedback
+                        .max_width
+                        .min(self.texture.as_ref().map_or(1920, |t| t.size()[0] as u32))
+                    {
+                        1920 => 1600,
+                        1600 => 1280,
+                        1280 => 960,
+                        _ => 640,
+                    };
+                } else {
+                    feedback.fps = (if ms > 0.0 {
+                        800.0 / ms
+                    } else {
+                        feedback.fps * 0.8
+                    })
+                    .min(feedback.fps * 0.8)
+                    .clamp(1.0, 120.0);
+                    if rendering_slow {
+                        feedback.fps = feedback.fps.min(display_fps.min(received) * 0.95).max(1.0);
+                    }
+                }
+            } else {
+                self.feedback_good = self.feedback_good.saturating_add(1);
+                if self.feedback_good >= 10 {
+                    self.feedback_good = 0;
+                    feedback.fps = (feedback.fps * 1.1).min(120.0);
+                    if feedback.fps >= requested && feedback.max_width < 1920 {
+                        feedback.max_width = match feedback
+                            .max_width
+                            .min(self.texture.as_ref().map_or(1920, |t| t.size()[0] as u32))
+                        {
+                            640 => 960,
+                            960 => 1280,
+                            1280 => 1600,
+                            _ => 1920,
+                        };
+                    }
+                }
+            }
+            feedback.fps = feedback.fps.min(requested).max(1.0);
+            self.feedback.send_replace(feedback);
+        }
+        let rate = self.feedback.borrow().fps;
+        if self.frames.has_changed().unwrap_or(false)
+            && let Some(frame) = self.frames.borrow_and_update().as_ref()
+        {
+            self.presentation_queue.push_back(frame.clone());
+            while self.presentation_queue.len() > 3 {
+                self.presentation_queue.pop_front();
+            }
+            while self.presentation_queue.len() > 1
+                && self
+                    .presentation_queue
+                    .iter()
+                    .map(|f| f.image.pixels.len() * 4)
+                    .sum::<usize>()
+                    > 64 * 1024 * 1024
+            {
+                self.presentation_queue.pop_back();
+            }
+        }
+        let due = self.pacer.due(Instant::now(), rate);
+        if due {
+            let mut selected = None;
+            while let Some(front) = self.presentation_queue.front() {
+                let pts = front.recording.as_ref().and_then(|f| f.source_us);
+                if !self.pacer.source_ready(pts, Instant::now()) {
+                    break;
+                }
+                selected = self.presentation_queue.pop_front();
+            }
+            if let Some(frame) = selected {
                 let limit = ui.input(|i| i.max_texture_side);
                 if self.camera && frame.image.size.iter().any(|side| *side > limit) {
                     self.status.send_replace(ConnectionStatus::failure(
@@ -440,19 +571,26 @@ impl Viewer {
                     return;
                 }
                 self.control = frame.control;
+                self.pending_presentation = frame.recording.clone();
                 self.last_frame = Instant::now();
                 match &mut self.texture {
-                    Some(texture) => texture.set(frame.image.clone(), egui::TextureOptions::LINEAR),
+                    Some(texture) => {
+                        texture.set(frame.image.as_ref().clone(), egui::TextureOptions::LINEAR)
+                    }
                     None => {
                         self.texture = Some(ui.ctx().load_texture(
                             "remote_screen",
-                            frame.image.clone(),
+                            frame.image.as_ref().clone(),
                             egui::TextureOptions::LINEAR,
                         ))
                     }
                 }
             }
         }
+        if due && let Some(frame) = &mut self.pending_presentation {
+            frame.schedule();
+        }
+        ui.ctx().request_repaint_after(self.pacer.delay());
         let status = self.status.borrow().clone();
         let stalled = self.texture.is_some() && self.last_frame.elapsed() > self.stale_after();
         if self.texture.is_none()
@@ -578,6 +716,22 @@ impl Viewer {
                 )
             })
             .inner;
+        if ui.is_rect_visible(response.rect)
+            && let Some(mut frame) = self.pending_presentation.clone()
+        {
+            frame.rate = self.feedback.borrow().fps;
+            #[cfg(test)]
+            self.paint_commits.push(frame.clone());
+            let sink = self.recorder.sink.clone();
+            ui.painter().add(egui::PaintCallback {
+                rect: response.rect,
+                callback: Arc::new(eframe::egui_glow::CallbackFn::new(move |_, _| {
+                    // Runs after the preceding remote image has been processed
+                    // by the real GL renderer, not during UI layout/sizing.
+                    sink.present(&frame);
+                })),
+            });
+        }
         let can_control = !self.camera
             && self.control
             && self.keyboard
@@ -799,7 +953,7 @@ pub async fn view(
     let qos_supported = io.network_supported.clone();
     let network_frames = io.network_frames.clone();
     let weak = Arc::downgrade(&video);
-    let recording = io.recording.clone();
+
     video.on_message(Box::new(move |message| {
         let assembly = assembly.clone();
         let frames = io.frames.clone();
@@ -807,7 +961,7 @@ pub async fn view(
         let capabilities = io.capabilities.clone();
         let status = frame_status.clone();
         let clock = picture_clock.clone();
-        let recording = recording.clone();
+
         let qos_supported = qos_supported.clone();
         let network_frames = network_frames.clone();
         Box::pin(async move {
@@ -827,11 +981,15 @@ pub async fn view(
             if let Some((jpeg, control)) = packet {
                 let jpeg = Arc::new(jpeg);
                 let encoded = jpeg.clone();
-                if let Ok(Ok(frame)) =
+                if let Ok(Ok(mut frame)) =
                     tokio::task::spawn_blocking(move || decode(encoded.as_slice(), control)).await
                 {
                     network_frames.received();
-                    recording.video(jpeg, frame.image.size[0] as u32, frame.image.size[1] as u32);
+                    frame.recording = Some(crate::recording::Frame::new(
+                        jpeg,
+                        frame.image.size[0] as u32,
+                        frame.image.size[1] as u32,
+                    ));
                     frames.send_replace(Some(frame));
                     *clock.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
                     if !matches!(
@@ -883,6 +1041,7 @@ pub async fn view(
                     },
                     event = io.input.recv() => event,
                     _ = interval.tick() => {
+                        let feedback=*io.feedback.borrow();crate::network::send_feedback(&video,false,feedback).await?;
                         if !*io.network_supported.borrow() && queried.elapsed()>Duration::from_secs(2){crate::network::query(&video).await?;let policy=*io.network.borrow();crate::network::send_policy(&video,policy).await?;queried=Instant::now();}
                         ensure!(last_picture.lock().unwrap_or_else(|e|e.into_inner()).elapsed()<Duration::from_secs(20),"画面接收超时");
                         if control.buffered_amount().await > 2048 || !io.move_input.has_changed().unwrap_or(false) { continue; }
@@ -987,7 +1146,10 @@ pub async fn share(
                     if pending.front().is_some_and(|t|t.elapsed()>Duration::from_secs(5)){bail!("屏幕画面确认超时");}
                     let policy=network.policy();
                     let requested=*display_settings.borrow_and_update();
-                    let settings=governor.settings(requested,policy);
+                    let mut encode_policy=policy;encode_policy.smart_fps=false;encode_policy.desktop_fps=network.fps(false).ceil().clamp(1.0,120.0) as u8;
+                    let mut settings=governor.settings(requested,encode_policy);
+                    if policy.adaptive_desktop { let cap=network.feedback(false).max_width;if settings.width>cap {settings.width=cap;settings.height=cap*9/16;} }
+                    let source_us=crate::media_clock::source_us();
                     let frame = match tokio::task::spawn_blocking(move||windows::jpeg_with(settings)).await? {
                         Ok(frame) => { desktop_unavailable=None; frame },
                         Err(error) if windows::system_mode() => {
@@ -998,8 +1160,9 @@ pub async fn share(
                         },
                         Err(error) => return Err(error),
                     };
+                    let frame=crate::media_clock::stamp_at(frame,source_us);
                     network.frame(false,frame.len());
-                    governor.observe(requested,frame.len(),cycle.elapsed(),network.desktop_budget(),policy);
+                    governor.observe(requested,frame.len(),cycle.elapsed(),network.desktop_budget(),encode_policy);
                     ensure!(frame.len() <= MAX_JPEG, "屏幕画面超过传输上限");
                     pending.push_back(Instant::now());
                     let count = frame.len().div_ceil(CHUNK);
@@ -1010,7 +1173,7 @@ pub async fn share(
                         network.pace(false,packet.len(),&video).await?;
                         video.send(&packet.into()).await?;
                     }
-                    clock.wait(policy.fps(false)).await;
+                    clock.wait_rate(network.fps(false)).await;
                 }
             };
             tokio::select! {
@@ -1044,8 +1207,27 @@ pub fn run_window_qa() -> Result<()> {
         started: Instant,
         duration: Duration,
         observed: Arc<AtomicBool>,
+        record_directory: Option<PathBuf>,
+        recording_started: bool,
+        exit_error: Arc<std::sync::Mutex<Option<String>>>,
     }
     impl eframe::App for Preview {
+        fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+            if self.record_directory.is_some() {
+                self.viewer.prepare_shutdown();
+                if let Some(camera) = &mut self.camera {
+                    camera.prepare_shutdown();
+                }
+                let desktop = self.viewer.recorder.finish_qa();
+                let camera = self
+                    .camera
+                    .as_mut()
+                    .map_or(Ok(()), |c| c.recorder.finish_qa());
+                if let Err(error) = desktop.and(camera) {
+                    *self.exit_error.lock().unwrap() = Some(format!("{error:#}"));
+                }
+            }
+        }
         fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
             egui::CentralPanel::default().show(ctx, |ui| {
                 ui.label("SnowRC 独立窗口测试：主窗口保留");
@@ -1056,6 +1238,26 @@ pub fn run_window_qa() -> Result<()> {
             if let Some(camera) = &mut self.camera {
                 camera.last_frame = Instant::now();
                 camera.show_window(ctx);
+            }
+            if !self.recording_started
+                && self.viewer.recorder.sink.has_presented()
+                && self
+                    .camera
+                    .as_ref()
+                    .is_none_or(|v| v.recorder.sink.has_presented())
+                && let Some(directory) = &self.record_directory
+            {
+                self.viewer
+                    .recorder
+                    .start(directory.clone(), None, self.viewer.camera)
+                    .expect("合成桌面录像启动失败");
+                if let Some(camera) = &mut self.camera {
+                    camera
+                        .recorder
+                        .start(directory.clone(), None, true)
+                        .expect("合成摄像头录像启动失败");
+                }
+                self.recording_started = true;
             }
             ctx.input(|i| {
                 if i.raw.viewports.len() >= if self.camera.is_some() { 3 } else { 2 } {
@@ -1071,8 +1273,17 @@ pub fn run_window_qa() -> Result<()> {
     let pixels: Vec<u8> = (0..540)
         .flat_map(|y| (0..960).flat_map(move |x| [30 + (x / 8) as u8, 80 + (y / 6) as u8, 180]))
         .collect();
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new(&mut jpeg).encode(
+        &pixels,
+        960,
+        540,
+        image::ExtendedColorType::Rgb8,
+    )?;
+    let encoded = Arc::new(jpeg);
     let frame = Picture {
-        image: egui::ColorImage::from_rgb([960, 540], &pixels),
+        recording: Some(crate::recording::Frame::new(encoded.clone(), 960, 540)),
+        image: Arc::new(egui::ColorImage::from_rgb([960, 540], &pixels)),
         control: false,
     };
     let (stop, _) = watch::channel(false);
@@ -1082,20 +1293,24 @@ pub fn run_window_qa() -> Result<()> {
         Viewer::new(stop)
     };
     viewer.set_title("DESKTOP · 界面验收".into());
+    let rendered = viewer.recorder.sink.clone();
     viewer
         .status
         .send_replace(ConnectionStatus::phase(ConnectionStage::Connected));
     io.capabilities.send_replace(true);
     io.frames.send_replace(Some(frame));
+    let mut camera_frames = None;
     let camera = if std::env::var("SNOWRC_WINDOW_QA_BOTH").as_deref() == Ok("1") {
         let (stop, _) = watch::channel(false);
         let (mut camera, io) = Viewer::new_camera(stop);
+        camera_frames = Some(io.frames.clone());
         camera.set_title("CAMERA · 并行窗口验收".into());
         camera
             .status
             .send_replace(ConnectionStatus::phase(ConnectionStage::Connected));
         io.frames.send_replace(Some(Picture {
-            image: egui::ColorImage::from_rgb([960, 540], &pixels),
+            recording: Some(crate::recording::Frame::new(encoded.clone(), 960, 540)),
+            image: Arc::new(egui::ColorImage::from_rgb([960, 540], &pixels)),
             control: false,
         }));
         Some(camera)
@@ -1103,7 +1318,12 @@ pub fn run_window_qa() -> Result<()> {
         None
     };
     let observed = Arc::new(AtomicBool::new(false));
+    let camera_rendered = camera.as_ref().map(|camera| camera.recorder.sink.clone());
     let result = observed.clone();
+    let record_directory = std::env::var_os("SNOWRC_WINDOW_QA_RECORD_DIRECTORY").map(PathBuf::from);
+    let verify_directory = record_directory.clone();
+    let exit_error = Arc::new(std::sync::Mutex::new(None));
+    let exit_result = exit_error.clone();
     eframe::run_native(
         "SnowRC window QA",
         eframe::NativeOptions {
@@ -1124,14 +1344,35 @@ pub fn run_window_qa() -> Result<()> {
                         .clamp(1, 120),
                 ),
                 observed,
+                record_directory,
+                recording_started: false,
+                exit_error,
             }))
         }),
     )
     .map_err(|e| anyhow!("{e}"))?;
+    drop(camera_frames);
+    if let Some(error) = exit_result.lock().unwrap().take() {
+        bail!("{error}");
+    }
     ensure!(
         result.load(Ordering::Relaxed),
         "远程桌面没有创建独立原生窗口"
     );
+    ensure!(rendered.has_presented(), "GL 渲染回调没有提交录像帧");
+    ensure!(
+        camera_rendered
+            .as_ref()
+            .is_none_or(|sink| sink.has_presented()),
+        "摄像头 GL 回调没有提交录像帧"
+    );
+    if let Some(directory) = verify_directory {
+        crate::recording::verify_qa_mp4(
+            directory,
+            rendered.accepted() + camera_rendered.as_ref().map_or(0, |s| s.accepted()),
+            1 + usize::from(camera_rendered.is_some()),
+        )?;
+    }
     Ok(())
 }
 
@@ -1260,7 +1501,11 @@ mod tests {
         let (stop, _receiver) = watch::channel(false);
         let (mut viewer, io) = Viewer::new_camera(stop);
         io.frames.send_replace(Some(Picture {
-            image: egui::ColorImage::from_rgb([2560, 2], &vec![0; 2560 * 2 * 3]),
+            recording: None,
+            image: Arc::new(egui::ColorImage::from_rgb(
+                [2560, 2],
+                &vec![0; 2560 * 2 * 3],
+            )),
             control: false,
         }));
         let _ = context.run(
@@ -1278,6 +1523,115 @@ mod tests {
         );
         assert!(viewer.texture.is_none());
         assert!(viewer.stop_requested());
+    }
+
+    #[test]
+    fn recorder_commits_only_frames_submitted_by_viewer_for_both_stream_types() {
+        for camera in [false, true] {
+            let context = egui::Context::default();
+            crate::desktop::configure_context(&context);
+            let (stop, _) = watch::channel(false);
+            let (mut viewer, io) = if camera {
+                Viewer::new_camera(stop)
+            } else {
+                Viewer::new(stop)
+            };
+            viewer
+                .status
+                .send_replace(ConnectionStatus::phase(ConnectionStage::Connected));
+            let mut expected = Vec::new();
+            for batch in 0..8 {
+                std::thread::sleep(Duration::from_millis(40));
+                // Multiple decoded frames arrive between UI submissions. The
+                // overwritten frame must never leak into the recording branch.
+                let mut selected = 0;
+                for offset in 0..3 {
+                    let width = if batch < 4 { 320 } else { 640 };
+                    let frame =
+                        crate::recording::Frame::new(Arc::new(vec![batch, offset]), width, 240);
+                    selected = frame.id;
+                    io.frames.send_replace(Some(Picture {
+                        recording: Some(frame),
+                        control: false,
+                        image: Arc::new(egui::ColorImage::new(
+                            [width as usize, 240],
+                            egui::Color32::from_rgb(batch, offset, 10),
+                        )),
+                    }));
+                }
+                // Receiving alone is never a recording commit.
+                assert_eq!(viewer.recorder.sink.presented_ids(), expected);
+                // Egui may perform an initial sizing pass before drawing.
+                for _ in 0..2 {
+                    let _ = context.run(
+                        egui::RawInput {
+                            screen_rect: Some(egui::Rect::from_min_size(
+                                egui::Pos2::ZERO,
+                                egui::vec2(900.0, 700.0),
+                            )),
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            egui::CentralPanel::default().show(ctx, |ui| viewer.show(ui));
+                        },
+                    );
+                }
+                // Execute the same commit body that the GL callback invokes;
+                // actual callback execution is covered by native window QA.
+                for frame in viewer.paint_commits.drain(..) {
+                    viewer.recorder.sink.present(&frame);
+                }
+                expected.push(selected);
+                assert_eq!(
+                    viewer.recorder.sink.presented_ids(),
+                    expected,
+                    "redraws must not duplicate frames; overwritten frames must not be recorded"
+                );
+                assert_eq!(
+                    viewer.texture.as_ref().unwrap().size()[0],
+                    if batch < 4 { 320 } else { 640 }
+                );
+            }
+        }
+    }
+    #[test]
+    fn timestamp_buffer_advances_under_continuous_new_arrivals() {
+        let ctx = egui::Context::default();
+        crate::desktop::configure_context(&ctx);
+        let (stop, _) = watch::channel(false);
+        let (mut viewer, io) = Viewer::new(stop);
+        viewer
+            .status
+            .send_replace(ConnectionStatus::phase(ConnectionStage::Connected));
+        let mut ids = Vec::new();
+        for index in 0..6 {
+            if index > 0 {
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            let mut jpeg = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+                .encode(&[100; 48], 4, 4, image::ExtendedColorType::Rgb8)
+                .unwrap();
+            let jpeg = crate::media_clock::stamp_at(jpeg, 1_000_000 + index * 33_333);
+            let frame = crate::recording::Frame::new(Arc::new(jpeg), 4, 4);
+            ids.push(frame.id);
+            io.frames.send_replace(Some(Picture {
+                image: Arc::new(egui::ColorImage::new([4, 4], egui::Color32::WHITE)),
+                control: false,
+                recording: Some(frame),
+            }));
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| viewer.show(ui));
+            });
+            if index >= 2 {
+                assert!(
+                    viewer.texture.is_some(),
+                    "newer early frames must not starve an eligible buffered frame"
+                );
+            }
+            assert!(viewer.presentation_queue.len() <= 3);
+        }
+        assert!(ids.contains(&viewer.pending_presentation.as_ref().unwrap().id));
     }
 
     #[test]

@@ -49,6 +49,7 @@ impl Mode {
 }
 
 pub struct Encoded {
+    pub source_us: u64,
     pub jpeg: Vec<u8>,
     pub mode: Mode,
     pub name: String,
@@ -547,8 +548,10 @@ impl Capture {
                         if stopped.load(Ordering::Acquire) {
                             break;
                         }
+                        let source_us = crate::media_clock::source_us();
                         let jpeg = encode_raw(&raw)?;
                         let encoded = Encoded {
+                            source_us,
                             jpeg,
                             mode: raw.mode,
                             name: source.name.clone(),

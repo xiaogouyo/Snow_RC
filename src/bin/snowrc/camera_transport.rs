@@ -57,7 +57,7 @@ pub(super) async fn view(
     let frames = io.frames;
     let status = io.status.clone();
     let picture_clock = clock.clone();
-    let recording = io.recording;
+
     let qos_supported = io.network_supported.clone();
     let network_frames = io.network_frames.clone();
     video.on_message(Box::new(move |message| {
@@ -67,7 +67,7 @@ pub(super) async fn view(
         let status = status.clone();
         let weak = weak.clone();
         let busy = busy.clone();
-        let recording = recording.clone();
+
         let qos_supported = qos_supported.clone();
         let network_frames = network_frames.clone();
         Box::pin(async move {
@@ -104,13 +104,17 @@ pub(super) async fn view(
                 }
                 let jpeg = Arc::new(jpeg);
                 let encoded = jpeg.clone();
-                if let Ok(Ok(frame)) = tokio::task::spawn_blocking(move || {
+                if let Ok(Ok(mut frame)) = tokio::task::spawn_blocking(move || {
                     decode_mode(encoded.as_slice(), false, true)
                 })
                 .await
                 {
                     network_frames.received();
-                    recording.video(jpeg, frame.image.size[0] as u32, frame.image.size[1] as u32);
+                    frame.recording = Some(crate::recording::Frame::new(
+                        jpeg,
+                        frame.image.size[0] as u32,
+                        frame.image.size[1] as u32,
+                    ));
                     frames.send_replace(Some(frame));
                     *clock.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
                     if !matches!(
@@ -150,6 +154,7 @@ pub(super) async fn view(
             let mut interval=tokio::time::interval(Duration::from_millis(250));
             loop {
                 tokio::select!{_=interval.tick()=>{},changed=io.network.changed()=>{if changed.is_err(){return Ok(());}let policy=*io.network.borrow_and_update();crate::network::send_policy(&video,policy).await?;}}
+                let feedback=*io.feedback.borrow();crate::network::send_feedback(&video,true,feedback).await?;
                 if !*io.network_supported.borrow() && queried.elapsed()>Duration::from_secs(2){crate::network::query(&video).await?;let policy=*io.network.borrow();crate::network::send_policy(&video,policy).await?;queried=Instant::now();}
                 if io.status.borrow().stage==ConnectionStage::Failed{return Ok(());}
                 ensure!(clock.lock().unwrap_or_else(|e|e.into_inner()).elapsed()<Duration::from_secs(60),"摄像头画面接收超时");
@@ -261,8 +266,8 @@ pub async fn share(
             {
                 bail!("摄像头画面确认超时");
             }
-            let policy = network.policy();
-            let frame = timeout(Duration::from_secs(15), capture.frames.recv())
+
+            let mut frame = timeout(Duration::from_secs(15), capture.frames.recv())
                 .await
                 .context("摄像头采集超时")?
                 .context("摄像头采集已结束")?
@@ -283,12 +288,11 @@ pub async fn share(
                 announced = Some(frame.mode);
             }
             pending.push_back(Instant::now());
+            frame.jpeg = crate::media_clock::stamp_at(frame.jpeg, frame.source_us);
             network.frame(true, frame.jpeg.len());
             send_chunks(&video, &frame.jpeg, Some(&network)).await?;
             let native = frame.mode.frame_rate().unwrap_or(30.0);
-            clock
-                .wait_rate(f64::from(policy.fps(true)).min(native))
-                .await;
+            clock.wait_rate(network.fps(true).min(native)).await;
         }
         #[allow(unreachable_code)]
         Ok::<(), anyhow::Error>(())

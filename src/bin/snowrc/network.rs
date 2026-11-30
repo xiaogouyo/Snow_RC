@@ -111,12 +111,45 @@ impl Policy {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Message {
+    #[serde(rename = "snowrc_qos_feedback")]
+    Feedback {
+        camera: bool,
+        fps: f64,
+        max_width: u32,
+    },
     #[serde(rename = "snowrc_qos_query")]
     Query,
     #[serde(rename = "snowrc_qos_supported")]
     Supported,
     #[serde(rename = "snowrc_qos_policy")]
     Policy { policy: Policy },
+}
+#[derive(Clone, Copy, Debug)]
+pub struct Feedback {
+    pub fps: f64,
+    pub max_width: u32,
+}
+impl Default for Feedback {
+    fn default() -> Self {
+        Self {
+            fps: 120.0,
+            max_width: 1920,
+        }
+    }
+}
+pub async fn send_feedback(
+    channel: &RTCDataChannel,
+    camera: bool,
+    feedback: Feedback,
+) -> Result<()> {
+    channel
+        .send_text(serde_json::to_string(&Message::Feedback {
+            camera,
+            fps: feedback.fps,
+            max_width: feedback.max_width,
+        })?)
+        .await?;
+    Ok(())
 }
 pub fn supported(bytes: &[u8]) -> bool {
     bytes.len() <= 128
@@ -140,6 +173,7 @@ pub async fn query(channel: &RTCDataChannel) -> Result<()> {
 }
 
 struct State {
+    feedback: [Option<(Feedback, Instant)>; 2],
     policy: Policy,
     active: [u32; 2],
     demand: [Option<Instant>; 2],
@@ -152,6 +186,7 @@ pub struct Scheduler(Mutex<State>);
 impl Default for Scheduler {
     fn default() -> Self {
         Self(Mutex::new(State {
+            feedback: [None, None],
             policy: Policy::default(),
             active: [0; 2],
             demand: [None; 2],
@@ -163,6 +198,15 @@ impl Default for Scheduler {
     }
 }
 impl Scheduler {
+    pub fn feedback(&self, camera: bool) -> Feedback {
+        let s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        s.feedback[usize::from(camera)]
+            .filter(|(_, at)| at.elapsed() < Duration::from_secs(4))
+            .map_or(Feedback::default(), |(f, _)| f)
+    }
+    pub fn fps(&self, camera: bool) -> f64 {
+        f64::from(self.policy().fps(camera)).min(self.feedback(camera).fps)
+    }
     pub fn policy(&self) -> Policy {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).policy
     }
@@ -300,6 +344,18 @@ impl Scheduler {
             return false;
         }
         match serde_json::from_slice::<Message>(bytes) {
+            Ok(Message::Feedback {
+                camera,
+                fps,
+                max_width,
+            }) if fps.is_finite()
+                && (1.0..=120.0).contains(&fps)
+                && [640, 960, 1280, 1600, 1920].contains(&max_width) =>
+            {
+                self.0.lock().unwrap_or_else(|e| e.into_inner()).feedback[usize::from(camera)] =
+                    Some((Feedback { fps, max_width }, Instant::now()));
+                true
+            }
             Ok(Message::Query) => {
                 let _ = channel
                     .send_text(serde_json::to_string(&Message::Supported).unwrap())
@@ -429,6 +485,7 @@ impl FrameClock {
             precise: false,
         }
     }
+    #[cfg(test)]
     pub async fn wait(&mut self, fps: u8) {
         self.wait_rate(f64::from(fps)).await;
     }
@@ -494,6 +551,45 @@ impl Frames {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn feedback_caps_only_its_stream_and_invalid_or_expired_feedback_cannot_persist()
+    -> Result<()> {
+        let peer = APIBuilder::new()
+            .build()
+            .new_peer_connection(RTCConfiguration::default())
+            .await?;
+        let channel = peer.create_data_channel("feedback-test", None).await?;
+        let scheduler = Scheduler::default();
+        scheduler.set(Policy {
+            foreground_camera: Some(false),
+            ..Policy::default()
+        });
+        assert!(
+            scheduler
+                .handle(
+                    br#"{"type":"snowrc_qos_feedback","camera":false,"fps":29.97,"max_width":640}"#,
+                    &channel
+                )
+                .await
+        );
+        assert_eq!(scheduler.fps(false), 29.97);
+        assert_eq!(scheduler.fps(true), 30.0);
+        assert!(
+            !scheduler
+                .handle(
+                    br#"{"type":"snowrc_qos_feedback","camera":false,"fps":0,"max_width":640}"#,
+                    &channel
+                )
+                .await
+        );
+        assert_eq!(scheduler.fps(false), 29.97);
+        scheduler.0.lock().unwrap().feedback[0].as_mut().unwrap().1 =
+            Instant::now() - Duration::from_secs(5);
+        assert_eq!(scheduler.fps(false), 120.0);
+        assert_eq!(scheduler.feedback(false).max_width, 1920);
+        peer.close().await?;
+        Ok(())
+    }
     #[test]
     fn smart_focus_preserves_both_baselines_and_does_not_let_lost_focus_steal_priority() {
         let base = Policy::default();
