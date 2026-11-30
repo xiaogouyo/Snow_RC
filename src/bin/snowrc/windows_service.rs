@@ -157,20 +157,19 @@ pub(super) fn initialize() -> Result<()> {
     if initialized() {
         return Ok(());
     }
-    if let Err(error) = privileged_setup(true) {
-        let message =
-            wide("首次运行需要管理员授权，以安装 SnowRC 常驻后台服务。授权未完成，初始化已取消。");
-        unsafe {
-            windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW(
-                std::ptr::null_mut(),
-                message.as_ptr(),
-                wide("SnowRC 首次初始化").as_ptr(),
-                0x10,
-            );
+    check_transition(service_state())?;
+    privileged_setup(true)
+}
+
+fn check_transition(state: Option<u32>) -> Result<()> {
+    match state {
+        Some(SERVICE_START_PENDING) => bail!("Windows 正在启动旧版后台服务，请在状态稳定后重试。"),
+        Some(SERVICE_STOP_PENDING) => bail!("Windows 正在停止旧版后台服务，请在状态稳定后重试。"),
+        Some(SERVICE_PAUSE_PENDING | SERVICE_CONTINUE_PENDING) => {
+            bail!("后台服务正在切换状态，请稍后重试。")
         }
-        return Err(error);
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 fn change_boot(sid: &str, enabled: bool) -> Result<()> {
@@ -211,9 +210,7 @@ fn change_boot(sid: &str, enabled: bool) -> Result<()> {
 }
 
 pub(super) fn set_enabled(install: bool) -> Result<()> {
-    if !initialized() {
-        initialize()?;
-    }
+    initialize()?;
     let sid = owner()?;
     unsafe {
         let manager = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
@@ -339,11 +336,14 @@ pub(super) fn worker_executable() -> Result<PathBuf> {
     worker(&owner()?)
 }
 pub(super) fn running() -> bool {
-    let Ok(sid) = owner() else { return false };
+    service_state() == Some(SERVICE_RUNNING)
+}
+fn service_state() -> Option<u32> {
+    let sid = owner().ok()?;
     unsafe {
         let manager = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
         if manager.is_null() {
-            return false;
+            return None;
         }
         let service = OpenServiceW(
             manager,
@@ -351,14 +351,12 @@ pub(super) fn running() -> bool {
             SERVICE_QUERY_STATUS,
         );
         let mut value: SERVICE_STATUS = std::mem::zeroed();
-        let live = !service.is_null()
-            && QueryServiceStatus(service, &mut value) != 0
-            && value.dwCurrentState == SERVICE_RUNNING;
+        let queried = !service.is_null() && QueryServiceStatus(service, &mut value) != 0;
         if !service.is_null() {
             CloseServiceHandle(service);
         }
         CloseServiceHandle(manager);
-        live
+        queried.then_some(value.dwCurrentState)
     }
 }
 pub(super) fn is_worker() -> bool {
@@ -554,18 +552,30 @@ fn privileged_setup(install: bool) -> Result<()> {
         info.lpFile = exe.as_ptr();
         info.lpParameters = args.as_ptr();
         info.nShow = SW_HIDE;
-        ensure!(
-            ShellExecuteExW(&mut info) != 0,
-            "未完成 Windows 管理员授权，后台自启设置未应用"
-        );
+        if ShellExecuteExW(&mut info) == 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() == Some(ERROR_CANCELLED as i32) {
+                bail!("已取消 Windows 管理员授权。")
+            }
+            return Err(error).context("Windows 无法打开后台服务设置程序");
+        }
         let waited = WaitForSingleObject(info.hProcess, 90_000);
+        let wait_error = std::io::Error::last_os_error();
         let mut exit = 1;
         let read = GetExitCodeProcess(info.hProcess, &mut exit);
+        let exit_error = std::io::Error::last_os_error();
         CloseHandle(info.hProcess);
         ensure!(
-            waited == WAIT_OBJECT_0 && read != 0 && exit == 0,
-            "无法配置系统后台服务，请检查管理员权限"
+            waited != WAIT_TIMEOUT,
+            "等待后台服务设置超时，请稍后查看后台状态。"
         );
+        if waited != WAIT_OBJECT_0 {
+            return Err(wait_error).context("无法等待后台服务设置完成");
+        }
+        if read == 0 {
+            return Err(exit_error).context("无法读取后台服务设置结果");
+        }
+        ensure!(exit == 0, "后台服务设置程序未能完成（退出码 {exit}）。");
     }
     ensure!(enabled() == install, "后台服务状态与设置不一致");
     let folder = data_folder()?;
@@ -694,6 +704,21 @@ pub(crate) fn entry() -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn service_migration_waits_for_windows_to_finish_transitions() {
+        for state in [
+            SERVICE_START_PENDING,
+            SERVICE_STOP_PENDING,
+            SERVICE_PAUSE_PENDING,
+            SERVICE_CONTINUE_PENDING,
+        ] {
+            assert!(check_transition(Some(state)).is_err());
+        }
+        for state in [None, Some(SERVICE_STOPPED), Some(SERVICE_RUNNING)] {
+            assert!(check_transition(state).is_ok());
+        }
+    }
+
     #[test]
     fn owner_can_control_service_but_cannot_replace_system_executable() -> Result<()> {
         use windows_sys::Win32::Security::{ACCESS_ALLOWED_ACE, GetAce, GetSecurityDescriptorDacl};

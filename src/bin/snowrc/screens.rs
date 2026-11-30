@@ -1217,7 +1217,8 @@ impl Desktop {
             );
             let mut startup = self.startup_enabled;
             ui.add_enabled_ui(
-                self.startup_change.is_none()
+                self.startup_init.is_none()
+                    && self.startup_change.is_none()
                     && self.background_change.is_none()
                     && !self.any_activity(),
                 |ui| {
@@ -1241,14 +1242,36 @@ impl Desktop {
                     .await?
                 }));
             }
-            text(
-                ui,
-                o + egui::vec2(0.0, 735.0),
-                "首次运行完成管理员初始化后，日常自启与无人值守切换无需再次提权。",
-                12.0,
-                MUTED,
-                false,
-            );
+            if self.startup_init.is_none()
+                && let Some(issue) = &self.startup_issue
+            {
+                ui.put(
+                    at(o, 0.0, 731.0, w - 120.0, 52.0),
+                    egui::Label::new(RichText::new(issue).size(12.0).color(INK)).wrap(),
+                )
+                .on_hover_text(issue);
+                if self.startup_change.is_none()
+                    && self.background_change.is_none()
+                    && !self.any_activity()
+                    && link(
+                        ui,
+                        "retry_service_setup",
+                        at(o, w - 110.0, 731.0, 110.0, 28.0),
+                        "重试初始化",
+                        13.0,
+                    )
+                    .clicked()
+                {
+                    self.begin_service_setup();
+                }
+            } else {
+                let hint = if self.startup_init.is_some() {
+                    "正在检查或初始化 Windows 后台服务…"
+                } else {
+                    "首次运行完成管理员初始化后，日常自启与无人值守切换无需再次提权。"
+                };
+                text(ui, o + egui::vec2(0.0, 735.0), hint, 12.0, MUTED, false);
+            }
             text(
                 ui,
                 o + egui::vec2(0.0, 798.0),
@@ -1261,6 +1284,7 @@ impl Desktop {
             ui.add_enabled_ui(
                 (self.unattended || (self.backend.is_some() && !self.guest))
                     && !self.any_activity()
+                    && self.startup_init.is_none()
                     && self.background_change.is_none()
                     && self.startup_change.is_none(),
                 |ui| {

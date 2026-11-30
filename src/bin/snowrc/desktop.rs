@@ -497,6 +497,8 @@ struct Desktop {
     tray: Option<tray::Tray>,
     quitting: bool,
     startup_enabled: bool,
+    startup_init: Option<std::sync::mpsc::Receiver<Result<()>>>,
+    startup_issue: Option<String>,
     startup_change: Option<Inbox<bool>>,
     background_change: Option<Inbox<bool>>,
     background_state: background::State,
@@ -648,6 +650,8 @@ impl Desktop {
             tray: None,
             quitting: false,
             startup_enabled: windows_service::enabled(),
+            startup_init: None,
+            startup_issue: None,
             startup_change: None,
             background_change: None,
             background_state: background::State::default(),
@@ -741,13 +745,6 @@ impl Desktop {
             && saved.origin == desktop.server
         {
             desktop.unattended = background::enabled_for(&saved.origin, &saved.credentials.device);
-            #[cfg(not(test))]
-            if desktop.unattended {
-                desktop.background_change = Some(desktop.runtime.spawn(async {
-                    tokio::task::spawn_blocking(background::restore).await??;
-                    Ok(true)
-                }));
-            }
             desktop.message("正在恢复设备登录…", false);
             desktop.auth = Some(desktop.runtime.spawn(async move {
                 let backend = client(&saved.origin, Some(saved.credentials), saved.access_code)?;
@@ -1187,6 +1184,54 @@ impl Desktop {
 }
 
 impl Desktop {
+    fn begin_service_setup(&mut self) {
+        if self.startup_init.is_some() {
+            return;
+        }
+        let (sender, receiver) = std::sync::mpsc::channel();
+        // ShellExecuteEx can wait for the user. Closing the UI must not wait on
+        // this task during Tokio runtime shutdown.
+        match std::thread::Builder::new()
+            .name("snowrc-service-init".into())
+            .spawn(move || {
+                let _ = sender.send(windows_service::initialize());
+            }) {
+            Ok(_) => self.startup_init = Some(receiver),
+            Err(error) => self.startup_issue = Some(format!("无法开始后台初始化：{error}")),
+        }
+    }
+
+    fn poll_service_setup(&mut self) {
+        use std::sync::mpsc::TryRecvError;
+        let Some(receiver) = &self.startup_init else {
+            return;
+        };
+        let result = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err(anyhow!("后台初始化任务已中断。")),
+        };
+        self.startup_init = None;
+        self.startup_enabled = windows_service::enabled();
+        self.startup_issue = result.err().map(|error| format!("{error:#}"));
+        if self.auth.is_none() {
+            self.restore_background_if_ready();
+        }
+    }
+
+    fn restore_background_if_ready(&mut self) {
+        if self.unattended
+            && self.startup_init.is_none()
+            && self.startup_issue.is_none()
+            && self.background_change.is_none()
+        {
+            self.background_change = Some(self.runtime.spawn(async {
+                tokio::task::spawn_blocking(background::restore).await??;
+                Ok(true)
+            }));
+        }
+    }
+
     fn quit(&mut self, ctx: &egui::Context) {
         self.quitting = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1526,8 +1571,12 @@ impl eframe::App for Desktop {
 
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.tick_tray(ctx);
+        self.poll_service_setup();
         if let Some(result) = Self::collect(&self.runtime, &mut self.startup_change) {
             let error = result.is_err();
+            if !error {
+                self.startup_issue = None;
+            }
             self.startup_enabled = windows_service::enabled();
             self.unattended = self
                 .backend
@@ -1547,6 +1596,9 @@ impl eframe::App for Desktop {
             match result {
                 Ok(enabled) => {
                     self.unattended = enabled;
+                    if enabled {
+                        self.startup_issue = None;
+                    }
                     self.startup_enabled = windows_service::enabled();
                     self.next_background_state = Instant::now();
                     self.message(
@@ -1692,12 +1744,7 @@ impl eframe::App for Desktop {
                             .unwrap()
                             .device;
                         self.unattended = background::enabled_for(&self.server, device);
-                        if self.unattended && self.background_change.is_none() {
-                            self.background_change = Some(self.runtime.spawn(async {
-                                tokio::task::spawn_blocking(background::restore).await??;
-                                Ok(true)
-                            }));
-                        }
+                        self.restore_background_if_ready();
                     }
                     self.next_refresh = Instant::now();
                     self.page = Page::Assist;
@@ -1985,6 +2032,7 @@ impl eframe::App for Desktop {
             || self.recording_picker.is_some()
             || self.recording_save.is_some()
             || self.password_update.is_some()
+            || self.startup_init.is_some()
             || self.background_change.is_some()
             || self.startup_change.is_some()
         {
@@ -2045,7 +2093,6 @@ pub(super) fn configure_context(ctx: &egui::Context) {
 }
 
 pub fn run(runtime: tokio::runtime::Handle) -> Result<()> {
-    windows_service::initialize()?;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_icon(branding::window_icon())
@@ -2061,6 +2108,7 @@ pub fn run(runtime: tokio::runtime::Handle) -> Result<()> {
             branding::set_taskbar_icon(context);
             configure_context(&context.egui_ctx);
             let mut desktop = Desktop::new(runtime);
+            desktop.begin_service_setup();
             match tray::Tray::attach(context) {
                 Ok(tray) => desktop.tray = Some(tray),
                 Err(error) => desktop.message(format!("无法创建通知区域图标：{error}"), true),
@@ -2074,6 +2122,60 @@ pub fn run(runtime: tokio::runtime::Handle) -> Result<()> {
 #[cfg(test)]
 mod developer_tests {
     use super::*;
+    #[test]
+    fn initialization_failure_leaves_the_window_usable_and_waits_for_retry() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let mut app = Desktop::new(runtime.handle().clone());
+        app.unattended = true;
+        let (sender, receiver) = std::sync::mpsc::channel();
+        app.startup_init = Some(receiver);
+        app.restore_background_if_ready();
+        assert!(app.background_change.is_none());
+        app.poll_service_setup();
+        assert!(app.startup_init.is_some());
+        sender
+            .send(Err(anyhow!("已取消 Windows 管理员授权。")))
+            .unwrap();
+        app.poll_service_setup();
+        assert!(app.startup_init.is_none());
+        assert_eq!(
+            app.startup_issue.as_deref(),
+            Some("已取消 Windows 管理员授权。")
+        );
+        app.restore_background_if_ready();
+        assert!(app.background_change.is_none());
+        app.open_page(Page::Settings);
+        assert!(app.page == Page::Settings && !app.quitting);
+        let ctx = egui::Context::default();
+        configure_context(&ctx);
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 1400.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.reference_settings(ui));
+            },
+        );
+        for label in ["已取消 Windows 管理员授权。", "重试初始化"] {
+            assert!(
+                output.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Text(text) if text.galley.job.text == label)),
+                "missing {label}"
+            );
+        }
+
+        app.unattended = false;
+        let (sender, receiver) = std::sync::mpsc::channel();
+        app.startup_init = Some(receiver);
+        sender.send(Ok(())).unwrap();
+        app.poll_service_setup();
+        assert!(app.startup_issue.is_none() && app.startup_init.is_none());
+    }
+
     #[test]
     fn parallel_connections_have_separate_stops_and_actions_do_not_replace_them() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
