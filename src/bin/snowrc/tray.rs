@@ -107,7 +107,7 @@ impl Tray {
                 if hwnd.is_null() {
                     return;
                 }
-                let icon = brand_icon();
+                let icon = super::branding::tray_icon();
                 let owner = Owner {
                     root: root as HWND,
                     icon,
@@ -389,31 +389,6 @@ unsafe extern "system" fn callback(
         }
     }
     0
-}
-
-fn brand_icon() -> HICON {
-    let ico = include_bytes!("../../../installer/assets/icon.ico");
-    let count = u16::from_le_bytes([ico[4], ico[5]]) as usize;
-    for frame in ico[6..6 + 16 * count].as_chunks::<16>().0 {
-        if frame[0] == 48 {
-            let offset = u32::from_le_bytes(frame[12..16].try_into().unwrap()) as usize;
-            let size = u32::from_le_bytes(frame[8..12].try_into().unwrap());
-            if let Some(image) = ico.get(offset..offset + size as usize) {
-                return unsafe {
-                    CreateIconFromResourceEx(
-                        image.as_ptr(),
-                        size,
-                        1,
-                        0x30000,
-                        48,
-                        48,
-                        LR_DEFAULTCOLOR,
-                    )
-                };
-            }
-        }
-    }
-    null_mut()
 }
 
 impl Owner {

@@ -49,14 +49,19 @@ internal sealed class SetupWindow {
     private bool busy,complete;
     private string installed;
     private readonly bool preview;
+    private static BitmapImage LoadImage(string resource) {
+        using(Stream stream=InstallerCore.Resource(resource)) {
+            BitmapImage bitmap=new BitmapImage();bitmap.BeginInit();bitmap.CacheOption=BitmapCacheOption.OnLoad;bitmap.StreamSource=stream;bitmap.EndInit();bitmap.Freeze();
+            return bitmap;
+        }
+    }
     internal SetupWindow(bool preview) {
         this.preview=preview;
         using(Stream stream=InstallerCore.Resource("Layout"))Window=(Window)XamlReader.Load(stream);
         design=(Canvas)Window.FindName("Design");
-        using(Stream stream=InstallerCore.Resource("Character")) {
-            BitmapImage bitmap=new BitmapImage();bitmap.BeginInit();bitmap.CacheOption=BitmapCacheOption.OnLoad;bitmap.StreamSource=stream;bitmap.EndInit();bitmap.Freeze();
-            ((Image)Window.FindName("Character")).Source=bitmap;
-        }
+        ((Image)Window.FindName("Character")).Source=LoadImage("Character");
+        Window.Icon=LoadImage("Logo");
+        ((Image)Window.FindName("Logo")).Source=Window.Icon;
         path=(TextBox)Window.FindName("InstallPath");path.Text=InstallerCore.DefaultPath;
         using(Microsoft.Win32.RegistryKey key=Microsoft.Win32.Registry.CurrentUser.OpenSubKey(new Scope().RegistryPath)) {
             string previous=key==null?null:key.GetValue("InstallLocation")as string;

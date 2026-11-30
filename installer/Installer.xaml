@@ -68,9 +68,7 @@
       <Button x:Name="Close" Canvas.Left="921" Canvas.Top="104" Width="34" Height="32" Style="{StaticResource QuietButton}" ToolTip="关闭" AutomationProperties.Name="关闭安装器">
         <Path Data="M 1,1 L 12,12 M 12,1 L 1,12" Stroke="#7E96B6" StrokeThickness="1.6"/>
       </Button>
-      <Viewbox Canvas.Left="555" Canvas.Top="195" Width="55" Height="55">
-        <Path Data="M 12,1 L 12,23 M 2.5,6.5 L 21.5,17.5 M 2.5,17.5 L 21.5,6.5 M 8,3 L 12,7 L 16,3 M 8,21 L 12,17 L 16,21 M 3,11 L 8,10 L 7,5 M 21,13 L 16,14 L 17,19 M 3,13 L 8,14 L 7,19 M 21,11 L 16,10 L 17,5" Stroke="#88B9F6" StrokeThickness="1.25" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
-      </Viewbox>
+      <Image x:Name="Logo" Canvas.Left="555" Canvas.Top="195" Width="55" Height="55" Stretch="Uniform" RenderOptions.BitmapScalingMode="HighQuality"/>
       <TextBlock Canvas.Left="630" Canvas.Top="187" FontFamily="Segoe UI" FontSize="44" FontWeight="Bold" Foreground="#254366">SnowRC<TextBlock Foreground="#7CAEF2">.</TextBlock></TextBlock>
       <TextBlock Canvas.Left="635" Canvas.Top="250" FontSize="19" Foreground="#8099BC" Text="轻盈连接，自在掌控。"/>
       <TextBlock Canvas.Left="635" Canvas.Top="296" FontSize="13" Foreground="#96AAC4" Text="远程协助 · 同账号设备 · 安全连接"/>

@@ -10,6 +10,8 @@ mod account_auth;
 mod account_password;
 #[path = "background.rs"]
 pub(super) mod background;
+#[path = "branding.rs"]
+pub(super) mod branding;
 #[path = "ui.rs"]
 pub(super) mod design;
 #[path = "screens.rs"]
@@ -2046,6 +2048,7 @@ pub fn run(runtime: tokio::runtime::Handle) -> Result<()> {
     windows_service::initialize()?;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
+            .with_icon(branding::window_icon())
             .with_decorations(false)
             .with_inner_size([1152.0, 768.0])
             .with_min_inner_size([980.0, 680.0]),
@@ -2055,6 +2058,7 @@ pub fn run(runtime: tokio::runtime::Handle) -> Result<()> {
         "SnowRC",
         options,
         Box::new(move |context| {
+            branding::set_taskbar_icon(context);
             configure_context(&context.egui_ctx);
             let mut desktop = Desktop::new(runtime);
             match tray::Tray::attach(context) {

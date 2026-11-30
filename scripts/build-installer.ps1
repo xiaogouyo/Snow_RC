@@ -37,7 +37,7 @@ Write-BuildInfo ((Get-FileHash -LiteralPath $uninstaller -Algorithm SHA256).Hash
 $setup=Join-Path $release "SnowRC-v$version-windows-x64-setup.exe"
 $arguments=@('/nologo','/codepage:65001','/target:winexe','/platform:x64','/optimize+',"/out:$setup","/win32icon:$(Join-Path $repoRoot 'installer/assets/icon.ico')","/win32manifest:$(Join-Path $repoRoot 'installer/app.manifest')",'/reference:System.Core.dll','/reference:System.Xaml.dll','/reference:System.Windows.Forms.dll')
 foreach($library in @('PresentationFramework','PresentationCore','WindowsBase')){$arguments+="/reference:$(Join-Path $env:WINDIR "Microsoft.NET/Framework64/v4.0.30319/WPF/$library.dll")"}
-$arguments+=@("/resource:$payload,SnowRC.Payload","/resource:$uninstaller,SnowRC.Uninstaller","/resource:$(Join-Path $repoRoot 'installer/Installer.xaml'),SnowRC.Layout","/resource:$(Join-Path $repoRoot 'installer/assets/character.png'),SnowRC.Character",$core,$buildInfo,(Join-Path $repoRoot 'installer/Program.cs'),(Join-Path $repoRoot 'installer/InstallerTests.cs'))
+$arguments+=@("/resource:$payload,SnowRC.Payload","/resource:$uninstaller,SnowRC.Uninstaller","/resource:$(Join-Path $repoRoot 'installer/Installer.xaml'),SnowRC.Layout","/resource:$(Join-Path $repoRoot 'installer/assets/character.png'),SnowRC.Character","/resource:$(Join-Path $repoRoot 'installer/assets/logo.png'),SnowRC.Logo",$core,$buildInfo,(Join-Path $repoRoot 'installer/Program.cs'),(Join-Path $repoRoot 'installer/InstallerTests.cs'))
 & $compiler @arguments
 if($LASTEXITCODE -ne 0){throw 'Installer compilation failed'}
 $verify=Start-Process -FilePath $setup -ArgumentList '--verify-payload' -WindowStyle Hidden -PassThru -Wait

@@ -33,29 +33,7 @@ pub fn mix(from: Color32, to: Color32, amount: f32) -> Color32 {
     egui::lerp(egui::Rgba::from(from)..=egui::Rgba::from(to), amount).into()
 }
 
-pub fn brand(ui: &egui::Ui, rect: egui::Rect) {
-    let mut mesh = egui::Mesh::default();
-    let top = Color32::from_rgb(80, 185, 251);
-    mesh.colored_vertex(rect.center(), mix(top, ACCENT, 0.5));
-    let radius = 10.0;
-    for (center, start) in [
-        (rect.right_top() + egui::vec2(-radius, radius), -90.0_f32),
-        (rect.right_bottom() - egui::vec2(radius, radius), 0.0),
-        (rect.left_bottom() + egui::vec2(radius, -radius), 90.0),
-        (rect.left_top() + egui::vec2(radius, radius), 180.0),
-    ] {
-        for step in 0..=5 {
-            let angle = (start + step as f32 * 18.0).to_radians();
-            let pos = center + egui::vec2(angle.cos(), angle.sin()) * radius;
-            mesh.colored_vertex(pos, mix(top, ACCENT, (pos.y - rect.top()) / rect.height()));
-        }
-    }
-    for index in 1..=24 {
-        mesh.add_triangle(0, index, if index == 24 { 1 } else { index + 1 });
-    }
-    ui.painter().add(mesh);
-    icon(ui, rect.shrink(6.0), Icon::Snow, Color32::WHITE);
-}
+pub(crate) use super::branding::paint as brand;
 
 #[derive(Clone, Copy)]
 pub enum Icon {
@@ -76,7 +54,6 @@ pub enum Icon {
     Maximize,
     Arrow,
     External,
-    Snow,
 }
 
 pub fn text(ui: &egui::Ui, pos: egui::Pos2, value: &str, size: f32, color: Color32, bold: bool) {
@@ -243,23 +220,6 @@ pub fn icon(ui: &egui::Ui, rect: egui::Rect, kind: Icon, color: Color32) {
             line((-2.0, -8.0), (8.0, -8.0));
             line((8.0, -8.0), (8.0, 2.0));
             line((-1.0, 1.0), (8.0, -8.0));
-        }
-        Icon::Snow => {
-            for n in 0..6 {
-                let a = n as f32 * std::f32::consts::FRAC_PI_3;
-                let axis = egui::vec2(a.cos(), a.sin());
-                let side = egui::vec2(-axis.y, axis.x);
-                p.line_segment([c, c + axis * 10.0 * scale], stroke);
-                for sign in [-1.0, 1.0] {
-                    p.line_segment(
-                        [
-                            c + axis * 5.0 * scale,
-                            c + (axis * 7.8 + side * sign * 2.8) * scale,
-                        ],
-                        stroke,
-                    );
-                }
-            }
         }
     }
 }

@@ -382,6 +382,7 @@ impl Viewer {
                 "snowrc_remote"
             }),
             egui::ViewportBuilder::default()
+                .with_icon(crate::desktop::branding::window_icon())
                 .with_title(format!(
                     "{title} · {} · SnowRC",
                     if self.camera {
@@ -1327,10 +1328,13 @@ pub fn run_window_qa() -> Result<()> {
     eframe::run_native(
         "SnowRC window QA",
         eframe::NativeOptions {
-            viewport: egui::ViewportBuilder::default().with_inner_size([420.0, 240.0]),
+            viewport: egui::ViewportBuilder::default()
+                .with_icon(crate::desktop::branding::window_icon())
+                .with_inner_size([420.0, 240.0]),
             ..Default::default()
         },
         Box::new(move |context| {
+            crate::desktop::branding::set_taskbar_icon(context);
             crate::desktop::configure_context(&context.egui_ctx);
             Ok(Box::new(Preview {
                 viewer,
