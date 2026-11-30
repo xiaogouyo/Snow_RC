@@ -641,11 +641,9 @@ impl Desktop {
             && ui.input(|i| i.key_pressed(egui::Key::Enter));
         if connect_ready && (connect.clicked() || enter) {
             if let Some(backend) = account {
-                let target = self.remote_code.trim().to_owned();
-                if target.is_empty() {
-                    self.message("请输入对方识别码。", true);
-                } else {
-                    self.connection(backend.clone(), None, target, None);
+                match account_target(&self.remote_code, &self.remote_verification) {
+                    Ok(target) => self.connection(backend.clone(), None, target, None),
+                    Err(error) => self.message(error.to_string(), true),
                 }
             } else {
                 match join_identifier(&self.remote_code, &self.remote_verification) {

@@ -33,6 +33,19 @@ pub struct Diagnostic {
 }
 
 pub fn diagnose(error: &anyhow::Error, stage: Stage) -> Diagnostic {
+    if let Some(denied) = error.downcast_ref::<crate::AuthorizationDenied>() {
+        return Diagnostic {
+            code: if stage == Stage::Requesting {
+                "RC-104"
+            } else {
+                "RC-105"
+            },
+            title: "请求未获授权",
+            reason: "协调服务器拒绝了此次请求（403）。",
+            suggestion: denied.0,
+            stage,
+        };
+    }
     let value = format!("{error:#}").to_lowercase();
     let (code, title, reason, suggestion) = if value.contains("摄像头") {
         if value.contains("未检测") || value.contains("未选择") {

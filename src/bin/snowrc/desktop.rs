@@ -322,6 +322,10 @@ fn save_recent(recent: &[RecentDevice]) -> Result<()> {
 /// Preserve the deployed 80-bit assistance code, with a 12/8 display split.
 /// Pasting the full old code (including spaces/hyphens) remains supported.
 fn join_identifier(identifier: &str, verification: &str) -> Result<String> {
+    ensure!(
+        uuid::Uuid::parse_str(identifier.trim()).is_err(),
+        "这是账号设备识别码，请先登录同一账号后连接。"
+    );
     let normalized: String = identifier
         .chars()
         .chain(verification.chars())
@@ -333,6 +337,22 @@ fn join_identifier(identifier: &str, verification: &str) -> Result<String> {
         "请输入完整识别码与验证码，或粘贴完整协助码。"
     );
     Ok(normalized)
+}
+
+fn account_target(identifier: &str, verification: &str) -> Result<String> {
+    let identifier = identifier.trim();
+    ensure!(!identifier.is_empty(), "请输入对方的设备识别码。");
+    if let Ok(id) = uuid::Uuid::parse_str(identifier) {
+        ensure!(
+            verification.trim().is_empty(),
+            "同账号连接只需设备识别码，请清空临时验证码。"
+        );
+        return Ok(id.to_string());
+    }
+    if join_identifier(identifier, verification).is_ok() {
+        bail!("这是临时协助码，请在免登录模式中使用。");
+    }
+    bail!("请输入完整的同账号设备识别码，可在对方的远程协助页复制。");
 }
 
 /// Parse only explicit fields or a complete code, never hex fragments from URLs.
@@ -810,6 +830,10 @@ impl Desktop {
         if let Some(task) = self.refresh.take() {
             task.abort();
         }
+        if let Some(task) = self.issuing.take() {
+            task.abort();
+        }
+        self.guest_action = None;
         self.backend = None;
         self.snapshot = Snapshot::default();
         self.receive = false;
@@ -940,6 +964,10 @@ impl Desktop {
 
     fn guest_action(&mut self, action: GuestAction) {
         if let Some(backend) = self.backend.clone() {
+            if !self.guest {
+                self.message("临时协助码仅在免登录模式中使用。", true);
+                return;
+            }
             self.perform_guest_action(backend, action);
             return;
         }
@@ -1732,6 +1760,10 @@ impl eframe::App for Desktop {
                     }
                     if !email.is_empty() {
                         self.cancel_qq();
+                        if let Some(task) = self.issuing.take() {
+                            task.abort();
+                        }
+                        self.guest_action = None;
                         if self.guest
                             && let Some(previous) = self.backend.clone()
                         {
@@ -1784,15 +1816,8 @@ impl eframe::App for Desktop {
                     );
                     if self.guest
                         && let Some(action) = self.guest_action.take()
-                        && let Some(backend) = self.backend.clone()
                     {
-                        self.perform_guest_action(backend, action);
-                    }
-                    if !self.guest
-                        && self.issuing.is_none()
-                        && let Some(backend) = self.backend.clone()
-                    {
-                        self.perform_guest_action(backend, GuestAction::Generate);
+                        self.guest_action(action);
                     }
                 }
                 Ok(None) => {
@@ -2151,6 +2176,108 @@ pub fn run(runtime: tokio::runtime::Handle) -> Result<()> {
 #[cfg(test)]
 mod developer_tests {
     use super::*;
+
+    #[test]
+    fn switching_from_guest_to_account_only_requests_codes_as_guest() {
+        use axum::{Json, Router, http::StatusCode, routing::post};
+        use eframe::App;
+        use serde_json::{Value, json};
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (requests, received) = std::sync::mpsc::channel();
+        let guest = post(|Json(request): Json<Value>| async move {
+            Json(match request["op"].as_str().unwrap() {
+                "guest" => json!({"device":"guest-device","token":"guest-test"}),
+                "issue_code" => json!({"code":"ABCDEF1234567890ABCD","valid_for":300}),
+                "devices" | "pending" => json!([]),
+                "cancel_code" => json!({}),
+                other => panic!("unexpected guest operation: {other}"),
+            })
+        });
+        let account = post(move |Json(request): Json<Value>| {
+            let op = request["op"].as_str().unwrap().to_owned();
+            requests.send(op.clone()).unwrap();
+            async move {
+                if op == "devices" {
+                    (
+                        StatusCode::OK,
+                        Json(json!([{"id":"own-device","name":"Test","online":true}])),
+                    )
+                } else {
+                    (
+                        StatusCode::FORBIDDEN,
+                        Json(json!({"error":"device or session not authorized"})),
+                    )
+                }
+            }
+        });
+        let router = Router::new()
+            .route("/v1/guest", guest)
+            .route("/v1/auth/client", account);
+        let listener = runtime
+            .block_on(tokio::net::TcpListener::bind(("127.0.0.1", 0)))
+            .unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        runtime.spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let ctx = egui::Context::default();
+        configure_context(&ctx);
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut app = Desktop::new(runtime.handle().clone());
+        app.server = origin.clone();
+        let mut render_until = |app: &mut Desktop, ready: fn(&Desktop) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !ready(app) {
+                assert!(Instant::now() < deadline, "{}", app.status);
+                let _ = ctx.run(Default::default(), |ctx| app.update(ctx, &mut frame));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        app.guest_action(GuestAction::Generate);
+        render_until(&mut app, |app| app.issued_code.is_some());
+        assert!(app.guest && app.receive);
+
+        let credentials = Credentials {
+            device: "own-device".into(),
+            token: "account-test".into(),
+        };
+        let backend = Arc::new(client(&origin, Some(credentials), None).unwrap());
+        app.auth =
+            Some(runtime.spawn(async move { Ok(Some(("user@example.test".into(), backend))) }));
+        render_until(&mut app, |app| {
+            !app.guest && app.issuing.is_none() && !app.snapshot.devices.is_empty()
+        });
+        assert_eq!(received.try_iter().collect::<Vec<_>>(), ["devices"]);
+        assert!(app.issued_code.is_none() && !app.receive && !app.error);
+
+        let denied = runtime
+            .block_on(app.backend.as_ref().unwrap().session("test-session"))
+            .err()
+            .unwrap();
+        assert_eq!(
+            denied.to_string(),
+            "无法访问此会话。请关闭连接窗口并重新发起连接。（403）"
+        );
+    }
+
+    #[test]
+    fn validate_identifier_for_current_login_mode() {
+        let id = "c735c221-0713-4546-a9f5-dc50da531ede";
+        assert_eq!(account_target(&id.to_uppercase(), "").unwrap(), id);
+        assert!(account_target(id, "12345678").is_err());
+        assert!(
+            account_target("1234 ABCD 5678", "9ABCDEF0")
+                .unwrap_err()
+                .to_string()
+                .contains("免登录")
+        );
+        assert!(account_target("invalid", "").is_err());
+        assert!(
+            join_identifier(id, "")
+                .unwrap_err()
+                .to_string()
+                .contains("登录同一账号")
+        );
+    }
     #[test]
     fn initialization_failure_leaves_the_window_usable_and_waits_for_retry() {
         let runtime = tokio::runtime::Runtime::new().unwrap();

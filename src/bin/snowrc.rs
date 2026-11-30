@@ -108,6 +108,17 @@ struct Backend {
     access_code: Option<String>,
 }
 
+#[derive(Debug)]
+struct AuthorizationDenied(&'static str);
+
+impl std::fmt::Display for AuthorizationDenied {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}（403）", self.0)
+    }
+}
+
+impl std::error::Error for AuthorizationDenied {}
+
 impl Backend {
     async fn call<T: DeserializeOwned>(&self, request: Request) -> Result<T> {
         let mut call = self.http.post(self.url.clone()).json(&request);
@@ -134,10 +145,35 @@ impl Backend {
                 });
             }
             let payload = response.json::<Value>().await.unwrap_or_default();
-            bail!(
-                "Snow_RC server: {status} {}",
-                payload["error"].as_str().unwrap_or_default()
-            );
+            let detail = payload["error"].as_str().unwrap_or_default();
+            if status == reqwest::StatusCode::FORBIDDEN {
+                let message = if detail == "device or session not authorized" {
+                    match request {
+                        Request::JoinCode { .. } => {
+                            "临时协助码不可用。请对方刷新后，重新复制识别码和验证码。"
+                        }
+                        Request::Begin {
+                            unattended: true, ..
+                        } => {
+                            "无法发起无人值守连接。请确认两台设备已登录同一账号，且对方已授权本机。"
+                        }
+                        Request::Begin { .. } | Request::Trust { .. } => {
+                            "无法访问目标设备。请确认两台设备已登录同一账号，并刷新设备列表。"
+                        }
+                        Request::Decide { .. }
+                        | Request::Session { .. }
+                        | Request::Offer { .. }
+                        | Request::Answer { .. }
+                        | Request::Ice { .. }
+                        | Request::End { .. } => "无法访问此会话。请关闭连接窗口并重新发起连接。",
+                        _ => "当前设备无权执行此操作，请检查登录状态。",
+                    }
+                } else {
+                    "服务器拒绝了请求，请联系管理员检查访问设置。"
+                };
+                return Err(AuthorizationDenied(message).into());
+            }
+            bail!("Snow_RC server: {status} {detail}");
         }
         Ok(response.json().await?)
     }
