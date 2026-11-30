@@ -1,7 +1,9 @@
 // Deployment smoke checks. Uses only public responses, never administrator credentials.
 const assert = require('node:assert/strict');
+const { createHash } = require('node:crypto');
 const origin = process.argv[2] || 'https://rc.snoweven.com';
 const expectedHash = process.argv[3];
+const expectedSetupHash = process.argv[4];
 const results = [];
 async function request(path, options = {}) {
   return fetch(new URL(path, origin), { ...options, signal: AbortSignal.timeout(15000) });
@@ -17,7 +19,12 @@ async function post(path, body, expected) {
     assert.equal(response.status, 200, path);
     assert.match(response.headers.get('content-type'), /text\/html/);
     assert.ok(response.headers.get('content-security-policy')?.includes("script-src 'self'"));
-    assert.ok((await response.text()).includes(text), path);
+    const html = await response.text();
+    assert.ok(html.includes(text), path);
+    if (path === '/') {
+      const primary = [...html.matchAll(/<a class="primary" href="([^"]+)"/g)].map(match => match[1]);
+      assert.ok(primary.length > 0 && primary.every(href => href === '/downloads/SnowRC-windows-x64-setup.exe'), 'Primary downloads must open the installer');
+    }
     results.push({ path, status: 200 });
   }
   for (const path of ['/assets/site.css', '/assets/account.js', '/assets/snowrc.png', '/assets/password-strength.js']) {
@@ -46,13 +53,25 @@ async function post(path, body, expected) {
   if (!config.qq_login) await post('/v1/auth/qq/start', { name: 'Deployment check' }, 503);
   const admin = await request('/admin');
   assert.equal(admin.status, 200, 'Admin sign-in remains accessible');
-  const download = await request('/downloads/SnowRC-windows-x64.exe', { headers: { Range: 'bytes=0-1' } });
-  assert.equal(download.status, 206);
-  assert.equal(Buffer.from(await download.arrayBuffer()).toString(), 'MZ');
-  assert.ok(download.headers.get('content-disposition')?.includes('SnowRC.exe'));
   const checksum = await (await request('/downloads/SHA256SUMS.txt')).text();
-  assert.match(checksum, /^[a-f0-9]{64}  SnowRC-windows-x64\.exe\s*$/);
-  if (expectedHash) assert.equal(checksum.split(' ')[0], expectedHash.toLowerCase());
+  const hashes = new Map(checksum.trim().split(/\r?\n/).map(line => {
+    const match = /^([a-f0-9]{64})  ([\w.-]+)$/.exec(line);
+    assert.ok(match, 'Invalid download checksum entry');
+    return [match[2], match[1]];
+  }));
+  for (const [name, expected] of [['SnowRC-windows-x64.exe', expectedHash], ['SnowRC-windows-x64-setup.exe', expectedSetupHash]]) {
+    const path = '/downloads/' + name;
+    const range = await request(path, { headers: { Range: 'bytes=0-1' } });
+    assert.equal(range.status, 206, path);
+    assert.equal(Buffer.from(await range.arrayBuffer()).toString(), 'MZ', path);
+    if (name === 'SnowRC-windows-x64.exe') assert.ok(range.headers.get('content-disposition')?.includes('SnowRC.exe'));
+    const file = await request(path);
+    assert.equal(file.status, 200, path);
+    const digest = createHash('sha256').update(Buffer.from(await file.arrayBuffer())).digest('hex');
+    assert.equal(digest, hashes.get(name), path);
+    if (expected) assert.equal(digest, expected.toLowerCase(), path);
+  }
+  assert.notEqual(hashes.get('SnowRC-windows-x64.exe'), hashes.get('SnowRC-windows-x64-setup.exe'));
   const redirect = await fetch(origin.replace('https:', 'http:'), { redirect: 'manual', signal: AbortSignal.timeout(10000) });
   assert.ok([301, 302, 307, 308].includes(redirect.status));
   assert.ok(redirect.headers.get('location')?.startsWith('https://rc.snoweven.com'));

@@ -56,12 +56,17 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--staging", required=True, type=Path)
     parser.add_argument("--binary", required=True, type=Path)
+    parser.add_argument("--setup-sha256", required=True)
     args = parser.parse_args()
     stage, binary = args.staging.resolve(), args.binary.resolve()
     if not str(stage).startswith("/root/snowrc-deploy-"):
         raise RuntimeError("Unexpected staging directory")
     if binary.read_bytes()[:4] != b"\x7fELF":
         raise RuntimeError("Expected a Linux ELF executable")
+    setup = stage / "SnowRC-windows-x64-setup.exe"
+    setup_digest = hashlib.sha256(setup.read_bytes()).hexdigest()
+    if setup_digest != args.setup_sha256:
+        raise RuntimeError("Installer does not match the release setup asset")
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     backup = Path("/opt/snowrc/backups") / ("website-" + stamp)
     backup.mkdir(parents=True, mode=0o700, exist_ok=False)
@@ -109,7 +114,10 @@ def main():
     downloads.mkdir(exist_ok=True)
     shutil.copy2(stage / "SnowRC-windows-x64.exe", downloads / "SnowRC-windows-x64.exe")
     digest = hashlib.sha256((downloads / "SnowRC-windows-x64.exe").read_bytes()).hexdigest()
-    (downloads / "SHA256SUMS.txt").write_text(digest + "  SnowRC-windows-x64.exe\n")
+    if setup_digest == digest:
+        raise RuntimeError("Installer and portable downloads must be distinct files")
+    shutil.copy2(setup, downloads / setup.name)
+    (downloads / "SHA256SUMS.txt").write_text(f"{digest}  SnowRC-windows-x64.exe\n{setup_digest}  {setup.name}\n")
     for root, dirs, files in os.walk(release):
         os.chmod(root, 0o755)
         for name in files:

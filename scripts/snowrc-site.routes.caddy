@@ -41,5 +41,7 @@ handle @snowrc_website {
     header @snowrc_pages Cache-Control no-cache
     @snowrc_download path /downloads/SnowRC-windows-x64.exe
     header @snowrc_download Content-Disposition "attachment; filename=SnowRC.exe"
+    @snowrc_setup path /downloads/SnowRC-windows-x64-setup.exe
+    header @snowrc_setup Content-Disposition "attachment; filename=SnowRC-windows-x64-setup.exe"
     file_server
 }
