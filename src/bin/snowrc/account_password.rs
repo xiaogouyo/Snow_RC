@@ -31,6 +31,7 @@ pub(super) struct Form {
     new_password: String,
     confirm: String,
     expires: Instant,
+    visible: bool,
 }
 impl Form {
     pub fn new(required: &Required) -> Self {
@@ -40,6 +41,7 @@ impl Form {
             new_password: String::new(),
             confirm: String::new(),
             expires: Instant::now() + Duration::from_secs(600),
+            visible: false,
         }
     }
 }
@@ -69,73 +71,160 @@ impl Desktop {
         let busy = self.password_update.is_some();
         let mut cancel = false;
         let mut submit = false;
-        egui::Modal::new(egui::Id::new("forced_password_change")).show(ctx, |ui| {
-            ui.set_width(380.0);
-            ui.heading("首次登录，请修改密码");
-            ui.label(&form.email);
-            ui.add_space(10.0);
-            ui.label("完成修改后才能使用此账号。客户端仅具有普通远控权限。");
-            ui.add_enabled_ui(!busy, |ui| {
-                ui.label("新密码");
-                ui.add(
-                    egui::TextEdit::singleline(&mut form.new_password)
-                        .password(true)
-                        .hint_text("至少 12 个字符"),
-                );
-                ui.label("确认新密码");
-                ui.add(egui::TextEdit::singleline(&mut form.confirm).password(true));
-            });
-            let validation = if form.new_password.trim().chars().count() < 12 {
-                Some("新密码至少需要 12 个字符。")
-            } else if form.new_password.len() > 128 {
-                Some("新密码过长，请控制在 128 字节以内。")
-            } else if form.confirm.is_empty() {
-                Some("请再次输入新密码以确认。")
-            } else if form.new_password != form.confirm {
-                Some("两次输入的密码不一致，请检查。")
-            } else {
-                None
-            };
-            if let Some(message) = validation {
-                ui.colored_label(MUTED, message);
-            }
-            if !self.status.is_empty() && self.status != "首次登录必须修改密码" {
-                ui.colored_label(
-                    if self.error {
-                        egui::Color32::from_rgb(196, 65, 65)
-                    } else {
-                        MUTED
-                    },
-                    &self.status,
-                );
-            }
-            ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                cancel = ui
-                    .add_enabled(!busy, egui::Button::new("取消登录"))
-                    .clicked();
-                submit = ui
-                    .add_enabled(
-                        !busy
-                            && form.new_password.trim().chars().count() >= 12
+        let width = (ctx.screen_rect().width() - 88.0).clamp(220.0, 390.0);
+        egui::Modal::new(egui::Id::new("forced_password_change"))
+            .backdrop_color(egui::Color32::from_rgba_unmultiplied(38, 50, 70, 100))
+            .frame(
+                egui::Frame::new()
+                    .fill(egui::Color32::WHITE)
+                    .corner_radius(18)
+                    .inner_margin(28)
+                    .stroke(egui::Stroke::new(1.0_f32, LINE)),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(width);
+                egui::ScrollArea::vertical()
+                    .max_height((ctx.screen_rect().height() - 96.0).max(180.0))
+                    .show(ui, |ui| {
+                        ui.vertical_centered(|ui| {
+                            let (rect, _) = ui
+                                .allocate_exact_size(egui::vec2(58.0, 58.0), egui::Sense::hover());
+                            ui.painter().rect_filled(rect, 14.0, TINT);
+                            design::icon(ui, rect.shrink(12.0), design::Icon::Shield, ACCENT);
+                            ui.add_space(14.0);
+                            ui.label(
+                                RichText::new("设置新的账号密码")
+                                    .size(23.0)
+                                    .strong()
+                                    .color(INK),
+                            );
+                            ui.label(
+                                RichText::new("首次登录，请先修改初始密码")
+                                    .size(13.0)
+                                    .color(MUTED),
+                            );
+                            ui.add_space(12.0);
+                            ui.label(RichText::new(&form.email).size(13.0).color(INK));
+                        });
+                        ui.add_space(22.0);
+                        ui.add_enabled_ui(!busy, |ui| {
+                            ui.label(RichText::new("新密码").size(13.0));
+                            ui.add_sized(
+                                [width, 46.0],
+                                egui::TextEdit::singleline(&mut form.new_password)
+                                    .id_source("forced_new_password")
+                                    .password(!form.visible)
+                                    .hint_text("至少 12 个字符")
+                                    .margin(egui::vec2(12.0, 12.0)),
+                            );
+                            let length_ok = form.new_password.trim().chars().count() >= 12
+                                && form.new_password.len() <= 128;
+                            ui.label(
+                                RichText::new(if form.new_password.len() > 128 {
+                                    "密码过长，请控制在 128 字节以内"
+                                } else if length_ok {
+                                    "✓ 至少 12 个字符"
+                                } else {
+                                    "至少 12 个字符"
+                                })
+                                .size(12.0)
+                                .color(if length_ok {
+                                    GOOD
+                                } else {
+                                    MUTED
+                                }),
+                            );
+                            ui.add_space(14.0);
+                            ui.label(RichText::new("确认新密码").size(13.0));
+                            ui.add_sized(
+                                [width, 46.0],
+                                egui::TextEdit::singleline(&mut form.confirm)
+                                    .id_source("forced_confirm_password")
+                                    .password(!form.visible)
+                                    .hint_text("再次输入新密码")
+                                    .margin(egui::vec2(12.0, 12.0)),
+                            );
+                            let matches =
+                                !form.confirm.is_empty() && form.new_password == form.confirm;
+                            ui.label(
+                                RichText::new(if matches {
+                                    "✓ 两次密码一致"
+                                } else if form.confirm.is_empty() {
+                                    "请再次输入新密码"
+                                } else {
+                                    "两次密码不一致"
+                                })
+                                .size(12.0)
+                                .color(if matches {
+                                    GOOD
+                                } else if form.confirm.is_empty() {
+                                    MUTED
+                                } else {
+                                    egui::Color32::from_rgb(196, 65, 65)
+                                }),
+                            );
+                            ui.checkbox(&mut form.visible, "显示密码");
+                        });
+                        if self.error
+                            && !self.status.is_empty()
+                            && self.status != "首次登录必须修改密码"
+                        {
+                            ui.add_space(8.0);
+                            ui.colored_label(egui::Color32::from_rgb(196, 65, 65), &self.status);
+                        }
+                        ui.add_space(20.0);
+                        let valid = form.new_password.trim().chars().count() >= 12
                             && form.new_password.len() <= 128
-                            && form.new_password == form.confirm,
-                        egui::Button::new(if busy {
-                            "正在修改…"
-                        } else {
-                            "修改密码"
-                        }),
-                    )
-                    .clicked();
+                            && form.new_password == form.confirm;
+                        submit = ui
+                            .add_enabled(
+                                !busy && valid,
+                                egui::Button::new(
+                                    RichText::new(if busy {
+                                        "正在修改…"
+                                    } else {
+                                        "确认修改并重新登录"
+                                    })
+                                    .size(14.0)
+                                    .color(egui::Color32::WHITE),
+                                )
+                                .fill(ACCENT)
+                                .corner_radius(9)
+                                .min_size(egui::vec2(width, 46.0)),
+                            )
+                            .clicked();
+                        ui.add_space(8.0);
+                        ui.vertical_centered(|ui| {
+                            cancel = ui
+                                .add_enabled(
+                                    !busy,
+                                    egui::Button::new(RichText::new("取消登录").color(MUTED))
+                                        .frame(false),
+                                )
+                                .clicked();
+                        });
+                        ui.add_space(16.0);
+                        egui::Frame::new()
+                            .fill(TINT)
+                            .corner_radius(9)
+                            .inner_margin(12)
+                            .show(ui, |ui| {
+                                ui.set_width((width - 24.0).max(0.0));
+                                ui.label(
+                                    RichText::new("完成修改后，请使用新密码重新登录。")
+                                        .size(12.0)
+                                        .color(MUTED),
+                                );
+                            });
+                    });
             });
-        });
         if cancel {
             self.password_change = None;
             self.message("已取消登录。", false);
         } else if submit {
             let ticket = form.ticket.clone();
-            let password = std::mem::take(&mut form.new_password);
-            form.confirm.clear();
+            let password = form.new_password.clone();
+            self.status.clear();
             let server = self.server.clone();
             self.password_update = Some(self.runtime.spawn(async move {
                 let reply = account_auth::post(
@@ -154,6 +243,37 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn failed_password_update_retains_input_for_retry() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let mut app = Desktop::new(runtime.handle().clone());
+        let required = Required::from_reply(
+            &serde_json::json!({"ticket":"a".repeat(64)}),
+            "owner@example.test".into(),
+        )
+        .unwrap();
+        let mut form = Form::new(&required);
+        form.new_password = "test-password-2026".into();
+        form.confirm = form.new_password.clone();
+        app.password_change = Some(form);
+        app.password_update = Some(runtime.spawn(async { Err(anyhow!("test unavailable")) }));
+        runtime.block_on(async {
+            while !app.password_update.as_ref().unwrap().is_finished() {
+                tokio::task::yield_now().await;
+            }
+        });
+        let ctx = egui::Context::default();
+        configure_context(&ctx);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            app.password_change_modal(ctx)
+        });
+        let form = app.password_change.as_ref().unwrap();
+        assert_eq!(form.new_password, "test-password-2026");
+        assert_eq!(form.confirm, form.new_password);
+        assert!(app.password_update.is_none());
+        assert!(app.status.contains("test unavailable"));
+        assert!(app.backend.is_none());
+    }
     #[test]
     fn forced_password_form_is_local_and_does_not_create_a_device_login() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
