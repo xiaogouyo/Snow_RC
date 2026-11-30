@@ -1,22 +1,25 @@
 use super::*;
+#[path = "tray_surface.rs"]
+mod surface;
+use surface::Surface;
 use windows_sys::Win32::{
-    Foundation::{ERROR_CLASS_ALREADY_EXISTS, GetLastError},
+    Foundation::{ERROR_CLASS_ALREADY_EXISTS, GetLastError, SIZE},
     System::LibraryLoader::GetModuleHandleW,
     UI::Input::KeyboardAndMouse::*,
 };
 
 pub(super) const CLASS: *const u16 = w!("SnowRC.TrayPopup");
-const WIDTH: i32 = 244;
-const ROWS_TOP: i32 = 60;
+const INSET: i32 = 10;
+const WIDTH: i32 = 244 + 2 * INSET;
+const ROWS_TOP: i32 = INSET + 60;
 const ROW_HEIGHT: i32 = 36;
 const ROW_STEP: i32 = 39;
-const FOOTER_TOP: i32 = ROWS_TOP + ROW_STEP * ITEMS.len() as i32 + 9;
-const HEIGHT: i32 = FOOTER_TOP + 34;
+const FOOTER_TOP: i32 = ROWS_TOP + ROW_STEP * ITEMS.len() as i32 + 17;
+const HEIGHT: i32 = FOOTER_TOP + 34 + INSET;
 
 pub(super) fn register_class() -> bool {
     unsafe {
         let class = WNDCLASSW {
-            style: CS_DROPSHADOW,
             lpfnWndProc: Some(DefWindowProcW),
             hInstance: GetModuleHandleW(null()),
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
@@ -87,7 +90,7 @@ fn overflow_at(point: POINT) -> Option<RECT> {
 
 impl Owner {
     pub(super) fn create_buttons(&self, hwnd: HWND) -> bool {
-        for (i, (_, label, _)) in ITEMS.iter().enumerate() {
+        for (i, (_, label)) in ITEMS.iter().enumerate() {
             let id = HEADER + 1 + i as u32;
             let name: Vec<_> = label.encode_utf16().chain(Some(0)).collect();
             unsafe {
@@ -138,21 +141,10 @@ impl Owner {
             self.dpi.set(dpi.max(96).min(fit.max(1) as u32));
             let (width, height) = (self.px(WIDTH), self.px(HEIGHT));
             let pos = position(point, work, width, height, self.px(7), overflow_at(point));
-            let diameter = self.px(26);
-            let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, diameter, diameter);
-            if !region.is_null() && SetWindowRgn(hwnd, region, 0) == 0 {
-                DeleteObject(region);
-            }
             for i in 0..ITEMS.len() {
                 let btn = GetDlgItem(hwnd, HEADER as i32 + 1 + i as i32);
-                MoveWindow(
-                    btn,
-                    self.px(10),
-                    self.px(ROWS_TOP + ROW_STEP * i as i32),
-                    width - 2 * self.px(10),
-                    self.px(ROW_HEIGHT),
-                    0,
-                );
+                let r = self.row_rect(width, i);
+                MoveWindow(btn, r.left, r.top, r.right - r.left, r.bottom - r.top, 0);
             }
             self.hover.set(None);
             SetWindowPos(
@@ -162,65 +154,115 @@ impl Owner {
                 pos.y,
                 width,
                 height,
-                SWP_SHOWWINDOW,
+                SWP_NOACTIVATE,
             );
+            if !self.present(hwnd) {
+                self.dispatch(Action::Open);
+                return;
+            }
+            ShowWindow(hwnd, SW_SHOW);
             SetForegroundWindow(hwnd);
             SetFocus(GetDlgItem(hwnd, HEADER as i32 + 1));
-            RedrawWindow(
-                hwnd,
-                null(),
-                null_mut(),
-                RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW,
-            );
         }
     }
 
-    pub(super) fn footer_rect(&self, hwnd: HWND) -> RECT {
-        let mut client = RECT::default();
-        unsafe {
-            GetClientRect(hwnd, &mut client);
-        }
+    fn row_rect(&self, width: i32, index: usize) -> RECT {
+        let top = self.px(ROWS_TOP + ROW_STEP * index as i32);
         RECT {
-            left: self.px(10),
-            right: client.right - self.px(10),
-            top: self.px(FOOTER_TOP),
-            bottom: client.bottom - self.px(2),
+            left: self.px(INSET + 10),
+            right: width - self.px(INSET + 10),
+            top,
+            bottom: top + self.px(ROW_HEIGHT),
+        }
+    }
+
+    fn render(&self, hwnd: HWND) -> Option<Surface> {
+        unsafe {
+            let mut r = RECT::default();
+            GetClientRect(hwnd, &mut r);
+            let mut output = Surface::new(r.right, r.bottom)?;
+            // Rasterize at 2x so small CJK labels, outlines and rounded highlights
+            // have consistent coverage on fractional-DPI monitors as well.
+            let mut canvas = Surface::new(r.right * 2, r.bottom * 2)?;
+            let dc = canvas.dc;
+            SetMapMode(dc, MM_ANISOTROPIC);
+            SetWindowExtEx(dc, 1, 1, null_mut());
+            SetViewportExtEx(dc, 2, 2, null_mut());
+            FillRect(dc, &r, GetStockObject(WHITE_BRUSH));
+            let header = RECT {
+                left: self.px(INSET + 10),
+                top: self.px(INSET + 7),
+                right: r.right - self.px(INSET + 10),
+                bottom: self.px(INSET + 56),
+            };
+            self.draw_part(dc, header, HEADER, false);
+            let focused = GetDlgCtrlID(GetFocus()) as u32;
+            let active = self.hover.get().unwrap_or(if entry(focused).is_some() {
+                focused
+            } else {
+                HEADER + 1
+            });
+            for i in 0..ITEMS.len() {
+                let id = HEADER + 1 + i as u32;
+                self.draw_part(dc, self.row_rect(r.right, i), id, id == active);
+            }
+            let footer = RECT {
+                top: self.px(FOOTER_TOP),
+                bottom: r.bottom - self.px(INSET + 2),
+                ..header
+            };
+            self.draw_part(dc, footer, FOOTER, false);
+            output.downsample(&mut canvas);
+            output.finish_card(self.px(INSET), self.dpi.get() as f32 / 96.0);
+            Some(output)
+        }
+    }
+
+    fn present(&self, hwnd: HWND) -> bool {
+        let Some(frame) = self.render(hwnd) else {
+            return false;
+        };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+            BlendFlags: 0,
+        };
+        let size = SIZE {
+            cx: frame.width,
+            cy: frame.height,
+        };
+        unsafe {
+            UpdateLayeredWindow(
+                hwnd,
+                null_mut(),
+                null(),
+                &size,
+                frame.dc,
+                &POINT::default(),
+                0,
+                &blend,
+                ULW_ALPHA,
+            ) != 0
         }
     }
 
     pub(super) fn paint(&self, hwnd: HWND) {
         unsafe {
             let mut ps = PAINTSTRUCT::default();
-            let dc = BeginPaint(hwnd, &mut ps);
-            let mut r = RECT::default();
-            GetClientRect(hwnd, &mut r);
-            let saved = SaveDC(dc);
-            SelectObject(dc, GetStockObject(NULL_PEN));
-            SelectObject(dc, GetStockObject(DC_BRUSH));
-            let radius = self.px(26);
-            SetDCBrushColor(dc, 0x00f6eae1);
-            RoundRect(dc, 0, 0, r.right, r.bottom, radius, radius);
-            let line = self.px(1).max(1);
-            SetDCBrushColor(dc, 0x00ffffff);
-            RoundRect(
-                dc,
-                line,
-                line,
-                r.right - line,
-                r.bottom - line,
-                radius - 2 * line,
-                radius - 2 * line,
-            );
-            let header = RECT {
-                left: self.px(10),
-                top: self.px(7),
-                right: r.right - self.px(10),
-                bottom: self.px(56),
-            };
-            self.draw_part(dc, header, HEADER, false);
-            self.draw_part(dc, self.footer_rect(hwnd), FOOTER, false);
-            RestoreDC(dc, saved);
+            BeginPaint(hwnd, &mut ps);
             EndPaint(hwnd, &ps);
+            if IsWindowVisible(hwnd) != 0 {
+                self.present(hwnd);
+            }
+        }
+    }
+
+    pub(super) fn print_client(&self, hwnd: HWND, dc: HDC) {
+        if let Some(frame) = self.render(hwnd) {
+            unsafe {
+                BitBlt(dc, 0, 0, frame.width, frame.height, frame.dc, 0, 0, SRCCOPY);
+            }
         }
     }
 
@@ -228,7 +270,7 @@ impl Owner {
         let old = self.hover.replace(row);
         if old != row {
             unsafe {
-                RedrawWindow(parent, null(), null_mut(), RDW_INVALIDATE | RDW_ALLCHILDREN);
+                InvalidateRect(parent, null(), 0);
             }
         }
     }
@@ -257,6 +299,9 @@ unsafe extern "system" fn row_proc(
                 TrackMouseEvent(&mut track);
             }
             WM_MOUSELEAVE if owner.hover.get() == Some(id as u32) => owner.hover_row(parent, None),
+            WM_SETFOCUS | WM_KILLFOCUS => {
+                InvalidateRect(parent, null(), 0);
+            }
             WM_KEYDOWN => {
                 let key = wp as u16;
                 let first = HEADER as i32 + 1;
@@ -309,7 +354,7 @@ impl Owner {
         };
         let ink = 0x004d3829;
         let muted = 0x00a98d78;
-        let secondary = 0x00b09c88;
+        let secondary = 0x00af9982;
         let accent = 0x00ed7733;
         unsafe {
             let saved = SaveDC(dc);
@@ -331,7 +376,7 @@ impl Owner {
                         DEFAULT_CHARSET as u32,
                         0,
                         0,
-                        CLEARTYPE_QUALITY as u32,
+                        ANTIALIASED_QUALITY as u32,
                         0,
                         font,
                     );
@@ -354,18 +399,18 @@ impl Owner {
                 HEADER => {
                     DrawIconEx(
                         dc,
-                        r.left + px(5),
+                        r.left + px(4),
                         r.top + px(6),
                         self.icon,
                         px(30),
-                        px(31),
+                        px(30),
                         0,
                         null_mut(),
                         DI_NORMAL,
                     );
                     label(
                         "SnowRC",
-                        rect(46, 2, 46, 22),
+                        rect(43, 2, 46, 22),
                         w!("Segoe UI"),
                         14,
                         700,
@@ -374,7 +419,7 @@ impl Owner {
                     );
                     label(
                         "远程协助",
-                        rect(46, 25, 8, 4),
+                        rect(43, 25, 8, 4),
                         font,
                         10,
                         400,
@@ -393,7 +438,7 @@ impl Owner {
                 }
                 FOOTER => {
                     let status = *self.status.lock().unwrap_or_else(|e| e.into_inner());
-                    SetDCBrushColor(dc, 0x00f1e6e0);
+                    SetDCBrushColor(dc, 0x00f7f1ed);
                     FillRect(
                         dc,
                         &RECT {
@@ -407,7 +452,7 @@ impl Owner {
                     SetDCBrushColor(
                         dc,
                         match status.service {
-                            State::Connected | State::Reachable => 0x0084ad65,
+                            State::Connected | State::Reachable => 0x009cb67a,
                             State::Failed => 0x006d73d4,
                             State::Checking => muted,
                         },
@@ -416,12 +461,12 @@ impl Owner {
                         dc,
                         r.left + px(4),
                         r.top + px(17),
-                        r.left + px(10),
-                        r.top + px(23),
+                        r.left + px(9),
+                        r.top + px(22),
                     );
                     label(
                         &status.footer(),
-                        rect(16, 4, 4, 0),
+                        rect(15, 4, 4, 0),
                         font,
                         10,
                         400,
@@ -430,8 +475,8 @@ impl Owner {
                     );
                 }
                 id => {
-                    if let Some(&(_, title, glyph)) = entry(id) {
-                        let exit = id == FOOTER - 1;
+                    if let Some(&(action, title)) = entry(id) {
+                        let exit = action == Action::Exit;
                         let color = if active && exit {
                             0x00787bbc
                         } else if active {
@@ -444,21 +489,127 @@ impl Owner {
                             let row = r;
                             RoundRect(dc, row.left, row.top, row.right, row.bottom, px(14), px(14));
                         }
-                        label(
-                            glyph,
-                            rect(11, 0, 0, 0),
-                            w!("Segoe MDL2 Assets"),
-                            16,
-                            400,
+                        draw_icon(
+                            dc,
+                            action,
+                            r.left + px(11),
+                            (r.top + r.bottom - px(17)) / 2,
+                            px(17),
                             color,
-                            DT_LEFT,
                         );
-                        label(title, rect(40, 0, 10, 0), font, 13, 400, color, DT_LEFT);
+                        label(title, rect(39, 0, 10, 0), font, 12, 400, color, DT_LEFT);
                     }
                 }
             }
             RestoreDC(dc, saved);
         }
+    }
+}
+
+// Draw each action on the same 24-unit grid, with a rounded two-unit stroke.
+fn draw_icon(dc: HDC, action: Action, x: i32, y: i32, size: i32, color: u32) {
+    unsafe {
+        let mut corners = [
+            POINT { x, y },
+            POINT {
+                x: x + size,
+                y: y + size,
+            },
+        ];
+        LPtoDP(dc, corners.as_mut_ptr(), 2);
+        let saved = SaveDC(dc);
+        SetMapMode(dc, MM_TEXT);
+        let unit = (corners[1].x - corners[0].x) as f32 / 24.0;
+        let point = |x: f32, y: f32| POINT {
+            x: corners[0].x + (x * unit).round() as i32,
+            y: corners[0].y + (y * unit).round() as i32,
+        };
+        let brush = LOGBRUSH {
+            lbStyle: BS_SOLID,
+            lbColor: color,
+            lbHatch: 0,
+        };
+        let pen = ExtCreatePen(
+            PS_GEOMETRIC as u32,
+            (2.0 * unit).round().max(1.0) as u32,
+            &brush,
+            0,
+            null(),
+        );
+        SelectObject(dc, pen);
+        SelectObject(dc, GetStockObject(NULL_BRUSH));
+        let line = |pts: &[(f32, f32)]| {
+            let path: Vec<_> = pts.iter().map(|&(x, y)| point(x, y)).collect();
+            Polyline(dc, path.as_ptr(), path.len() as i32);
+        };
+        match action {
+            Action::Open => {
+                line(&[(6., 18.), (18., 6.)]);
+                line(&[(7., 6.), (18., 6.), (18., 17.)]);
+            }
+            Action::Settings => {
+                let gear: Vec<_> = (0..=32)
+                    .map(|i| {
+                        let angle = (i as f32 - 0.5) * std::f32::consts::TAU / 32.0;
+                        let radius = if i % 4 < 2 { 10.0 } else { 7.6 };
+                        (12. + angle.cos() * radius, 12. + angle.sin() * radius)
+                    })
+                    .collect();
+                line(&gear);
+                let (a, b) = (point(8.7, 8.7), point(15.3, 15.3));
+                Ellipse(dc, a.x, a.y, b.x, b.y);
+            }
+            Action::Logs => {
+                line(&[
+                    (5., 21.),
+                    (5., 3.),
+                    (14., 3.),
+                    (19., 8.),
+                    (19., 21.),
+                    (5., 21.),
+                ]);
+                line(&[(14., 3.), (14., 8.), (19., 8.)]);
+                line(&[(8., 12.), (16., 12.)]);
+                line(&[(8., 16.), (14., 16.)]);
+            }
+            Action::Lock => {
+                let (a, b) = (point(3.5, 10.), point(20.5, 21.));
+                RoundRect(
+                    dc,
+                    a.x,
+                    a.y,
+                    b.x,
+                    b.y,
+                    (4. * unit) as i32,
+                    (4. * unit) as i32,
+                );
+                line(&[
+                    (7., 10.),
+                    (7., 7.),
+                    (7.5, 5.),
+                    (9., 3.),
+                    (12., 2.),
+                    (15., 3.),
+                    (16.5, 5.),
+                    (17., 7.),
+                    (17., 10.),
+                ]);
+            }
+            Action::Exit => {
+                line(&[
+                    (10., 3.),
+                    (4., 3.),
+                    (3., 4.),
+                    (3., 20.),
+                    (4., 21.),
+                    (10., 21.),
+                ]);
+                line(&[(9., 12.), (21., 12.), (16., 7.)]);
+                line(&[(21., 12.), (16., 17.)]);
+            }
+        }
+        RestoreDC(dc, saved);
+        DeleteObject(pen);
     }
 }
 
@@ -576,28 +727,36 @@ mod tests {
                 };
                 assert_eq!(WindowFromPoint(middle), button, "row {i} is obscured");
             }
+            let (w, h) = (menu.right - menu.left, menu.bottom - menu.top);
+            let mut snapshot = Surface::new(w, h).unwrap();
+            SendMessageW(
+                hwnd,
+                WM_PRINTCLIENT,
+                snapshot.dc as usize,
+                PRF_CLIENT as isize,
+            );
+            let pixels = snapshot.pixels();
+            assert_eq!(pixels[0], 0, "window corner must be transparent");
+            let center = (w / 2) as usize;
+            assert!(pixels[center + (h as usize / 2) * w as usize] >> 24 == 255);
+            assert!(
+                pixels
+                    .chunks_exact(w as usize)
+                    .rev()
+                    .take((h / 30) as usize)
+                    .any(|row| (1..255).contains(&(row[center] >> 24))),
+                "missing soft shadow"
+            );
             if let Some(path) = std::env::var_os("SNOWRC_TRAY_PREVIEW") {
-                // Capture only this fixture's client area. Mask pixels outside the window region.
-                let dc = GetWindowDC(hwnd);
-                let memory = CreateCompatibleDC(dc);
-                let (w, h) = (menu.right - menu.left, menu.bottom - menu.top);
-                let bitmap = CreateCompatibleBitmap(dc, w, h);
-                let old = SelectObject(memory, bitmap);
-                assert_ne!(BitBlt(memory, 0, 0, w, h, dc, 0, 0, SRCCOPY), 0);
-                let region = CreateRectRgn(0, 0, 0, 0);
-                GetWindowRgn(hwnd, region);
+                // Export the actual composed popup without capturing any desktop pixels.
                 let image = image::RgbaImage::from_fn(w as u32, h as u32, |x, y| {
-                    if PtInRegion(region, x as i32, y as i32) == 0 {
-                        return image::Rgba([0, 0, 0, 0]);
-                    }
-                    let c = GetPixel(memory, x as i32, y as i32);
-                    image::Rgba([c as u8, (c >> 8) as u8, (c >> 16) as u8, 255])
+                    let color = pixels[y as usize * w as usize + x as usize];
+                    let alpha = color >> 24;
+                    let channel = |shift: u32| {
+                        ((((color >> shift) & 255) * 255) / alpha.max(1)).min(255) as u8
+                    };
+                    image::Rgba([channel(16), channel(8), channel(0), alpha as u8])
                 });
-                DeleteObject(region);
-                SelectObject(memory, old);
-                DeleteObject(bitmap);
-                DeleteDC(memory);
-                ReleaseDC(hwnd, dc);
                 image.save(path).unwrap();
             }
             SendMessageW(GetDlgItem(hwnd, HEADER as i32 + 2), BM_CLICK, 0, 0);

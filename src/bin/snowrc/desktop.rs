@@ -148,6 +148,13 @@ enum Page {
     Settings,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettingsTab {
+    General,
+    Access,
+    About,
+}
+
 enum GuestAction {
     Generate,
     Connect(String),
@@ -586,7 +593,7 @@ struct Desktop {
     device_search: String,
     device_filter: usize,
     details_device: Option<String>,
-    settings_about: bool,
+    settings_tab: SettingsTab,
     recent: Vec<RecentDevice>,
     pending_recent: Option<RecentDevice>,
     notice_since: Instant,
@@ -765,7 +772,7 @@ impl Desktop {
             device_search: String::new(),
             device_filter: 0,
             details_device: None,
-            settings_about: false,
+            settings_tab: SettingsTab::General,
             recent: load_recent(),
             pending_recent: None,
             notice_since: Instant::now(),

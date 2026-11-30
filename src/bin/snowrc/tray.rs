@@ -24,22 +24,22 @@ pub(super) enum Action {
     Exit,
 }
 
-const ITEMS: [(Action, &str, &str); 5] = [
-    (Action::Open, "打开主界面", "\u{e8a7}"),
-    (Action::Settings, "设置", "\u{e713}"),
-    (Action::Logs, "日志", "\u{e8a5}"),
-    (Action::Lock, "锁定", "\u{e72e}"),
-    (Action::Exit, "退出", "\u{f3b1}"),
+const ITEMS: [(Action, &str); 5] = [
+    (Action::Open, "打开主界面"),
+    (Action::Settings, "设置"),
+    (Action::Logs, "日志"),
+    (Action::Lock, "锁定"),
+    (Action::Exit, "退出"),
 ];
 const HEADER: u32 = 100;
 const FOOTER: u32 = 106;
 const NOTIFY: u32 = WM_APP + 1;
 const SHUTDOWN: u32 = WM_APP + 2;
-fn entry(id: u32) -> Option<&'static (Action, &'static str, &'static str)> {
+fn entry(id: u32) -> Option<&'static (Action, &'static str)> {
     ITEMS.get(id.checked_sub(HEADER + 1)? as usize)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Status {
     unattended: bool,
     service: State,
@@ -104,7 +104,7 @@ impl Tray {
                     return;
                 }
                 let hwnd = CreateWindowExW(
-                    WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+                    WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED,
                     popup::CLASS,
                     w!("SnowRC 通知区域"),
                     WS_POPUP | WS_CLIPCHILDREN,
@@ -204,10 +204,15 @@ impl Tray {
         self.actions.try_recv().ok()
     }
     pub(super) fn update(&self, unattended: bool, service: State) {
-        *self.status.lock().unwrap_or_else(|e| e.into_inner()) = Status {
+        let next = Status {
             unattended,
             service,
         };
+        let mut status = self.status.lock().unwrap_or_else(|e| e.into_inner());
+        if *status != next {
+            *status = next;
+            unsafe { InvalidateRect(self.owner as HWND, null(), 0) };
+        }
     }
 }
 
@@ -320,7 +325,7 @@ unsafe extern "system" fn callback(
                 }
             }
             WM_COMMAND if (wp >> 16) == BN_CLICKED as usize && lp != 0 => {
-                if let Some(&(action, _, _)) = entry(wp as u16 as u32)
+                if let Some(&(action, _)) = entry(wp as u16 as u32)
                     && GetParent(lp as HWND) == hwnd
                     && IsWindowVisible(hwnd) != 0
                 {
@@ -328,18 +333,11 @@ unsafe extern "system" fn callback(
                     owner.dispatch(action);
                 }
             }
-            WM_DRAWITEM if lp != 0 => {
-                let item = &*(lp as *const DRAWITEMSTRUCT);
-                if item.CtlType == ODT_BUTTON {
-                    let active = owner
-                        .hover
-                        .get()
-                        .map_or(item.itemState & ODS_FOCUS != 0, |id| id == item.CtlID);
-                    owner.draw_part(item.hDC, item.rcItem, item.CtlID, active);
-                    return 1;
-                }
-            }
+            // Native buttons handle focus, accessibility and activation. Their visuals
+            // are composed with the rest of the per-pixel-alpha popup.
+            WM_DRAWITEM => return 1,
             WM_PAINT => owner.paint(hwnd),
+            WM_PRINTCLIENT => owner.print_client(hwnd, wp as HDC),
             WM_ERASEBKGND => return 1,
             WM_ACTIVATE if wp as u16 == WA_INACTIVE as u16 => {
                 ShowWindow(hwnd, SW_HIDE);
@@ -353,9 +351,6 @@ unsafe extern "system" fn callback(
             WM_TIMER => {
                 if !owner.registered.load(Ordering::Acquire) {
                     owner.register(hwnd);
-                }
-                if IsWindowVisible(hwnd) != 0 {
-                    InvalidateRect(hwnd, &owner.footer_rect(hwnd), 0);
                 }
                 if IsWindowVisible(owner.root) == 0 {
                     if !owner.registered.load(Ordering::Acquire) {
@@ -507,14 +502,7 @@ mod tests {
         assert!(!first.is_null() && !last.is_null());
         unsafe {
             assert_ne!(GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST, 0);
-            let region = CreateRectRgn(0, 0, 0, 0);
-            let kind = GetWindowRgn(hwnd, region);
-            let square_corner = PtInRegion(region, 0, 0);
-            let inside = PtInRegion(region, 30, 30);
-            DeleteObject(region);
-            assert_eq!(kind, COMPLEXREGION);
-            assert_eq!(square_corner, 0);
-            assert_ne!(inside, 0);
+            assert_ne!(GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_LAYERED, 0);
             SendMessageW(first, WM_KEYDOWN, VK_ESCAPE as usize, 0);
             assert_eq!(IsWindowVisible(hwnd), 0);
         }

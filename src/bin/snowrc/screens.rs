@@ -299,7 +299,7 @@ impl Desktop {
                 .clicked()
                 {
                     self.open_page(Page::Settings);
-                    self.settings_about = true;
+                    self.settings_tab = SettingsTab::About;
                 }
                 for (index, glyph, hint, command) in [
                     (
@@ -958,7 +958,7 @@ impl Desktop {
 
     pub(super) fn reference_settings(&mut self, ui: &mut egui::Ui) {
         let (area, _) = ui.allocate_exact_size(
-            egui::vec2(ui.available_width(), self.settings_footer_y() + 40.0),
+            egui::vec2(ui.available_width(), 144.0),
             egui::Sense::hover(),
         );
         let o = area.min;
@@ -973,9 +973,15 @@ impl Desktop {
             MUTED,
             false,
         );
-        for (index, label) in ["通用", "关于"].into_iter().enumerate() {
-            let tab = at(o, index as f32 * 80.0, 107.0, 50.0, 34.0);
-            let selected = self.settings_about == (index == 1);
+        let mut tab_x = 0.0;
+        for (page, label, width) in [
+            (SettingsTab::General, "通用", 50.0),
+            (SettingsTab::Access, "访问授权", 78.0),
+            (SettingsTab::About, "关于", 50.0),
+        ] {
+            let tab = at(o, tab_x, 107.0, width, 34.0);
+            tab_x += width + 24.0;
+            let selected = self.settings_tab == page;
             text(
                 ui,
                 tab.min + egui::vec2(8.0, 0.0),
@@ -994,16 +1000,22 @@ impl Desktop {
             if ui
                 .interact(
                     tab,
-                    ui.id().with(("settings_tab", index)),
+                    ui.id().with(("settings_tab", label)),
                     egui::Sense::click(),
                 )
                 .clicked()
             {
-                self.settings_about = index == 1;
+                self.settings_tab = page;
             }
         }
         separator(ui, o, w, 143.0);
-        if !self.settings_about {
+        if self.settings_tab == SettingsTab::Access {
+            ui.add_space(26.0);
+            self.access_settings(ui);
+            return;
+        }
+        ui.expand_to_include_rect(at(o, 0.0, 0.0, w, self.settings_footer_y() + 40.0));
+        if self.settings_tab == SettingsTab::General {
             text(ui, o + egui::vec2(0.0, 174.0), "本机信息", 18.0, INK, true);
             text(ui, o + egui::vec2(0.0, 213.0), "设备名称", 14.0, INK, false);
             text(
@@ -1307,7 +1319,7 @@ impl Desktop {
                 ),
                 (
                     879.0,
-                    "可在「我的设备 → 设备详情」授权控制端。摄像头需要本机打开 SnowRC 窗口，麦克风单独确认。",
+                    "在「设置 → 访问授权」管理控制端。共享摄像头时本机窗口须可见，麦克风需单独确认。",
                 ),
             ] {
                 text(ui, o + egui::vec2(0.0, y), label, 12.0, MUTED, false);
@@ -1432,7 +1444,7 @@ impl Desktop {
                 self.leave_account();
             }
         }
-        if self.settings_about
+        if self.settings_tab == SettingsTab::About
             && self.backend.is_some()
             && !self.guest
             && link(
@@ -1615,15 +1627,15 @@ impl Desktop {
 
     fn settings_footer_y(&self) -> f32 {
         let panel_height = self.update_panel_height();
-        if panel_height == 0.0 {
-            return if self.settings_about { 614.0 } else { 1310.0 };
-        }
-        let about_y = if self.settings_about { 183.0 } else { 1156.0 };
-        (about_y + 150.0 + panel_height + 110.0).max(if self.settings_about {
-            614.0
+        let (about_y, footer): (f32, f32) = if self.settings_tab == SettingsTab::About {
+            (183.0, 614.0)
         } else {
-            1310.0
-        })
+            (1156.0, 1310.0)
+        };
+        if panel_height == 0.0 {
+            return footer;
+        }
+        (about_y + 150.0 + panel_height + 110.0).max(footer)
     }
 
     fn reference_update_panel(&mut self, ui: &mut egui::Ui, o: egui::Pos2, w: f32, y: f32) {
@@ -2282,14 +2294,13 @@ impl Desktop {
                 },
             );
             if ui.link("打开后台与自启设置").clicked() {
-                self.settings_about = false;
+                self.settings_tab = SettingsTab::General;
                 self.open_page(Page::Settings);
                 self.scroll_to_background = true;
             }
             return;
         }
         let id = device.id.clone();
-        let name = device.name.clone();
         let online = device.online;
         ui.colored_label(INK, "远程连接");
         ui.add_space(6.0);
@@ -2304,46 +2315,83 @@ impl Desktop {
         });
         if let Some(camera) = connect {
             self.outgoing_camera = camera;
-            self.connection(backend.clone(), None, id.clone(), None);
+            self.connection(backend.clone(), None, id, None);
         }
         if !online {
             ui.colored_label(MUTED, "设备离线，上线后可连接。");
         }
-        ui.add_space(16.0);
-        ui.separator();
-        ui.add_space(8.0);
-        ui.colored_label(INK, "本机访问授权");
+    }
+
+    fn access_settings(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("本机访问授权").size(18.0).strong().color(INK));
+        ui.add_space(6.0);
         ui.colored_label(
             MUTED,
-            "授权后，此设备可在本机开启无人值守时连接桌面和摄像头。",
+            "选择允许访问本机的同账号设备。授权在本机开启无人值守时生效。",
         );
-        ui.add_enabled_ui(self.actions.is_none(), |ui| {
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .add_enabled(!self.any_activity(), egui::Link::new("授权此设备"))
-                    .clicked()
-                {
-                    self.trust = Some((id.clone(), name));
-                }
-                ui.add_space(8.0);
-                if ui.link("撤销授权").clicked() {
-                    let backend = backend.clone();
-                    self.start(
-                        async move {
-                            backend
-                                .change(Request::Trust {
-                                    device: id,
-                                    enabled: false,
-                                    camera: false,
-                                })
-                                .await?;
-                            Ok("已撤销无人值守授权。".into())
-                        },
-                        "正在撤销…",
-                    );
-                }
+        ui.add_space(14.0);
+        let backend = self.backend.clone();
+        let Some((backend, own)) = backend
+            .as_ref()
+            .filter(|_| !self.guest)
+            .and_then(|b| b.credentials.as_ref().map(|creds| (b, &creds.device)))
+        else {
+            if ui.link("登录账号以管理授权设备").clicked() {
+                self.open_login();
+            }
+            return;
+        };
+        let mut peers = self
+            .snapshot
+            .devices
+            .iter()
+            .filter(|d| &d.id != own)
+            .peekable();
+        if peers.peek().is_none() {
+            ui.colored_label(MUTED, "暂无其他同账号设备");
+            return;
+        }
+        let can_grant = self.actions.is_none() && !self.any_activity();
+        let mut revoke = None;
+        for device in peers {
+            ui.push_id(&device.id, |ui| {
+                ui.separator();
+                ui.add_space(6.0);
+                ui.label(RichText::new(&device.name).strong().color(INK));
+                ui.label(RichText::new(&device.id).size(12.0).color(MUTED));
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(can_grant, egui::Link::new("授权此设备"))
+                        .clicked()
+                    {
+                        self.trust = Some((device.id.clone(), device.name.clone()));
+                    }
+                    if ui
+                        .add_enabled(self.actions.is_none(), egui::Link::new("撤销授权"))
+                        .clicked()
+                    {
+                        revoke = Some(device.id.clone());
+                    }
+                });
+                ui.add_space(6.0);
             });
-        });
+        }
+        if let Some(device) = revoke {
+            let backend = backend.clone();
+            self.start(
+                async move {
+                    backend
+                        .change(Request::Trust {
+                            device,
+                            enabled: false,
+                            camera: false,
+                        })
+                        .await?;
+                    Ok("已撤销无人值守授权。".into())
+                },
+                "正在撤销…",
+            );
+        }
     }
 }
 
@@ -2434,11 +2482,15 @@ mod device_page_tests {
             "远程桌面",
             "摄像头",
             "设备离线，上线后可连接。",
-            "授权此设备",
         ] {
             assert!(selected.iter().any(|(s, _)| s == label), "missing {label}");
         }
-        assert!(!selected.iter().any(|(s, _)| s == "已授权桌面"));
+        for label in ["已授权桌面", "本机访问授权", "授权此设备", "撤销授权"] {
+            assert!(
+                !selected.iter().any(|(s, _)| s == label),
+                "unexpected {label}"
+            );
+        }
         desktop.device_filter = 1;
         frame(&mut desktop, vec![]);
         assert_eq!(desktop.details_device.as_deref(), Some("own-id"));
@@ -2456,6 +2508,59 @@ mod device_page_tests {
                 .iter()
                 .any(|(s, _)| s == "发起无人值守桌面连接" || s == "后台接收远程桌面连接")
         );
+        // Navigate through the actual settings tab. The device-page search above
+        // must not filter the authorization list, including its offline devices.
+        desktop.backend = Some(backend);
+        desktop.guest = false;
+        let settings = |app: &mut Desktop, events| {
+            labels(&ctx.run(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| app.reference_settings(ui));
+                },
+            ))
+        };
+        let click_label = |app: &mut Desktop, rows: &[(String, egui::Pos2)], label: &str| {
+            let pos = rows.iter().find(|(s, _)| s == label).unwrap().1 + egui::vec2(4.0, 5.0);
+            for pressed in [true, false] {
+                settings(
+                    app,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+        };
+        click_label(&mut desktop, &rows, "访问授权");
+        let access = settings(&mut desktop, vec![]);
+        for label in [
+            "本机访问授权",
+            "Notebook",
+            "other-id",
+            "授权此设备",
+            "撤销授权",
+        ] {
+            assert!(access.iter().any(|(s, _)| s == label), "missing {label}");
+        }
+        assert!(!access.iter().any(|(s, _)| s == "own-id"));
+        click_label(&mut desktop, &access, "授权此设备");
+        assert_eq!(
+            desktop.trust.take(),
+            Some(("other-id".into(), "Notebook".into()))
+        );
+        desktop.guest = true;
+        let guest = settings(&mut desktop, vec![]);
+        assert!(guest.iter().any(|(s, _)| s == "登录账号以管理授权设备"));
+        assert!(!guest.iter().any(|(s, _)| s == "撤销授权"));
     }
 }
 
@@ -2577,7 +2682,7 @@ mod paste_ui_tests {
     fn mirror_details_expand_inline_without_creating_another_viewport() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let mut desktop = Desktop::new(runtime.handle().clone());
-        desktop.settings_about = true;
+        desktop.settings_tab = SettingsTab::About;
         desktop.update_progress.scan.lock().unwrap().nodes = vec![
             update_mirrors::Node {
                 host: "fast.example".into(),
