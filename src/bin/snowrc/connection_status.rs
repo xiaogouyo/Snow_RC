@@ -2,6 +2,7 @@
 pub enum Stage {
     Requesting,
     Approval,
+    AuthorizedHost,
     Negotiating,
     Picture,
     Connected,
@@ -13,6 +14,7 @@ impl Stage {
     pub fn label(self) -> &'static str {
         match self {
             Self::Requesting => "正在联系服务器",
+            Self::AuthorizedHost => "正在连接已授权设备",
             Self::Approval => "等待对方确认",
             Self::Negotiating => "正在建立安全连接",
             Self::Picture => "等待对方共享画面",
@@ -151,6 +153,13 @@ pub fn diagnose(error: &anyhow::Error, stage: Stage) -> Diagnostic {
             "请求被拒绝或已过期",
             "服务端未区分拒绝、过期和提前结束，当前请求已不可用。",
             "请联系对方确认，并重新生成协助信息后连接。",
+        )
+    } else if value.contains("已授权设备响应超时") {
+        (
+            "RC-109",
+            "已授权设备响应超时",
+            "被控端未在有效时间内建立连接。",
+            "检查对方的无人值守状态。使用摄像头时，请保持被控端窗口打开并解锁。",
         )
     } else if value.contains("等待确认超时") {
         (

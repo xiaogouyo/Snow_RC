@@ -9,6 +9,9 @@ use webrtc::data_channel::data_channel_state::RTCDataChannelState;
 
 #[path = "snowrc_windows.rs"]
 mod windows;
+pub(super) fn interactive_camera_desktop() -> bool {
+    !windows::system_mode() && windows::default_desktop()
+}
 use windows::Event;
 #[path = "connection_status.rs"]
 mod connection_status;
@@ -26,7 +29,28 @@ mod camera_transport;
 pub use audio_transport::{HostAudio, HostState, host_audio_pair};
 pub use camera_transport::share as share_camera;
 const CHUNK: usize = 12 * 1024;
-const MAX_JPEG: usize = 2 * 1024 * 1024;
+const MAX_JPEG: usize = 12 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct DesktopSource {
+    desktop_pixels: [u32; 2],
+}
+
+impl DesktopSource {
+    fn output_size(self, settings: DisplaySettings) -> [u32; 2] {
+        let [width, height] = self.desktop_pixels.map(u64::from);
+        let (w, h) = (
+            u64::from(settings.width).min(width),
+            u64::from(settings.height).min(height),
+        );
+        let size = if w * height <= h * width {
+            [w, height * w / width]
+        } else {
+            [width * h / height, h]
+        };
+        size.map(|n| (n as u32 & !1).max(2))
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DisplaySettings {
@@ -38,19 +62,23 @@ pub struct DisplaySettings {
 impl Default for DisplaySettings {
     fn default() -> Self {
         Self {
-            width: 960,
-            height: 540,
-            quality: 50,
+            width: 1920,
+            height: 1080,
+            quality: 85,
         }
     }
 }
 
 impl DisplaySettings {
+    pub(super) fn adaptive_detail(self, policy: crate::network::Policy) -> bool {
+        policy.adaptive_desktop && self.quality < 85
+    }
+
     fn valid(self) -> bool {
-        matches!(
-            (self.width, self.height),
-            (640, 360) | (960, 540) | (1280, 720) | (1600, 900) | (1920, 1080)
-        ) && (30..=85).contains(&self.quality)
+        (2..=4096).contains(&self.width)
+            && (2..=4096).contains(&self.height)
+            && self.width * self.height <= 4096 * 2160
+            && (30..=85).contains(&self.quality)
     }
 }
 
@@ -113,15 +141,19 @@ impl Assembly {
     }
 }
 
-fn decode(bytes: impl AsRef<[u8]>, control: bool) -> Result<Picture> {
-    decode_mode(bytes, control, false)
-}
-
-fn decode_mode(bytes: impl AsRef<[u8]>, control: bool, camera: bool) -> Result<Picture> {
+fn decode_picture(
+    bytes: impl AsRef<[u8]>,
+    control: bool,
+    desktop: Option<DisplaySettings>,
+) -> Result<Picture> {
     let reader = || ImageReader::with_format(Cursor::new(bytes.as_ref()), ImageFormat::Jpeg);
     let (width, height) = reader().into_dimensions()?;
     ensure!(
-        if camera {
+        if let Some(settings) = desktop {
+            settings.valid()
+                && (1..=settings.width).contains(&width)
+                && (1..=settings.height).contains(&height)
+        } else {
             crate::camera::Mode {
                 width,
                 height,
@@ -129,8 +161,6 @@ fn decode_mode(bytes: impl AsRef<[u8]>, control: bool, camera: bool) -> Result<P
                 fps_den: 1,
             }
             .valid()
-        } else {
-            (1..=1920).contains(&width) && (1..=1080).contains(&height)
         },
         "invalid frame dimensions"
     );
@@ -141,7 +171,7 @@ fn decode_mode(bytes: impl AsRef<[u8]>, control: bool, camera: bool) -> Result<P
             [width as usize, height as usize],
             image.as_raw(),
         )),
-        control: control && !camera,
+        control: control && desktop.is_some(),
     })
 }
 
@@ -183,8 +213,11 @@ pub struct Viewer {
     stop: watch::Sender<bool>,
     settings: watch::Sender<DisplaySettings>,
     capabilities: watch::Receiver<bool>,
+    source: watch::Receiver<Option<DesktopSource>>,
     fit: bool,
     fullscreen: bool,
+    toolbar_until: Instant,
+    show_stats: bool,
     title: String,
     keyboard: bool,
 }
@@ -204,6 +237,7 @@ pub struct ViewerIo {
     move_input: watch::Receiver<Option<Event>>,
     settings: watch::Receiver<DisplaySettings>,
     capabilities: watch::Sender<bool>,
+    source: watch::Sender<Option<DesktopSource>>,
 }
 
 impl Drop for Viewer {
@@ -232,6 +266,7 @@ impl Viewer {
         let (moves, move_rx) = watch::channel(None);
         let (settings, settings_rx) = watch::channel(DisplaySettings::default());
         let (capabilities, capabilities_rx) = watch::channel(false);
+        let (source, source_rx) = watch::channel(None);
         let (status, _) = watch::channel(ConnectionStatus::phase(ConnectionStage::Requesting));
         (
             Self {
@@ -272,8 +307,11 @@ impl Viewer {
                 stop,
                 settings,
                 capabilities: capabilities_rx,
+                source: source_rx,
                 fit: true,
                 fullscreen: false,
+                toolbar_until: Instant::now(),
+                show_stats: false,
                 title: "远程桌面".into(),
                 keyboard: true,
             },
@@ -292,6 +330,7 @@ impl Viewer {
                 move_input: move_rx,
                 settings: settings_rx,
                 capabilities,
+                source,
             },
         )
     }
@@ -423,7 +462,17 @@ impl Viewer {
                     egui::CentralPanel::default()
                         .frame(
                             egui::Frame::new()
-                                .fill(crate::desktop::design::BACKGROUND)
+                                .fill(
+                                    if this.fullscreen
+                                        && this.texture.is_some()
+                                        && this.is_active()
+                                        && this.last_frame.elapsed() <= this.stale_after()
+                                    {
+                                        egui::Color32::BLACK
+                                    } else {
+                                        crate::desktop::design::BACKGROUND
+                                    },
+                                )
                                 .inner_margin(0),
                         )
                         .show(ctx, |ui| {
@@ -468,7 +517,8 @@ impl Viewer {
                 .min(self.display_hz);
             let (ms, queue, _, display_fps, _) = self.recorder.sink.metrics();
             let mut feedback = *self.feedback.borrow();
-            if !self.recorder.busy() {
+            let adaptive_detail = !self.camera && self.settings.borrow().adaptive_detail(policy);
+            if !adaptive_detail {
                 feedback.max_width = 1920;
             }
             if (self.feedback_desired - requested).abs() > 0.01 {
@@ -485,7 +535,7 @@ impl Viewer {
             if stressed {
                 self.feedback_good = 0;
                 self.feedback_hold = Instant::now() + Duration::from_secs(3);
-                if !self.camera && policy.adaptive_desktop && feedback.max_width > 640 {
+                if adaptive_detail && feedback.max_width > 640 {
                     feedback.max_width = match feedback
                         .max_width
                         .min(self.texture.as_ref().map_or(1920, |t| t.size()[0] as u32))
@@ -559,9 +609,14 @@ impl Viewer {
             }
             if let Some(frame) = selected {
                 let limit = ui.input(|i| i.max_texture_side);
-                if self.camera && frame.image.size.iter().any(|side| *side > limit) {
+                if frame.image.size.iter().any(|side| *side > limit) {
+                    let message = if self.camera {
+                        "摄像头分辨率超出当前显卡纹理上限"
+                    } else {
+                        "桌面分辨率超出当前显卡纹理上限，请选择较低的传输分辨率"
+                    };
                     self.status.send_replace(ConnectionStatus::failure(
-                        &anyhow!("摄像头分辨率超出当前显卡纹理上限"),
+                        &anyhow!(message),
                         ConnectionStage::Picture,
                     ));
                     let _ = self.stop.send_replace(true);
@@ -672,6 +727,9 @@ impl Viewer {
                                 } else {
                                     "请让对方在 SnowRC 中选择仅观看或允许键鼠。"
                                 }
+                            }
+                            ConnectionStage::AuthorizedHost => {
+                                "设备已授权，正在等待被控端建立连接。"
                             }
                             ConnectionStage::Negotiating => {
                                 "双方正在协商连接，请保持两端程序运行。"
@@ -951,12 +1009,15 @@ pub async fn view(
     let qos_supported = io.network_supported.clone();
     let network_frames = io.network_frames.clone();
     let weak = Arc::downgrade(&video);
+    let current_settings = io.settings.clone();
 
     video.on_message(Box::new(move |message| {
         let assembly = assembly.clone();
         let frames = io.frames.clone();
         let video = weak.clone();
         let capabilities = io.capabilities.clone();
+        let source = io.source.clone();
+        let settings = current_settings.clone();
         let status = frame_status.clone();
         let clock = picture_clock.clone();
 
@@ -969,6 +1030,18 @@ pub async fn view(
                 }
                 if message.data.as_ref() == b"snowrc-display-v2" {
                     capabilities.send_replace(true);
+                    // The host may have installed its handler after our initial send.
+                    let current = *settings.borrow();
+                    if let Some(video) = video.upgrade()
+                        && let Ok(json) = serde_json::to_string(&current)
+                    {
+                        let _ = video.send_text(json).await;
+                    }
+                } else if message.data.len() <= 128
+                    && let Ok(report) = serde_json::from_slice::<DesktopSource>(&message.data)
+                    && report.desktop_pixels.iter().all(|&n| n > 0)
+                {
+                    source.send_replace(Some(report));
                 }
                 return;
             }
@@ -979,8 +1052,11 @@ pub async fn view(
             if let Some((jpeg, control)) = packet {
                 let jpeg = Arc::new(jpeg);
                 let encoded = jpeg.clone();
-                if let Ok(Ok(mut frame)) =
-                    tokio::task::spawn_blocking(move || decode(encoded.as_slice(), control)).await
+                let requested = *settings.borrow();
+                if let Ok(Ok(mut frame)) = tokio::task::spawn_blocking(move || {
+                    decode_picture(encoded.as_slice(), control, Some(requested))
+                })
+                .await
                 {
                     network_frames.received();
                     frame.recording = Some(crate::recording::Frame::new(
@@ -1022,6 +1098,8 @@ pub async fn view(
             wait_open(&control).await?;
             *last_picture.lock().unwrap_or_else(|e|e.into_inner())=Instant::now();
             video.send_text("snowrc-display-query").await?;
+            let initial = *io.settings.borrow_and_update();
+            video.send_text(serde_json::to_string(&initial)?).await?;
             crate::network::query(&video).await?;
             let policy=*io.network.borrow_and_update();crate::network::send_policy(&video,policy).await?;
             let mut queried=Instant::now();
@@ -1137,6 +1215,7 @@ pub async fn share(
                 let mut governor=crate::network::Governor::new();
                 let mut clock=crate::network::FrameClock::new();
                 let mut desktop_unavailable: Option<Instant> = None;
+                let mut reported_source = None;
                 loop {
                     let cycle=Instant::now();
                     while ack.try_recv().is_ok(){pending.pop_front();}
@@ -1146,9 +1225,9 @@ pub async fn share(
                     let requested=*display_settings.borrow_and_update();
                     let mut encode_policy=policy;encode_policy.smart_fps=false;encode_policy.desktop_fps=network.fps(false).ceil().clamp(1.0,120.0) as u8;
                     let mut settings=governor.settings(requested,encode_policy);
-                    if policy.adaptive_desktop { let cap=network.feedback(false).max_width;if settings.width>cap {settings.width=cap;settings.height=cap*9/16;} }
+                    if requested.adaptive_detail(policy) { let cap=network.feedback(false).max_width;if settings.width>cap {settings.width=cap;settings.height=cap*9/16;} }
                     let source_us=crate::media_clock::source_us();
-                    let frame = match tokio::task::spawn_blocking(move||windows::jpeg_with(settings)).await? {
+                    let (frame, source) = match tokio::task::spawn_blocking(move||windows::jpeg_with(settings)).await? {
                         Ok(frame) => { desktop_unavailable=None; frame },
                         Err(error) if windows::system_mode() => {
                             let since=desktop_unavailable.get_or_insert_with(Instant::now);
@@ -1158,9 +1237,13 @@ pub async fn share(
                         },
                         Err(error) => return Err(error),
                     };
+                    if reported_source != Some(source) {
+                        video.send_text(serde_json::to_string(&source)?).await?;
+                        reported_source = Some(source);
+                    }
                     let frame=crate::media_clock::stamp_at(frame,source_us);
                     network.frame(false,frame.len());
-                    governor.observe(requested,frame.len(),cycle.elapsed(),network.desktop_budget(),encode_policy);
+                    governor.observe(requested,frame.len(),cycle.elapsed(),network.desktop_budget(encode_policy.desktop_fps),encode_policy);
                     ensure!(frame.len() <= MAX_JPEG, "屏幕画面超过传输上限");
                     pending.push_back(Instant::now());
                     let count = frame.len().div_ceil(CHUNK);
@@ -1378,6 +1461,10 @@ pub fn run_window_qa() -> Result<()> {
 }
 
 #[cfg(test)]
+#[path = "test_signaling.rs"]
+mod test_signaling;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1394,8 +1481,8 @@ mod tests {
         );
         assert!(
             !DisplaySettings {
-                width: 3840,
-                height: 2160,
+                width: 4096,
+                height: 2161,
                 quality: 85
             }
             .valid()
@@ -1449,7 +1536,8 @@ mod tests {
 
     #[test]
     fn decoder_rejects_oversize_and_invalid_frames() -> Result<()> {
-        assert!(decode(vec![1, 2, 3], false).is_err());
+        let hd = Some(DisplaySettings::default());
+        assert!(decode_picture(vec![1, 2, 3], false, hd).is_err());
         let mut jpeg = Vec::new();
         image::codecs::jpeg::JpegEncoder::new(&mut jpeg).encode(
             &[0; 1921 * 3],
@@ -1457,7 +1545,7 @@ mod tests {
             1,
             image::ExtendedColorType::Rgb8,
         )?;
-        assert!(decode(jpeg, false).is_err());
+        assert!(decode_picture(jpeg, false, hd).is_err());
         Ok(())
     }
 
@@ -1471,10 +1559,10 @@ mod tests {
             image::ExtendedColorType::Rgb8,
         )?;
         assert!(
-            decode(jpeg.clone(), true).is_err(),
-            "Desktop dimensions remain bounded"
+            decode_picture(&jpeg, true, Some(DisplaySettings::default())).is_err(),
+            "Desktop dimensions stay bounded by the requested resolution"
         );
-        let picture = decode_mode(jpeg, true, true)?;
+        let picture = decode_picture(jpeg, true, None)?;
         assert_eq!(picture.image.size, [2560, 2]);
         assert!(
             !picture.control,
@@ -1636,68 +1724,78 @@ mod tests {
     }
 
     #[test]
+    fn capture_respects_source_aspect_and_selected_bounds() {
+        let hd = DisplaySettings::default();
+        for (desktop_pixels, expected) in [
+            ([3840, 2160], [1920, 1080]),
+            ([2560, 1600], [1728, 1080]),
+            ([1080, 1920], [606, 1080]),
+            ([1366, 768], [1366, 768]),
+            ([641, 361], [640, 360]),
+        ] {
+            assert_eq!(DesktopSource { desktop_pixels }.output_size(hd), expected);
+        }
+    }
+
+    #[test]
     #[ignore = "requires an unlocked Windows desktop"]
     fn captures_real_windows_desktop() -> Result<()> {
-        let capture = windows::jpeg()?;
-        assert!(!capture.is_empty() && capture.len() <= MAX_JPEG);
-        let picture = decode(capture, false)?;
-        assert!(!picture.control);
-        assert!(picture.image.size[0] > 0 && picture.image.size[1] > 0);
-        Ok(())
+        use windows_sys::Win32::{Graphics::Gdi::*, UI::HiDpi::*};
+        // Independent of the capture implementation: display modes always use physical pixels.
+        let mut mode = DEVMODEW::default();
+        mode.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+        ensure!(
+            unsafe { EnumDisplaySettingsW(std::ptr::null(), ENUM_CURRENT_SETTINGS, &mut mode) }
+                != 0
+        );
+        let native = [mode.dmPelsWidth, mode.dmPelsHeight];
+        let previous = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_UNAWARE) };
+        ensure!(!previous.is_null());
+        let result = (|| -> Result<()> {
+            for [width, height] in [[960, 540], [1280, 720], [1920, 1080], native, [960, 540]] {
+                let settings = DisplaySettings {
+                    width,
+                    height,
+                    ..Default::default()
+                };
+                if !settings.valid() {
+                    continue;
+                }
+                let (capture, source) = windows::jpeg_with(settings)?;
+                ensure!(
+                    source.desktop_pixels == native,
+                    "显示模式 {native:?}，采集源 {:?}",
+                    source.desktop_pixels
+                );
+                ensure!(capture.len() <= MAX_JPEG);
+                let picture = decode_picture(capture, false, Some(settings))?;
+                ensure!(!picture.control);
+                ensure!(picture.image.size == source.output_size(settings).map(|d| d as usize));
+                ensure!(
+                    unsafe {
+                        AreDpiAwarenessContextsEqual(
+                            GetThreadDpiAwarenessContext(),
+                            DPI_AWARENESS_CONTEXT_UNAWARE,
+                        )
+                    } != 0
+                );
+                println!(
+                    "native={native:?} requested={width}x{height} decoded={:?}",
+                    picture.image.size
+                );
+            }
+            Ok(())
+        })();
+        unsafe {
+            SetThreadDpiAwarenessContext(previous);
+        }
+        result
     }
 
     #[tokio::test]
     #[ignore = "requires an unlocked Windows desktop"]
     async fn transfers_a_real_view_only_frame() -> Result<()> {
-        use axum::{Json, Router, extract::State, routing::post};
-        let state = Arc::new(std::sync::Mutex::new(Session {
-            invitation: false,
-            id: "test".into(),
-            caller: "viewer".into(),
-            target: "host".into(),
-            unattended: false,
-            camera: false,
-            status: Status::Approved,
-            offer: None,
-            answer: None,
-        }));
-        let router = Router::new()
-            .route(
-                "/v1/rpc",
-                post(
-                    |State(state): State<Arc<std::sync::Mutex<Session>>>,
-                     Json(request): Json<Request>| async move {
-                        let mut session = state.lock().unwrap();
-                        Json(match request {
-                            Request::Offer { sdp, .. } => {
-                                session.offer = Some(sdp);
-                                Value::Null
-                            }
-                            Request::Answer { sdp, .. } => {
-                                session.answer = Some(sdp);
-                                Value::Null
-                            }
-                            Request::Session { .. } => serde_json::to_value(&*session).unwrap(),
-                            _ => Value::Null,
-                        })
-                    },
-                ),
-            )
-            .with_state(state);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let url = format!("http://{}/v1/rpc", listener.local_addr()?).parse()?;
-        let server = tokio::spawn(async move { axum::serve(listener, router).await });
-        let log = std::env::temp_dir().join(format!(
-            "snowrc-frame-{}.diagnostics.log",
-            uuid::Uuid::new_v4()
-        ));
-        let backend = Backend {
-            http: Client::new(),
-            url,
-            credentials: None,
-            diagnostics: log.clone(),
-            access_code: None,
-        };
+        let pair = test_signaling::Pair::new(false).await?;
         let api = APIBuilder::new().build();
         let host = api.new_peer_connection(RTCConfiguration::default()).await?;
         let caller = api.new_peer_connection(RTCConfiguration::default()).await?;
@@ -1705,24 +1803,33 @@ mod tests {
         let (mut viewer, io) = Viewer::new(stop);
         let result = timeout(Duration::from_secs(30), async {
             tokio::select! {
-                result = share(&backend,"test",&host,Access::View,Arc::new(crate::network::Scheduler::default())) => { result?; bail!("share ended before receiving a frame") },
-                result = view(&backend,"test",&caller,io) => { result?; bail!("viewer ended before receiving a frame") },
+                result = share(&pair.host,&pair.id,&host,Access::View,Arc::new(crate::network::Scheduler::default())) => { result?; bail!("share ended before receiving a frame") },
+                result = view(&pair.viewer,&pair.id,&caller,io) => { result?; bail!("viewer ended before receiving a frame") },
                 result = async {
                     {let frame=viewer.frames.wait_for(Option::is_some).await?;let frame=frame.as_ref().context("missing frame")?;ensure!(!frame.control&&frame.image.size[0]>0);}
                     viewer.capabilities.wait_for(|ready|*ready).await?;
-                    let settings=DisplaySettings{width:1280,height:720,quality:65};
-                    let reference=decode(windows::jpeg_with(settings)?,false)?.image.size;
-                    viewer.settings.send_replace(settings);
-                    let frame=viewer.frames.wait_for(|frame|frame.as_ref().is_some_and(|f|f.image.size==reference)).await?;
-                    ensure!(!frame.as_ref().unwrap().control,"display settings must not grant control");
+                    let source = viewer.source.wait_for(Option::is_some).await?.unwrap();
+                    viewer.network.send_modify(|p| p.adaptive_desktop = false);
+                    for [width,height] in [[960,540],[1280,720],[1920,1080],source.desktop_pixels,[960,540]] {
+                        let settings=DisplaySettings{width,height,quality:50};
+                        if !settings.valid() { continue; }
+                        let expected=source.output_size(settings).map(|n| n as usize);
+                        viewer.settings.send_replace(settings);
+                        let frame=viewer.frames.wait_for(|frame|frame.as_ref().is_some_and(|f|f.image.size==expected)).await?;
+                        ensure!(!frame.as_ref().unwrap().control,"display settings must not grant control");
+                        println!("loopback source={:?}, target={width}x{height}, decoded={expected:?}",source.desktop_pixels);
+                    }
                     Ok(())
                 } => result,
             }
         }).await;
         let _ = host.close().await;
         let _ = caller.close().await;
-        server.abort();
-        let _ = fs::remove_file(log);
+        pair.host
+            .change(Request::End {
+                id: pair.id.clone(),
+            })
+            .await?;
         result?
     }
 }

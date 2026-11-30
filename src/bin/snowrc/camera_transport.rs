@@ -105,7 +105,7 @@ pub(super) async fn view(
                 let jpeg = Arc::new(jpeg);
                 let encoded = jpeg.clone();
                 if let Ok(Ok(mut frame)) = tokio::task::spawn_blocking(move || {
-                    decode_mode(encoded.as_slice(), false, true)
+                    decode_picture(encoded.as_slice(), false, None)
                 })
                 .await
                 {
@@ -372,52 +372,7 @@ mod tests {
 
     #[tokio::test]
     async fn encrypted_camera_channel_transfers_native_size_without_input() -> Result<()> {
-        use axum::{Json, Router, extract::State, routing::post};
-        let state = Arc::new(std::sync::Mutex::new(Session {
-            invitation: false,
-            id: "camera-test".into(),
-            caller: "viewer".into(),
-            target: "host".into(),
-            unattended: false,
-            camera: true,
-            status: Status::Approved,
-            offer: None,
-            answer: None,
-        }));
-        let router = Router::new()
-            .route(
-                "/v1/rpc",
-                post(
-                    |State(state): State<Arc<std::sync::Mutex<Session>>>,
-                     Json(request): Json<Request>| async move {
-                        let mut session = state.lock().unwrap();
-                        Json(match request {
-                            Request::Offer { sdp, .. } => {
-                                session.offer = Some(sdp);
-                                Value::Null
-                            }
-                            Request::Answer { sdp, .. } => {
-                                session.answer = Some(sdp);
-                                Value::Null
-                            }
-                            Request::Session { .. } => serde_json::to_value(&*session).unwrap(),
-                            _ => Value::Null,
-                        })
-                    },
-                ),
-            )
-            .with_state(state);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let url = format!("http://{}/v1/rpc", listener.local_addr()?).parse()?;
-        let server = tokio::spawn(async move { axum::serve(listener, router).await });
-        let log = std::env::temp_dir().join(format!("snowrc-camera-{}.log", uuid::Uuid::new_v4()));
-        let backend = Backend {
-            http: Client::new(),
-            url,
-            credentials: None,
-            diagnostics: log.clone(),
-            access_code: None,
-        };
+        let pair = test_signaling::Pair::new(true).await?;
         let api = APIBuilder::new().build();
         let host = api.new_peer_connection(RTCConfiguration::default()).await?;
         let caller = api.new_peer_connection(RTCConfiguration::default()).await?;
@@ -436,13 +391,13 @@ mod tests {
                 })
             }));
             host.set_remote_description(RTCSessionDescription::offer(
-                wait_for_signal(&backend, "camera-test", false).await?,
+                wait_for_signal(&pair.host, &pair.id, false).await?,
             )?)
             .await?;
             let sdp = local_sdp(&host, host.create_answer(None).await?).await?;
-            backend
+            pair.host
                 .change(Request::Answer {
-                    id: "camera-test".into(),
+                    id: pair.id.clone(),
                     sdp,
                 })
                 .await?;
@@ -471,7 +426,7 @@ mod tests {
         let result=timeout(Duration::from_secs(40),async{
             tokio::select! {
                 result=fake_camera=>{result?;bail!("synthetic camera ended early")},
-                result=view(&backend,"camera-test",&caller,io)=>{result?;bail!("camera viewer ended early")},
+                result=view(&pair.viewer,&pair.id,&caller,io)=>{result?;bail!("camera viewer ended early")},
                 result=async {
                     let frame=viewer.frames.wait_for(Option::is_some).await?;
                     ensure!(frame.as_ref().unwrap().image.size==[2560,1440],"camera was resized");
@@ -483,8 +438,11 @@ mod tests {
         }).await;
         let _ = host.close().await;
         let _ = caller.close().await;
-        server.abort();
-        let _ = fs::remove_file(log);
+        pair.host
+            .change(Request::End {
+                id: pair.id.clone(),
+            })
+            .await?;
         result?
     }
 }

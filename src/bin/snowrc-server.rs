@@ -109,6 +109,9 @@ impl Store {
                 name TEXT NOT NULL, token BLOB NOT NULL UNIQUE, expires INTEGER NOT NULL, seen INTEGER NOT NULL);
             CREATE INDEX IF NOT EXISTS devices_email ON devices(email);
             CREATE TABLE IF NOT EXISTS trust(target TEXT NOT NULL REFERENCES devices(id), caller TEXT NOT NULL REFERENCES devices(id), PRIMARY KEY(target,caller));
+            CREATE TABLE IF NOT EXISTS camera_trust(target TEXT NOT NULL, caller TEXT NOT NULL, PRIMARY KEY(target,caller),
+                FOREIGN KEY(target,caller) REFERENCES trust(target,caller) ON DELETE CASCADE);
+            CREATE TEMP TABLE receiver_presence(device TEXT NOT NULL, camera INTEGER NOT NULL, seen INTEGER NOT NULL, PRIMARY KEY(device,camera));
             CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, caller TEXT NOT NULL REFERENCES devices(id),
                 target TEXT NOT NULL REFERENCES devices(id), unattended INTEGER NOT NULL, status INTEGER NOT NULL,
                 expires INTEGER NOT NULL, offer TEXT, answer TEXT);
@@ -374,26 +377,42 @@ impl Store {
             Request::Trust {
                 device: caller,
                 enabled,
+                camera,
             } => {
                 if device == caller {
                     return Err(BAD);
                 }
+                let tx = self.db.unchecked_transaction()?;
                 if enabled {
                     self.same_account(&caller, email, time)?;
-                    self.db.execute(
+                    tx.execute(
                         "INSERT OR IGNORE INTO trust VALUES (?,?)",
                         params![device, caller],
                     )?;
                 } else {
-                    self.db.execute(
+                    tx.execute(
                         "DELETE FROM trust WHERE target=? AND caller=?",
                         params![device, caller],
                     )?;
-                    self.db.execute("UPDATE sessions SET status=2,offer=NULL,answer=NULL WHERE target=? AND caller=? AND unattended=1", params![device,caller])?;
                 }
-                Ok(Json(json!({})))
+                if enabled && camera {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO camera_trust VALUES (?,?)",
+                        params![device, caller],
+                    )?;
+                } else {
+                    tx.execute(
+                        "DELETE FROM camera_trust WHERE target=? AND caller=?",
+                        params![device, caller],
+                    )?;
+                    tx.execute("UPDATE sessions SET status=2,offer=NULL,answer=NULL WHERE target=?1 AND caller=?2 AND unattended=1
+                        AND (?3=0 OR EXISTS(SELECT 1 FROM session_media WHERE session=sessions.id AND camera=1))", params![device,caller,enabled])?;
+                }
+                tx.commit()?;
+                Ok(Json(json!({"camera": enabled && camera})))
             }
             Request::Begin {
+                prefer_grant,
                 target,
                 unattended,
                 camera,
@@ -411,6 +430,13 @@ impl Store {
                 {
                     return Err(DENIED);
                 }
+                // Only the authenticated target advertises readiness. Old desktop-only grants
+                // carry no camera permission, even if both devices use the same account.
+                let unattended = unattended || prefer_grant && self.db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM receiver_presence p JOIN trust t ON t.target=p.device
+                     WHERE p.device=?1 AND t.caller=?2 AND p.camera=?3 AND p.seen>?4
+                     AND (?3=0 OR EXISTS(SELECT 1 FROM camera_trust c WHERE c.target=t.target AND c.caller=t.caller)))",
+                    params![target, device, camera, time-10], |row| row.get::<_,bool>(0))?;
                 if self.db.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE target=?1 AND caller=?2 AND status<2 AND expires>?3 AND COALESCE((SELECT camera FROM session_media WHERE session=sessions.id),0)=?4)", params![target,device,time,camera], |row| row.get(0))? { return Err(CONFLICT); }
                 self.db
                     .execute("DELETE FROM sessions WHERE expires<?", [time - 86400])?;
@@ -427,7 +453,14 @@ impl Store {
                 tx.commit()?;
                 Ok(Json(json!(self.session(&id, device, time)?)))
             }
-            Request::Pending => {
+            Request::Pending { ready } => {
+                if let Some(receiver) = ready {
+                    if guest {
+                        return Err(DENIED);
+                    }
+                    self.db.execute("INSERT INTO receiver_presence VALUES (?,?,?) ON CONFLICT(device,camera) DO UPDATE SET seen=excluded.seen",
+                        params![device, matches!(receiver, snow_rc::protocol::Receiver::Camera), time])?;
+                }
                 let mut statement = self.db.prepare("SELECT id,caller,target,unattended,status,NULL,NULL,COALESCE((SELECT camera FROM session_media WHERE session=sessions.id),0),EXISTS(SELECT 1 FROM invitation_sessions WHERE session=sessions.id) FROM sessions WHERE target=? AND status=0 AND expires>? ORDER BY expires LIMIT 20")?;
                 let sessions = statement
                     .query_map(params![device, time], read_session)?
@@ -1016,6 +1049,7 @@ mod camera_session_tests {
         let ip = "127.0.0.1".parse()?;
         let denied = store.call(
             Request::Begin {
+                prefer_grant: false,
                 target: "host".into(),
                 unattended: true,
                 camera: true,
@@ -1032,6 +1066,7 @@ mod camera_session_tests {
         let pending = store
             .call(
                 Request::Begin {
+                    prefer_grant: false,
                     target: "host".into(),
                     unattended: false,
                     camera: true,
@@ -1046,7 +1081,7 @@ mod camera_session_tests {
         assert!(pending.camera);
         assert_eq!(pending.status, Status::Pending);
         let inbox = store
-            .call(Request::Pending, Some(&host), false, ip)
+            .call(Request::Pending { ready: None }, Some(&host), false, ip)
             .unwrap()
             .0;
         assert_eq!(inbox[0]["camera"], true);
@@ -1128,6 +1163,7 @@ mod camera_session_tests {
             store
                 .call(
                     Request::Begin {
+                        prefer_grant: false,
                         target: "host".into(),
                         unattended: false,
                         camera: false,
@@ -1141,7 +1177,7 @@ mod camera_session_tests {
         )?;
         assert!(!desktop.camera && desktop.status == Status::Pending);
         assert!(
-            matches!(store.call(Request::Begin{target:"host".into(),unattended:false,camera:false},Some(&caller),false,ip),Err(Failure(code,_)) if code==StatusCode::CONFLICT)
+            matches!(store.call(Request::Begin {prefer_grant: false,target:"host".into(),unattended:false,camera:false},Some(&caller),false,ip),Err(Failure(code,_)) if code==StatusCode::CONFLICT)
         );
         let _ = store
             .call(
@@ -1202,6 +1238,7 @@ mod camera_session_tests {
         }
         let ip = "127.0.0.1".parse()?;
         let begin = || Request::Begin {
+            prefer_grant: false,
             target: "host".into(),
             unattended: true,
             camera: false,
@@ -1215,6 +1252,7 @@ mod camera_session_tests {
                 Request::Trust {
                     device: "controller".into(),
                     enabled: true,
+                    camera: false,
                 },
                 Some(&host),
                 false,
@@ -1258,6 +1296,7 @@ mod camera_session_tests {
                 Request::Trust {
                     device: "controller".into(),
                     enabled: false,
+                    camera: false,
                 },
                 Some(&host),
                 false,

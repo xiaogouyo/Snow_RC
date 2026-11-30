@@ -7,9 +7,10 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use image::{ExtendedColorType, codecs::jpeg::JpegEncoder};
 use windows_sys::Win32::{
+    Foundation::POINT,
     Graphics::Gdi::*,
     System::StationsAndDesktops::*,
-    UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+    UI::{HiDpi::*, Input::KeyboardAndMouse::*},
 };
 
 pub fn system_mode() -> bool {
@@ -117,30 +118,54 @@ impl Drop for Capture {
     }
 }
 
-#[cfg(test)]
-pub fn jpeg() -> Result<Vec<u8>> {
-    jpeg_with(super::DisplaySettings::default())
+// Capture borrows a Tokio worker. Restore its previous coordinate system on every exit.
+struct PhysicalPixels(DPI_AWARENESS_CONTEXT);
+
+impl PhysicalPixels {
+    fn enter() -> Result<Self> {
+        let previous =
+            unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        ensure!(!previous.is_null(), "无法切换到物理像素坐标");
+        Ok(Self(previous))
+    }
 }
 
-pub fn jpeg_with(settings: super::DisplaySettings) -> Result<Vec<u8>> {
+impl Drop for PhysicalPixels {
+    fn drop(&mut self) {
+        unsafe {
+            SetThreadDpiAwarenessContext(self.0);
+        }
+    }
+}
+
+pub(super) fn jpeg_with(
+    settings: super::DisplaySettings,
+) -> Result<(Vec<u8>, super::DesktopSource)> {
     ensure!(settings.valid(), "画面设置无效");
     let _desktop = DesktopGuard::attach()?;
+    let _physical_pixels = PhysicalPixels::enter()?;
     let mut capture = Capture {
         screen: null_mut(),
         memory: null_mut(),
         bitmap: null_mut(),
         original: null_mut(),
     };
-    let (width, height, bgra) = unsafe {
-        let source_w = GetSystemMetrics(SM_CXSCREEN);
-        let source_h = GetSystemMetrics(SM_CYSCREEN);
+    let (source, width, height, bgra) = unsafe {
+        let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let mut info: MONITORINFO = zeroed();
+        info.cbSize = size_of::<MONITORINFO>() as u32;
+        ensure!(
+            GetMonitorInfoW(monitor, &mut info) != 0,
+            "无法读取主屏幕尺寸"
+        );
+        let rect = info.rcMonitor;
+        let source_w = rect.right - rect.left;
+        let source_h = rect.bottom - rect.top;
         ensure!(source_w > 0 && source_h > 0, "主屏幕不可用");
-        let scale = (f64::from(settings.width) / f64::from(source_w))
-            .min(f64::from(settings.height) / f64::from(source_h))
-            .min(1.0);
-        // Both live display and MP4 consume this same encoder-aligned image.
-        let width = ((f64::from(source_w) * scale) as i32 & !1).max(2);
-        let height = ((f64::from(source_h) * scale) as i32 & !1).max(2);
+        let source = super::DesktopSource {
+            desktop_pixels: [source_w as u32, source_h as u32],
+        };
+        let [width, height] = source.output_size(settings).map(|d| d as i32);
         capture.screen = GetDC(null_mut());
         ensure!(!capture.screen.is_null(), "无法读取主屏幕");
         capture.memory = CreateCompatibleDC(capture.screen);
@@ -165,7 +190,10 @@ pub fn jpeg_with(settings: super::DisplaySettings) -> Result<Vec<u8>> {
         ensure!(!capture.bitmap.is_null(), "无法创建采集位图");
         capture.original = SelectObject(capture.memory, capture.bitmap);
         ensure!(!capture.original.is_null(), "无法选中采集位图");
-        SetStretchBltMode(capture.memory, COLORONCOLOR);
+        if width != source_w || height != source_h {
+            SetStretchBltMode(capture.memory, HALFTONE);
+            SetBrushOrgEx(capture.memory, 0, 0, null_mut());
+        }
         ensure!(
             StretchBlt(
                 capture.memory,
@@ -174,8 +202,8 @@ pub fn jpeg_with(settings: super::DisplaySettings) -> Result<Vec<u8>> {
                 width,
                 height,
                 capture.screen,
-                0,
-                0,
+                rect.left,
+                rect.top,
                 source_w,
                 source_h,
                 SRCCOPY | CAPTUREBLT
@@ -185,7 +213,7 @@ pub fn jpeg_with(settings: super::DisplaySettings) -> Result<Vec<u8>> {
         GdiFlush();
         let data =
             std::slice::from_raw_parts(pixels.as_ptr().cast::<u8>(), (width * height * 4) as usize);
-        (width as u32, height as u32, data)
+        (source, width as u32, height as u32, data)
     };
     let rgb = bgra
         .as_chunks::<4>()
@@ -200,7 +228,7 @@ pub fn jpeg_with(settings: super::DisplaySettings) -> Result<Vec<u8>> {
         height,
         ExtendedColorType::Rgb8,
     )?;
-    Ok(jpeg)
+    Ok((jpeg, source))
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]

@@ -323,9 +323,9 @@ impl Scheduler {
             sleep(Duration::from_millis(2)).await;
         }
     }
-    pub fn desktop_budget(&self) -> f64 {
+    pub fn desktop_budget(&self, fps: u8) -> f64 {
         let s = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        Self::rate(&s, false, Instant::now()) / f64::from(s.policy.fps(false))
+        Self::rate(&s, false, Instant::now()) / f64::from(fps.max(1))
     }
     pub fn frame(&self, camera: bool, bytes: usize) {
         let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -385,6 +385,7 @@ impl Drop for Lease {
 }
 
 pub struct Governor {
+    requested: Option<crate::remote::DisplaySettings>,
     effective: crate::remote::DisplaySettings,
     last: Instant,
     good: u32,
@@ -392,6 +393,7 @@ pub struct Governor {
 impl Governor {
     pub fn new() -> Self {
         Self {
+            requested: None,
             effective: crate::remote::DisplaySettings::default(),
             last: Instant::now() - Duration::from_secs(1),
             good: 0,
@@ -402,10 +404,9 @@ impl Governor {
         requested: crate::remote::DisplaySettings,
         policy: Policy,
     ) -> crate::remote::DisplaySettings {
-        if !policy.adaptive_desktop {
-            return requested;
-        }
-        if self.effective.width > requested.width || self.effective.quality > requested.quality {
+        if self.requested != Some(requested) || !requested.adaptive_detail(policy) {
+            self.requested = Some(requested);
+            self.good = 0;
             self.effective = requested;
         }
         self.effective
@@ -418,7 +419,7 @@ impl Governor {
         budget: f64,
         policy: Policy,
     ) {
-        if !policy.adaptive_desktop {
+        if !requested.adaptive_detail(policy) {
             return;
         }
         let slow = bytes as f64 > budget * 0.9
@@ -884,8 +885,12 @@ mod tests {
     #[test]
     fn stable_fps_adaptation_has_a_floor_and_manual_override() {
         let mut g = Governor::new();
-        let requested = crate::remote::DisplaySettings::default();
+        let requested = crate::remote::DisplaySettings {
+            quality: 50,
+            ..Default::default()
+        };
         let p = Policy::default();
+        g.settings(requested, p);
         for _ in 0..20 {
             g.last = Instant::now() - Duration::from_secs(1);
             g.observe(requested, 500_000, Duration::from_millis(50), 1000.0, p);

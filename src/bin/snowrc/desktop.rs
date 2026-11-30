@@ -536,6 +536,7 @@ struct Desktop {
     actions: Option<Inbox<String>>,
     camera_activity: Option<Inbox<String>>,
     camera_stop: Option<watch::Sender<bool>>,
+    authorized_camera_peer: Option<String>,
     camera_viewer: Option<remote::Viewer>,
     camera_pending_recent: Option<RecentDevice>,
     network_policy: watch::Sender<crate::network::Policy>,
@@ -707,6 +708,7 @@ impl Desktop {
             actions: None,
             camera_activity: None,
             camera_stop: None,
+            authorized_camera_peer: None,
             camera_viewer: None,
             camera_pending_recent: None,
             network_policy,
@@ -1052,7 +1054,7 @@ impl Desktop {
     fn perform_guest_action(&mut self, backend: Arc<Backend>, action: GuestAction) {
         match action {
             GuestAction::Generate => self.issue_invitation(backend, None),
-            GuestAction::Connect(code) => self.connection(backend, None, code, None, false),
+            GuestAction::Connect(code) => self.connection(backend, None, code, None),
         }
     }
 
@@ -1073,7 +1075,6 @@ impl Desktop {
         session: Option<String>,
         target: String,
         access: Option<Access>,
-        preauthorized_desktop: bool,
     ) {
         let camera = access == Some(Access::Camera) || (session.is_none() && self.outgoing_camera);
         if self.kind_busy(camera) {
@@ -1153,12 +1154,28 @@ impl Desktop {
         } else {
             None
         };
-        let unattended = preauthorized_desktop && session.is_none() && !self.guest && !camera;
         let network = self.network_scheduler.clone();
+        let camera_window = self
+            .authorized_camera_peer
+            .as_ref()
+            .filter(|_| access == Some(Access::Camera))
+            .and_then(|_| self.tray.as_ref().map(tray::Tray::camera_window));
         let task = async move {
+            // Hidden/minimized windows can stop repainting. Observe the indicator
+            // independently throughout both negotiation and capture.
+            let indicator_closed = async {
+                if let Some(window) = camera_window {
+                    while window.visible() && remote::interactive_camera_desktop() {
+                        sleep(Duration::from_millis(200)).await;
+                    }
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
+            tokio::pin!(indicator_closed);
             let hosting = session.is_some();
-            let id = match session {
-                Some(id) => id,
+            let (id, preauthorized) = match session {
+                Some(id) => (id, false),
                 None => {
                     let created = backend
                         .call::<Session>(if invitation {
@@ -1168,8 +1185,9 @@ impl Desktop {
                             }
                         } else {
                             Request::Begin {
+                                prefer_grant: true,
                                 target,
-                                unattended,
+                                unattended: false,
                                 camera,
                             }
                         })
@@ -1182,7 +1200,7 @@ impl Desktop {
                             .await;
                         bail!("服务端不支持摄像头请求，请升级服务端");
                     }
-                    created.id
+                    (created.id, created.unattended)
                 }
             };
             let result = async {
@@ -1195,9 +1213,11 @@ impl Desktop {
                         .await?;
                 } else {
                     if let Some(status) = &connection_status {
-                        status.send_replace(remote::ConnectionStatus::phase(
-                            remote::ConnectionStage::Approval,
-                        ));
+                        status.send_replace(remote::ConnectionStatus::phase(if preauthorized {
+                            remote::ConnectionStage::AuthorizedHost
+                        } else {
+                            remote::ConnectionStage::Approval
+                        }));
                     }
                     timeout(Duration::from_secs(90), async {
                         loop {
@@ -1210,7 +1230,11 @@ impl Desktop {
                         Ok::<(), anyhow::Error>(())
                     })
                     .await
-                    .context("等待确认超时")??;
+                    .context(if preauthorized {
+                        "已授权设备响应超时"
+                    } else {
+                        "等待确认超时"
+                    })??;
                 }
                 if let Some(status) = &connection_status {
                     status.send_replace(remote::ConnectionStatus::phase(
@@ -1220,6 +1244,7 @@ impl Desktop {
                 backend.peer(&id).await
             };
             let ready = tokio::select! {
+                _ = &mut indicator_closed => None,
                 _ = stopped.wait_for(|value| *value) => None,
                 result = timeout(Duration::from_secs(120),result) => Some(result.context("连接协商超时").and_then(|result|result)),
             };
@@ -1228,6 +1253,7 @@ impl Desktop {
                 Some(Err(error)) => Err(error),
                 Some(Ok(peer)) => {
                     let result = tokio::select! {
+                        _ = &mut indicator_closed => Ok("本机窗口已隐藏或锁屏，摄像头共享已停止。".into()),
                         result = async {
                             if let Some(access) = access {
                                 if access==Access::Camera {
@@ -1439,11 +1465,23 @@ impl Desktop {
         self.reference_devices(ui, Some(backend));
     }
 
+    fn camera_receiver_ready(&self) -> bool {
+        self.unattended
+            && !self.guest
+            && self.backend.is_some()
+            && self
+                .tray
+                .as_ref()
+                .is_some_and(|tray| tray.camera_window().visible())
+            && remote::interactive_camera_desktop()
+    }
+
     fn incoming(&mut self, ui: &mut egui::Ui, backend: &Arc<Backend>) {
-        if !self.receive || self.trust.is_some() {
+        let camera_ready = self.camera_receiver_ready();
+        if (!self.receive && !camera_ready) || self.trust.is_some() {
             return;
         }
-        // The independent host owns unattended decisions, even while this UI is closed.
+        // The Windows service handles desktop requests. Only the interactive UI owns cameras.
         if self.snapshot.pending.iter().any(|session| session.camera)
             && !self.camera_scanned
             && self.camera_enumeration.is_none()
@@ -1462,7 +1500,16 @@ impl Desktop {
             .snapshot
             .pending
             .iter()
-            .filter(|session| !session.unattended)
+            .filter(|session| {
+                if session.unattended {
+                    camera_ready
+                        && backend.credentials.as_ref().is_some_and(|credentials| {
+                            session.pending_camera_grant_for(&credentials.device)
+                        })
+                } else {
+                    self.receive
+                }
+            })
             .filter(|session| !busy[usize::from(session.camera)])
         {
             let name = self
@@ -1471,6 +1518,18 @@ impl Desktop {
                 .iter()
                 .find(|device| device.id == session.caller)
                 .map_or(&session.caller, |device| &device.name);
+            if session.unattended {
+                if self.camera_devices.get(self.camera_selected).is_some() {
+                    self.authorized_camera_peer = Some(compact(name, 40));
+                    choice = Some((session.id.clone(), Some(Access::Camera)));
+                    break;
+                }
+                if self.camera_scanned {
+                    choice = Some((session.id.clone(), None));
+                    break;
+                }
+                continue;
+            }
             card().show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
@@ -1539,13 +1598,7 @@ impl Desktop {
         if let Some((id, accept)) = choice {
             self.snapshot.pending.retain(|session| session.id != id);
             if let Some(access) = accept {
-                self.connection(
-                    backend.clone(),
-                    Some(id),
-                    String::new(),
-                    Some(access),
-                    false,
-                );
+                self.connection(backend.clone(), Some(id), String::new(), Some(access));
             } else {
                 let backend = backend.clone();
                 self.start(
@@ -1571,23 +1624,31 @@ impl Desktop {
                     ui.heading("确认无人值守授权");
                     ui.add_space(8.0);
                     ui.label(format!(
-                        "允许 {} 在本机开启无人值守时免确认查看并操作桌面？",
+                        "允许 {} 在无人值守时操作本机桌面和查看摄像头？",
                         compact(&name, 27)
                     ));
+                    ui.label(
+                        "摄像头仅在本机 SnowRC 窗口打开时共享，可随时停止。麦克风仍需单独同意。",
+                    );
                     ui.horizontal(|ui| {
                         if ui
-                            .add_enabled(self.activity.is_none(), primary("确认授权"))
+                            .add_enabled(self.activity.is_none(), primary("授权桌面和摄像头"))
                             .clicked()
                         {
                             self.trust = None;
                             self.start(
                                 async move {
-                                    backend
-                                        .change(Request::Trust {
+                                    let grant: Value = backend
+                                        .call(Request::Trust {
                                             device,
                                             enabled: true,
+                                            camera: true,
                                         })
                                         .await?;
+                                    ensure!(
+                                        grant["camera"] == true,
+                                        "服务器仅支持桌面授权，请先更新服务器。"
+                                    );
                                     Ok("已授权指定设备。".into())
                                 },
                                 "正在授权…",
@@ -1607,6 +1668,7 @@ impl Desktop {
 
 impl Drop for Desktop {
     fn drop(&mut self) {
+        self.stop_all();
         // Signal both recorders before either worker is joined during field drop.
         // Otherwise the second stream can time out while the first drains.
         if let Some(viewer) = &mut self.viewer {
@@ -2005,6 +2067,7 @@ impl eframe::App for Desktop {
                 viewer.finish(&result);
             }
             self.camera_stop = None;
+            self.authorized_camera_peer = None;
             self.microphone = None;
             self.next_refresh = Instant::now();
             match result {
@@ -2058,12 +2121,17 @@ impl eframe::App for Desktop {
             && Instant::now() >= self.next_refresh
             && let Some(backend) = self.backend.clone()
         {
-            let receive = self.receive;
+            let camera_ready = self.camera_receiver_ready();
+            let receive = self.receive || camera_ready;
             self.next_refresh = Instant::now() + Duration::from_secs(2);
             self.refresh = Some(self.runtime.spawn(async move {
                 let devices = backend.call(Request::Devices).await?;
                 let pending = if receive {
-                    backend.call(Request::Pending).await?
+                    backend
+                        .call(Request::Pending {
+                            ready: camera_ready.then_some(snow_rc::protocol::Receiver::Camera),
+                        })
+                        .await?
                 } else {
                     Vec::new()
                 };
@@ -2071,6 +2139,12 @@ impl eframe::App for Desktop {
             }));
         }
 
+        if self.authorized_camera_peer.is_some()
+            && !self.camera_receiver_ready()
+            && let Some(stop) = &self.camera_stop
+        {
+            stop.send_replace(true);
+        }
         self.navigation(ctx);
         self.topbar(ctx);
         self.reference_notice(ctx);

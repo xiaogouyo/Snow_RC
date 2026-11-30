@@ -33,14 +33,21 @@ pub enum Request {
     Trust {
         device: String,
         enabled: bool,
+        #[serde(default)]
+        camera: bool,
     },
     Begin {
         target: String,
+        #[serde(default)]
+        prefer_grant: bool,
         unattended: bool,
         #[serde(default)]
         camera: bool,
     },
-    Pending,
+    Pending {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ready: Option<Receiver>,
+    },
     Decide {
         id: String,
         accept: bool,
@@ -62,6 +69,13 @@ pub enum Request {
     Ice {
         id: String,
     },
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Receiver {
+    Desktop,
+    Camera,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -108,6 +122,47 @@ pub struct Session {
     pub status: Status,
     pub offer: Option<String>,
     pub answer: Option<String>,
+}
+
+impl Session {
+    pub fn pending_camera_grant_for(&self, receiver: &str) -> bool {
+        self.status == Status::Pending
+            && self.camera
+            && self.unattended
+            && !self.invitation
+            && self.target == receiver
+            && self.caller != receiver
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn camera_receiver_requires_a_pending_grant_for_this_target() {
+        let mut s = Session {
+            id: "session".into(),
+            caller: "viewer".into(),
+            target: "host".into(),
+            unattended: true,
+            camera: true,
+            invitation: false,
+            status: Status::Pending,
+            offer: None,
+            answer: None,
+        };
+        assert!(s.pending_camera_grant_for("host"));
+        assert!(!s.pending_camera_grant_for("viewer"));
+        s.invitation = true;
+        assert!(!s.pending_camera_grant_for("host"));
+        s.invitation = false;
+        s.unattended = false;
+        assert!(!s.pending_camera_grant_for("host"));
+        s.unattended = true;
+        s.status = Status::Closed;
+        assert!(!s.pending_camera_grant_for("host"));
+    }
 }
 
 #[derive(Serialize, Deserialize)]

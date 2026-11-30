@@ -344,7 +344,7 @@ mod tests {
             .0,
         )?;
         assert!(
-            matches!(store.lock().unwrap().call(Request::Begin{target:other.device,unattended:false,camera:false},Some(&credentials.token),false,"127.0.0.1".parse()?),Err(Failure(code,_)) if code==StatusCode::FORBIDDEN),
+            matches!(store.lock().unwrap().call(Request::Begin{target:other.device,prefer_grant:false,unattended:false,camera:false},Some(&credentials.token),false,"127.0.0.1".parse()?),Err(Failure(code,_)) if code==StatusCode::FORBIDDEN),
             "Web admin role must never bypass same-account remote authorization"
         );
         assert!(!bootstrap(&store.lock().unwrap().db, email, "admin")?);

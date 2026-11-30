@@ -17,7 +17,7 @@ pub fn guest_operation(request: &Request) -> bool {
             | Request::CancelCode
             | Request::JoinCode { .. }
             | Request::Devices
-            | Request::Pending
+            | Request::Pending { ready: None }
             | Request::Decide { .. }
             | Request::Session { .. }
             | Request::Offer { .. }

@@ -266,7 +266,7 @@ pub(super) fn disable() -> Result<()> {
     bail!("无人值守已关闭，正在等待后台进程退出")
 }
 
-fn permitted(session: &Session, device: &str) -> bool {
+pub(crate) fn permitted(session: &Session, device: &str) -> bool {
     session.target == device
         && session.caller != device
         && session.unattended
@@ -433,7 +433,11 @@ async fn run_host(folder: &Path, config: Config, system: bool) -> Result<()> {
             let backend = backend.clone();
             poll = Some(tokio::spawn(async move {
                 let _: Vec<Device> = backend.call(Request::Devices).await?;
-                backend.call(Request::Pending).await
+                backend
+                    .call(Request::Pending {
+                        ready: Some(snow_rc::protocol::Receiver::Desktop),
+                    })
+                    .await
             }));
         }
     }

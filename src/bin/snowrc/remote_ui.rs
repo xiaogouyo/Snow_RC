@@ -57,9 +57,10 @@ impl Viewer {
             });
             ui.checkbox(
                 &mut policy.adaptive_desktop,
-                "允许远控自适应画质以接近目标帧率",
+                "流畅、均衡模式可自动降低分辨率",
             );
             ui.separator();
+            ui.checkbox(&mut self.show_stats, "显示详细性能统计");
             ui.small("两路同步生效；预算填写被控端可用上传带宽。");
             ui.small("摄像头保留原生画质，优先调整发送频率。");
             ui.small("实际帧率取决于设备、带宽与延迟，无法硬性保证。");
@@ -294,9 +295,52 @@ impl Viewer {
                 }
             });
     }
+    fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
+        self.release();
+        self.fullscreen = !self.fullscreen;
+        self.toolbar_until = Instant::now() + Duration::from_millis(1200);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+    }
+
     pub(super) fn window_chrome(&mut self, ctx: &egui::Context) {
         self.recording_status(ctx);
-        self.network_status(ctx);
+        if ctx.input_mut(|input| {
+            let mut toggle = false;
+            input.events.retain(|event| {
+                if let egui::Event::Key {
+                    key: egui::Key::F11,
+                    pressed,
+                    repeat,
+                    modifiers,
+                    ..
+                } = event
+                    && modifiers.is_none()
+                {
+                    toggle |= *pressed && !*repeat;
+                    return false;
+                }
+                true
+            });
+            toggle
+        }) {
+            self.toggle_fullscreen(ctx);
+        }
+        if self.fullscreen {
+            let now = Instant::now();
+            let pos = ctx.input(|input| input.pointer.hover_pos());
+            let visible = self.toolbar_until > now;
+            if ctx.memory(|memory| memory.any_popup_open())
+                || pos.is_some_and(|p| p.y <= 6.0 || (visible && p.y <= 68.0))
+            {
+                self.toolbar_until = now + Duration::from_millis(1200);
+            }
+            if self.toolbar_until <= now {
+                return;
+            }
+            ctx.request_repaint_after(self.toolbar_until.saturating_duration_since(now));
+        } else if self.show_stats {
+            self.network_status(ctx);
+        }
         if !self.fullscreen {
             egui::TopBottomPanel::top(egui::Id::new(("remote_title", self.camera)))
                 .exact_height(44.0)
@@ -465,10 +509,10 @@ impl Viewer {
                         } else {
                             "全屏"
                         })
+                        .on_hover_text("F11 切换全屏，鼠标移到顶部显示工具栏")
                         .clicked()
                     {
-                        self.fullscreen = !self.fullscreen;
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+                        self.toggle_fullscreen(ctx);
                     }
                     if ui
                         .add(
@@ -496,6 +540,9 @@ impl Viewer {
                     }
                 });
             });
+        if self.fullscreen {
+            return;
+        }
         egui::TopBottomPanel::bottom("remote_hint")
             .show_separator_line(false)
             .frame(
@@ -515,7 +562,11 @@ impl Viewer {
                     );
                     ui.separator();
                     if let Some(texture) = &self.texture {
-                        ui.small(format!("{} × {}", texture.size()[0], texture.size()[1]));
+                        ui.small(format!(
+                            "实收 {} × {}",
+                            texture.size()[0],
+                            texture.size()[1]
+                        ));
                     }
                     ui.small(if self.focused {
                         "正在控制 · Shift + Esc 释放键鼠"
@@ -534,9 +585,45 @@ impl Viewer {
         ui.label(egui::RichText::new("分辨率").color(MUTED));
         let supported = *self.capabilities.borrow() && self.is_active();
         let mut settings = *self.settings.borrow();
-        let before = settings;
+        let source = *self.source.borrow();
+        if let Some(source) = source {
+            let [w, h] = source.desktop_pixels;
+            ui.small(format!("被控端主屏 {w} × {h}"));
+        }
+        if let Some(frame) = &self.texture {
+            let [w, h] = frame.size();
+            ui.small(format!("实收画面 {w} × {h}"));
+        }
+        ui.separator();
+        let mut selected = false;
         ui.add_enabled_ui(supported, |ui| {
+            if let Some(source) = source {
+                let [width, height] = source.desktop_pixels;
+                let native = DisplaySettings {
+                    width,
+                    height,
+                    ..settings
+                };
+                if ui
+                    .add_enabled(
+                        native.valid(),
+                        egui::SelectableLabel::new(
+                            settings == native,
+                            format!("原始分辨率 · {width} × {height}"),
+                        ),
+                    )
+                    .on_disabled_hover_text("原始尺寸超出单帧上限，请选择下方分辨率。")
+                    .clicked()
+                {
+                    settings = native;
+                    selected = true;
+                    ui.close_menu();
+                }
+            }
             for (width, height) in [(1920, 1080), (1600, 900), (1280, 720), (960, 540)] {
+                if source.is_some_and(|s| s.desktop_pixels == [width, height]) {
+                    continue;
+                }
                 if ui
                     .selectable_label(
                         (settings.width, settings.height) == (width, height),
@@ -546,6 +633,7 @@ impl Viewer {
                 {
                     settings.width = width;
                     settings.height = height;
+                    selected = true;
                     ui.close_menu();
                 }
             }
@@ -553,7 +641,13 @@ impl Viewer {
         if !supported {
             ui.small("等待对方支持画面设置；旧版请升级。");
         }
-        if settings != before {
+        if selected {
+            // A manual choice overrides the adaptive resolution preference, including
+            // when the user clicks the same target while receiving a reduced stream.
+            self.network
+                .send_if_modified(|policy| std::mem::replace(&mut policy.adaptive_desktop, false));
+            self.feedback
+                .send_modify(|feedback| feedback.max_width = 1920);
             self.settings.send_replace(settings);
         }
     }
@@ -605,10 +699,10 @@ impl Viewer {
                         } else {
                             "全屏"
                         })
+                        .on_hover_text("F11 切换全屏，鼠标移到顶部显示工具栏")
                         .clicked()
                     {
-                        self.fullscreen = !self.fullscreen;
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+                        self.toggle_fullscreen(ctx);
                     }
                     if ui
                         .button(
@@ -628,6 +722,9 @@ impl Viewer {
                     }
                 });
             });
+        if self.fullscreen {
+            return;
+        }
         egui::TopBottomPanel::bottom("camera_hint")
             .show_separator_line(false)
             .frame(
@@ -670,6 +767,7 @@ impl Viewer {
                 }
             }
         });
+        ui.small("清晰模式保留所选分辨率，带宽不足时降低实际帧率。");
         if settings != before {
             self.settings.send_replace(settings);
         }

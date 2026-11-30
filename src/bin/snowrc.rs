@@ -420,6 +420,7 @@ async fn probe(backend: &Backend, id: &str, peer: &RTCPeerConnection) -> Result<
 async fn connect(backend: &Backend, target: String, unattended: bool) -> Result<(f64, f64)> {
     let session: Session = backend
         .call(Request::Begin {
+            prefer_grant: false,
             target,
             unattended,
             camera: false,
@@ -448,7 +449,7 @@ async fn connect(backend: &Backend, target: String, unattended: bool) -> Result<
 async fn host(backend: &Backend, unattended: bool) -> Result<()> {
     println!("Ready to receive connections. Press Ctrl+C to stop.");
     loop {
-        let pending: Vec<Session> = backend.call(Request::Pending).await?;
+        let pending: Vec<Session> = backend.call(Request::Pending { ready: None }).await?;
         for session in pending {
             let accept = if session.unattended {
                 unattended
@@ -629,6 +630,7 @@ async fn cli(args: Args) -> Result<()> {
                 .change(Request::Trust {
                     device,
                     enabled: true,
+                    camera: false,
                 })
                 .await?
         }
@@ -637,6 +639,7 @@ async fn cli(args: Args) -> Result<()> {
                 .change(Request::Trust {
                     device,
                     enabled: false,
+                    camera: false,
                 })
                 .await?
         }

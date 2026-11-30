@@ -89,6 +89,18 @@ fn button(ui: &mut egui::Ui, rect: egui::Rect, enabled: bool, label: &str) -> eg
 
 impl Desktop {
     pub(super) fn reference_notice(&mut self, ctx: &egui::Context) {
+        if let Some(peer) = &self.authorized_camera_peer {
+            egui::TopBottomPanel::top("active_camera_share").show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.colored_label(ACCENT, format!("正在向 {peer} 共享本机摄像头"));
+                    if ui.button("停止共享摄像头").clicked()
+                        && let Some(stop) = &self.camera_stop
+                    {
+                        stop.send_replace(true);
+                    }
+                });
+            });
+        }
         if self.status.is_empty() && self.stop.is_none() && self.camera_stop.is_none() {
             return;
         }
@@ -613,10 +625,10 @@ impl Desktop {
                 if let Ok(invitation) =
                     join_identifier(&self.remote_code, &self.remote_verification)
                 {
-                    self.connection(backend.clone(), None, invitation, None, false);
+                    self.connection(backend.clone(), None, invitation, None);
                 } else {
                     match account_target(&self.remote_code, &self.remote_verification) {
-                        Ok(target) => self.connection(backend.clone(), None, target, None, false),
+                        Ok(target) => self.connection(backend.clone(), None, target, None),
                         Err(error) => self.message(error.to_string(), true),
                     }
                 }
@@ -722,7 +734,7 @@ impl Desktop {
                 && ready
                 && let Some(backend) = account
             {
-                self.connection(backend.clone(), None, entry.device.clone(), None, false);
+                self.connection(backend.clone(), None, entry.device.clone(), None);
             }
         }
     }
@@ -1295,7 +1307,7 @@ impl Desktop {
                 ),
                 (
                     879.0,
-                    "在「我的设备 → 设备详情」授权控制端；摄像头和麦克风仍需确认。",
+                    "可在「我的设备 → 设备详情」授权控制端。摄像头需要本机打开 SnowRC 窗口，麦克风单独确认。",
                 ),
             ] {
                 text(ui, o + egui::vec2(0.0, y), label, 12.0, MUTED, false);
@@ -2286,21 +2298,13 @@ impl Desktop {
             for (camera, label) in [(false, "远程桌面"), (true, "摄像头")] {
                 let enabled = online && !self.kind_busy(camera);
                 if action(ui, enabled, label, egui::vec2(88.0, 32.0)).clicked() && enabled {
-                    connect = Some((camera, false));
+                    connect = Some(camera);
                 }
             }
-            let available = online && !self.kind_busy(false);
-            if action(ui, available, "已授权桌面", egui::vec2(98.0, 32.0))
-                .on_hover_text("使用对方已授予本机的无人值守权限连接桌面")
-                .clicked()
-                && available
-            {
-                connect = Some((false, true));
-            }
         });
-        if let Some((camera, preauthorized)) = connect {
+        if let Some(camera) = connect {
             self.outgoing_camera = camera;
-            self.connection(backend.clone(), None, id.clone(), None, preauthorized);
+            self.connection(backend.clone(), None, id.clone(), None);
         }
         if !online {
             ui.colored_label(MUTED, "设备离线，上线后可连接。");
@@ -2309,10 +2313,16 @@ impl Desktop {
         ui.separator();
         ui.add_space(8.0);
         ui.colored_label(INK, "本机访问授权");
-        ui.colored_label(MUTED, "授权后，此设备可在本机开启无人值守时连接本机桌面。");
-        ui.add_enabled_ui(!self.any_activity(), |ui| {
+        ui.colored_label(
+            MUTED,
+            "授权后，此设备可在本机开启无人值守时连接桌面和摄像头。",
+        );
+        ui.add_enabled_ui(self.actions.is_none(), |ui| {
             ui.horizontal_wrapped(|ui| {
-                if ui.link("授权此设备").clicked() {
+                if ui
+                    .add_enabled(!self.any_activity(), egui::Link::new("授权此设备"))
+                    .clicked()
+                {
                     self.trust = Some((id.clone(), name));
                 }
                 ui.add_space(8.0);
@@ -2324,6 +2334,7 @@ impl Desktop {
                                 .change(Request::Trust {
                                     device: id,
                                     enabled: false,
+                                    camera: false,
                                 })
                                 .await?;
                             Ok("已撤销无人值守授权。".into())
@@ -2421,13 +2432,13 @@ mod device_page_tests {
             "设备详情",
             "other-id",
             "远程桌面",
-            "已授权桌面",
             "摄像头",
             "设备离线，上线后可连接。",
             "授权此设备",
         ] {
             assert!(selected.iter().any(|(s, _)| s == label), "missing {label}");
         }
+        assert!(!selected.iter().any(|(s, _)| s == "已授权桌面"));
         desktop.device_filter = 1;
         frame(&mut desktop, vec![]);
         assert_eq!(desktop.details_device.as_deref(), Some("own-id"));

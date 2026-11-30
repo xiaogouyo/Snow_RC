@@ -61,6 +61,13 @@ impl Status {
     }
 }
 
+pub(super) struct CameraWindow(usize);
+impl CameraWindow {
+    pub(super) fn visible(&self) -> bool {
+        unsafe { IsWindowVisible(self.0 as HWND) != 0 && IsIconic(self.0 as HWND) == 0 }
+    }
+}
+
 pub(super) struct Tray {
     root: usize,
     owner: usize,
@@ -172,6 +179,9 @@ impl Tray {
             ShowWindow(self.root as HWND, SW_HIDE);
         }
         true
+    }
+    pub(super) fn camera_window(&self) -> CameraWindow {
+        CameraWindow(self.root)
     }
     pub(super) fn hidden(&self) -> bool {
         unsafe { IsWindowVisible(self.root as HWND) == 0 }
