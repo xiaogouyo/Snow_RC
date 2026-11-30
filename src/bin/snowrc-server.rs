@@ -168,61 +168,7 @@ impl Store {
                 tx.commit()?;
                 Ok(Json(json!({})))
             }
-            Request::Login {
-                email,
-                password,
-                name,
-            } => {
-                if email.trim().to_ascii_lowercase().starts_with(GUEST_PREFIX) {
-                    return Err(LOGIN);
-                }
-                let name = name.trim();
-                if name.is_empty()
-                    || name.len() > 80
-                    || name.chars().any(char::is_control)
-                    || password.len() > 128
-                {
-                    return Err(BAD);
-                }
-                let stored: String = self
-                    .db
-                    .query_row(
-                        "SELECT password FROM accounts WHERE email=?",
-                        [email.trim().to_ascii_lowercase()],
-                        |row| row.get(0),
-                    )
-                    .optional()?
-                    .ok_or(LOGIN)?;
-                Argon2::default()
-                    .verify_password(
-                        password.as_bytes(),
-                        &PasswordHash::new(&stored).map_err(|_| LOGIN)?,
-                    )
-                    .map_err(|_| LOGIN)?;
-                let address = email.trim().to_ascii_lowercase();
-                let security = identity::security(&self.db, &address)?;
-                if security.must_change {
-                    return Ok(Json(identity::challenge(
-                        &self.db,
-                        &address,
-                        security.revision,
-                    )?));
-                }
-                let device = Uuid::new_v4().to_string();
-                let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-                self.db.execute(
-                    "INSERT INTO devices VALUES (?,?,?,?,?,?)",
-                    params![
-                        device,
-                        email.trim().to_ascii_lowercase(),
-                        name,
-                        token_hash(&token),
-                        time + 30 * 86400,
-                        time
-                    ],
-                )?;
-                Ok(Json(json!(Credentials { device, token })))
-            }
+            Request::Login { .. } => Err(BAD), // Dispatched outside the store lock by handle.
             request => {
                 let bearer = bearer.filter(|value| value.len() == 64).ok_or(LOGIN)?;
                 let (device, email): (String, String) = self
@@ -656,11 +602,23 @@ async fn handle(
         None
     };
     let permit = state.slots.try_acquire_owned().map_err(|_| BUSY)?;
+    if let Request::Login {
+        email,
+        password,
+        name,
+    } = request
+    {
+        return identity::login_job(move || {
+            let _permit = permit;
+            identity::device_login(&state.store, &email, &password, &name)
+        })
+        .await;
+    }
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let _guest_permit = guest_permit;
         let store=state.store.lock().map_err(|_| INTERNAL)?;
-        if public_account && !matches!(request,Request::Login{..}){
+        if public_account {
             let token=bearer.as_deref().ok_or(LOGIN)?;
             let allowed:bool=store.db.query_row("SELECT EXISTS(SELECT 1 FROM devices WHERE token=? AND expires>? AND email NOT LIKE 'guest:%')",params![token_hash(token),now()],|r|r.get(0))?;if !allowed{return Err(LOGIN);}
         }

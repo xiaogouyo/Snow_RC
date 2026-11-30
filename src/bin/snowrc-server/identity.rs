@@ -28,25 +28,113 @@ pub(super) fn security(db: &Connection, email: &str) -> Result<Security, Failure
         .optional()?
         .unwrap_or_default())
 }
-pub(super) fn verify(db: &Connection, email: &str, password: &str) -> Result<Security, Failure> {
-    if password.is_empty() || password.len() > 128 {
-        return Err(LOGIN);
-    }
-    let stored: String = db
+pub(super) fn stored_hash(db: &Connection, email: &str) -> Result<Option<String>, Failure> {
+    Ok(db
         .query_row(
             "SELECT password FROM accounts WHERE email=?",
             [email],
             |r| r.get(0),
         )
-        .optional()?
-        .ok_or(LOGIN)?;
+        .optional()?)
+}
+
+pub(super) fn verify_hash(stored: &str, password: &str) -> Result<(), Failure> {
+    if password.is_empty() || password.len() > 128 {
+        return Err(LOGIN);
+    }
     Argon2::default()
         .verify_password(
             password.as_bytes(),
-            &PasswordHash::new(&stored).map_err(|_| LOGIN)?,
+            &PasswordHash::new(stored).map_err(|_| LOGIN)?,
         )
-        .map_err(|_| LOGIN)?;
+        .map_err(|_| LOGIN)
+}
+
+pub(super) fn verify(db: &Connection, email: &str, password: &str) -> Result<Security, Failure> {
+    verify_hash(&stored_hash(db, email)?.ok_or(LOGIN)?, password)?;
     security(db, email)
+}
+
+// The caller holds the store lock from this check through credential issuance.
+pub(super) fn checked_security(
+    db: &Connection,
+    email: &str,
+    verified: &str,
+) -> Result<Security, Failure> {
+    db.query_row(
+        "SELECT coalesce(s.web_admin,0),coalesce(s.must_change,0),coalesce(s.revision,0)
+         FROM accounts a LEFT JOIN account_security s ON s.email=a.email
+         WHERE a.email=?1 AND a.password=?2",
+        params![email, verified],
+        |r| {
+            Ok(Security {
+                web_admin: r.get(0)?,
+                must_change: r.get(1)?,
+                revision: r.get(2)?,
+            })
+        },
+    )
+    .optional()?
+    .ok_or(LOGIN)
+}
+
+pub(super) async fn login_job<T: Send + 'static>(
+    job: impl FnOnce() -> Result<T, Failure> + Send + 'static,
+) -> Result<T, Failure> {
+    use std::sync::LazyLock;
+    use tokio::sync::Semaphore;
+    // Reserve capacity for non-login RPCs and bound hash memory on small hosts.
+    static QUEUE: Semaphore = Semaphore::const_new(16);
+    static WORKERS: LazyLock<Semaphore> = LazyLock::new(|| {
+        Semaphore::new(std::thread::available_parallelism().map_or(1, |n| n.get().min(2)))
+    });
+    let admitted = QUEUE
+        .try_acquire()
+        .map_err(|_| Failure(StatusCode::TOO_MANY_REQUESTS, "登录服务繁忙，请稍后重试。"))?;
+    let worker = WORKERS.acquire().await.map_err(|_| INTERNAL)?;
+    tokio::task::spawn_blocking(move || {
+        let _permits = (admitted, worker);
+        job()
+    })
+    .await
+    .map_err(|_| INTERNAL)?
+}
+
+pub(super) fn device_login(store: &Mutex<Store>, email: &str, password: &str, name: &str) -> Reply {
+    let email = email.trim().to_ascii_lowercase();
+    let name = name.trim();
+    if email.starts_with(GUEST_PREFIX) {
+        return Err(LOGIN);
+    }
+    if name.is_empty()
+        || name.len() > 80
+        || name.chars().any(char::is_control)
+        || password.len() > 128
+    {
+        return Err(BAD);
+    }
+    let stored = stored_hash(&store.lock().map_err(|_| INTERNAL)?.db, &email)?.ok_or(LOGIN)?;
+    verify_hash(&stored, password)?;
+    let store = store.lock().map_err(|_| INTERNAL)?;
+    let security = checked_security(&store.db, &email, &stored)?;
+    if security.must_change {
+        return Ok(Json(challenge(&store.db, &email, security.revision)?));
+    }
+    let device = Uuid::new_v4().to_string();
+    let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    let time = now();
+    store.db.execute(
+        "INSERT INTO devices VALUES (?,?,?,?,?,?)",
+        params![
+            device,
+            email,
+            name,
+            token_hash(&token),
+            time + 30 * 86400,
+            time
+        ],
+    )?;
+    Ok(Json(json!(Credentials { device, token })))
 }
 fn hash(password: &str) -> Result<String, Failure> {
     Ok(Argon2::default()
@@ -108,14 +196,22 @@ pub(super) fn rotate(
     db: &Connection,
     email: &str,
     revision: i64,
+    current_password: Option<&str>,
     password: &str,
 ) -> Result<(), Failure> {
+    if let Some(current) = current_password {
+        verify(db, email, current)?;
+    }
     validate_new_password(password)?;
     let state = security(db, email)?;
     if state.revision != revision {
         return Err(LOGIN);
     }
-    if verify(db, email, password).is_ok() {
+    let reused = match current_password {
+        Some(current) => current == password,
+        None => verify(db, email, password).is_ok(),
+    };
+    if reused {
         return Err(Failure(StatusCode::BAD_REQUEST, "新密码不能与原密码相同"));
     }
     let encoded = hash(password)?;
@@ -149,12 +245,39 @@ pub(super) fn change(db: &Connection, ticket: &str, password: &str) -> Result<()
     if !security(db, &email)?.must_change {
         return Err(LOGIN);
     }
-    rotate(db, &email, revision, password)
+    rotate(db, &email, revision, None, password)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rotation_invalidates_an_inflight_password_verification() -> Result<()> {
+        let store = Store::new(
+            Connection::open_in_memory()?,
+            Config {
+                stun: None,
+                turn: None,
+            },
+        )?;
+        let db = &store.db;
+        let email = "race@example.test";
+        let previous = "Previous9!Password";
+        let next = "Changed4!Password";
+        bootstrap(db, email, previous)?;
+        let snapshot = stored_hash(db, email).unwrap().unwrap();
+        verify_hash(&snapshot, previous).unwrap();
+        assert!(rotate(db, email, 1, Some("incorrect"), next).is_err());
+        assert!(rotate(db, email, 1, Some(previous), previous).is_err());
+        assert!(checked_security(db, email, &snapshot).unwrap().must_change);
+        rotate(db, email, 1, Some(previous), next).unwrap();
+        assert!(matches!(
+            checked_security(db, email, &snapshot),
+            Err(Failure(StatusCode::UNAUTHORIZED, _))
+        ));
+        assert!(verify(db, email, next).unwrap().web_admin);
+        Ok(())
+    }
     #[test]
     fn bootstrap_is_idempotent_and_change_ticket_cannot_be_remote_credentials() -> Result<()> {
         let store = Store::new(
@@ -164,56 +287,39 @@ mod tests {
                 turn: None,
             },
         )?;
+        let store = Mutex::new(store);
         let email = "admin@example.test";
-        assert!(bootstrap(&store.db, email, "admin")?);
-        assert!(!bootstrap(&store.db, email, "replacement")?);
-        let before = security(&store.db, email).unwrap();
+        assert!(bootstrap(&store.lock().unwrap().db, email, "admin")?);
+        assert!(!bootstrap(&store.lock().unwrap().db, email, "replacement")?);
+        let before = security(&store.lock().unwrap().db, email).unwrap();
         assert!(before.web_admin && before.must_change);
-        let reply = store
-            .call(
-                Request::Login {
-                    email: email.into(),
-                    password: "admin".into(),
-                    name: "test".into(),
-                },
-                None,
-                false,
-                "127.0.0.1".parse()?,
-            )
-            .unwrap()
-            .0;
+        let reply = device_login(&store, email, "admin", "test").unwrap().0;
         let ticket = reply["ticket"].as_str().unwrap();
         assert!(reply.get("token").is_none());
         assert!(reply.get("device").is_none());
         assert!(
             store
+                .lock()
+                .unwrap()
                 .call(Request::Devices, Some(ticket), false, "127.0.0.1".parse()?)
                 .is_err()
         );
-        assert!(change(&store.db, ticket, "admin").is_err());
-        assert!(change(&store.db, ticket, "密码密码密码密码").is_err());
-        change(&store.db, ticket, "new-password-2026").unwrap();
-        assert!(change(&store.db, ticket, "another-password-2026").is_err());
-        let state = verify(&store.db, email, "new-password-2026").unwrap();
+        assert!(change(&store.lock().unwrap().db, ticket, "admin").is_err());
+        assert!(change(&store.lock().unwrap().db, ticket, "密码密码密码密码").is_err());
+        change(&store.lock().unwrap().db, ticket, "new-password-2026").unwrap();
+        assert!(change(&store.lock().unwrap().db, ticket, "another-password-2026").is_err());
+        let state = verify(&store.lock().unwrap().db, email, "new-password-2026").unwrap();
         assert!(state.web_admin && !state.must_change);
-        assert!(verify(&store.db, email, "admin").is_err());
+        assert!(verify(&store.lock().unwrap().db, email, "admin").is_err());
         let credentials: Credentials = serde_json::from_value(
-            store
-                .call(
-                    Request::Login {
-                        email: email.into(),
-                        password: "new-password-2026".into(),
-                        name: "app user".into(),
-                    },
-                    None,
-                    false,
-                    "127.0.0.1".parse()?,
-                )
+            device_login(&store, email, "new-password-2026", "app user")
                 .unwrap()
                 .0,
         )?;
         assert!(
             store
+                .lock()
+                .unwrap()
                 .call(
                     Request::Devices,
                     Some(&credentials.token),
@@ -223,31 +329,26 @@ mod tests {
                 .is_ok()
         );
         let normal = hash("normal-password-2026").unwrap();
-        store.db.execute(
+        store.lock().unwrap().db.execute(
             "INSERT INTO accounts VALUES ('normal@example.test',?)",
             [normal],
         )?;
         let other: Credentials = serde_json::from_value(
-            store
-                .call(
-                    Request::Login {
-                        email: "normal@example.test".into(),
-                        password: "normal-password-2026".into(),
-                        name: "other owner".into(),
-                    },
-                    None,
-                    false,
-                    "127.0.0.1".parse()?,
-                )
-                .unwrap()
-                .0,
+            device_login(
+                &store,
+                "normal@example.test",
+                "normal-password-2026",
+                "other owner",
+            )
+            .unwrap()
+            .0,
         )?;
         assert!(
-            matches!(store.call(Request::Begin{target:other.device,unattended:false,camera:false},Some(&credentials.token),false,"127.0.0.1".parse()?),Err(Failure(code,_)) if code==StatusCode::FORBIDDEN),
+            matches!(store.lock().unwrap().call(Request::Begin{target:other.device,unattended:false,camera:false},Some(&credentials.token),false,"127.0.0.1".parse()?),Err(Failure(code,_)) if code==StatusCode::FORBIDDEN),
             "Web admin role must never bypass same-account remote authorization"
         );
-        assert!(!bootstrap(&store.db, email, "admin")?);
-        assert!(verify(&store.db, email, "admin").is_err());
+        assert!(!bootstrap(&store.lock().unwrap().db, email, "admin")?);
+        assert!(verify(&store.lock().unwrap().db, email, "admin").is_err());
         Ok(())
     }
 }

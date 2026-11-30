@@ -242,35 +242,39 @@ async fn login(
         attempts.push(Instant::now());
     }
     let verifier = admin.clone();
-    let accepted = tokio::task::spawn_blocking(move || -> Option<Option<(String, i64)>> {
+    let accepted = identity::login_job(move || {
         let address = form.username.trim().to_ascii_lowercase();
-        let store = verifier.store.lock().ok()?;
-        let exists: bool = store
-            .db
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM accounts WHERE email=?)",
-                [&address],
-                |r| r.get(0),
-            )
-            .ok()?;
-        if exists {
-            let security = identity::verify(&store.db, &address, &form.password).ok()?;
+        let stored =
+            identity::stored_hash(&verifier.store.lock().map_err(|_| INTERNAL)?.db, &address)?;
+        if let Some(hash) = stored {
+            identity::verify_hash(&hash, &form.password)?;
+            let store = verifier.store.lock().map_err(|_| INTERNAL)?;
+            let security = identity::checked_security(&store.db, &address, &hash)?;
             return security
                 .web_admin
-                .then_some(Some((address, security.revision)));
+                .then_some(Some((address, security.revision)))
+                .ok_or(LOGIN);
         }
-        drop(store);
-        let verified = PasswordHash::new(&verifier.hash).is_ok_and(|hash| {
-            Argon2::default()
-                .verify_password(form.password.as_bytes(), &hash)
-                .is_ok()
-        });
-        (verified && !verifier.name.is_empty() && form.username == verifier.name).then_some(None)
+        identity::verify_hash(&verifier.hash, &form.password)?;
+        if verifier.name.is_empty() || verifier.name != form.username {
+            return Err(LOGIN);
+        }
+        let store = verifier.store.lock().map_err(|_| INTERNAL)?;
+        if identity::stored_hash(&store.db, &address)?.is_some() {
+            return Err(LOGIN);
+        }
+        Ok(None)
     })
-    .await
-    .unwrap_or(None);
-    let Some(principal) = accepted else {
-        return login_page(StatusCode::UNAUTHORIZED, "用户名或密码不正确。");
+    .await;
+    let principal = match accepted {
+        Ok(identity) => identity,
+        Err(Failure(StatusCode::UNAUTHORIZED, _)) => {
+            return login_page(StatusCode::UNAUTHORIZED, "用户名或密码不正确。");
+        }
+        Err(Failure(status, _)) if status == StatusCode::TOO_MANY_REQUESTS => {
+            return login_page(status, "登录服务繁忙，请稍后重试。");
+        }
+        Err(_) => return safe(StatusCode::INTERNAL_SERVER_ERROR),
     };
     let token = random_token();
     let Ok(mut sessions) = admin.sessions.lock() else {
@@ -521,10 +525,13 @@ async fn change_password(
     let worker = admin.clone();
     let result = tokio::task::spawn_blocking(move || {
         let store = worker.store.lock().map_err(|_| INTERNAL)?;
-        if !session.must_change {
-            identity::verify(&store.db, &account, &form.current_password)?;
-        }
-        identity::rotate(&store.db, &account, revision, &form.new_password)
+        identity::rotate(
+            &store.db,
+            &account,
+            revision,
+            (!session.must_change).then_some(form.current_password.as_str()),
+            &form.new_password,
+        )
     })
     .await;
     match result {
@@ -691,27 +698,26 @@ mod tests {
     #[tokio::test]
     async fn client_tokens_never_authenticate_the_admin_browser() {
         let admin = fixture();
-        let token = {
-            let store = admin.store.lock().unwrap();
-            identity::rotate(&store.db, "admin@example.test", 1, "new-password-2026").unwrap();
-            let c: Credentials = serde_json::from_value(
-                store
-                    .call(
-                        Request::Login {
-                            email: "admin@example.test".into(),
-                            password: "new-password-2026".into(),
-                            name: "ordinary remote app".into(),
-                        },
-                        None,
-                        false,
-                        "127.0.0.1".parse().unwrap(),
-                    )
-                    .unwrap()
-                    .0,
+        identity::rotate(
+            &admin.store.lock().unwrap().db,
+            "admin@example.test",
+            1,
+            None,
+            "new-password-2026",
+        )
+        .unwrap();
+        let credentials: Credentials = serde_json::from_value(
+            identity::device_login(
+                &admin.store,
+                "admin@example.test",
+                "new-password-2026",
+                "ordinary remote app",
             )
-            .unwrap();
-            c.token
-        };
+            .unwrap()
+            .0,
+        )
+        .unwrap();
+        let token = credentials.token;
         let mut headers = origin();
         headers.insert(
             header::AUTHORIZATION,
