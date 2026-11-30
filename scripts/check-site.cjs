@@ -6,7 +6,7 @@ const expectedHash = process.argv[3];
 const expectedSetupHash = process.argv[4];
 const results = [];
 async function request(path, options = {}) {
-  return fetch(new URL(path, origin), { ...options, signal: AbortSignal.timeout(15000) });
+  return fetch(new URL(path, origin), { signal: AbortSignal.timeout(15000), ...options });
 }
 async function post(path, body, expected) {
   const response = await request(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
@@ -64,8 +64,9 @@ async function post(path, body, expected) {
     const range = await request(path, { headers: { Range: 'bytes=0-1' } });
     assert.equal(range.status, 206, path);
     assert.equal(Buffer.from(await range.arrayBuffer()).toString(), 'MZ', path);
-    if (name === 'SnowRC-windows-x64.exe') assert.ok(range.headers.get('content-disposition')?.includes('SnowRC.exe'));
-    const file = await request(path);
+    const downloadName = name === 'SnowRC-windows-x64.exe' ? 'SnowRC.exe' : name;
+    assert.equal(range.headers.get('content-disposition'), `attachment; filename=${downloadName}`, path);
+    const file = await request(path, { signal: AbortSignal.timeout(120000) });
     assert.equal(file.status, 200, path);
     const digest = createHash('sha256').update(Buffer.from(await file.arrayBuffer())).digest('hex');
     assert.equal(digest, hashes.get(name), path);
