@@ -153,8 +153,11 @@ impl Tray {
         })
     }
 
+    pub(super) fn available(&self) -> bool {
+        self.available.load(Ordering::Acquire)
+    }
     pub(super) fn hide(&self) -> bool {
-        if !self.available.load(Ordering::Acquire) {
+        if !self.available() {
             return false;
         }
         unsafe {
@@ -645,6 +648,11 @@ mod tests {
         };
         for unattended in [false, true] {
             desktop.unattended = unattended;
+            desktop.close_behavior = if unattended {
+                super::super::CloseBehavior::Exit
+            } else {
+                super::super::CloseBehavior::Tray
+            };
             unsafe {
                 ShowWindow(root, SW_SHOWNOACTIVATE);
             }

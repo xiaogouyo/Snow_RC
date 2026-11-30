@@ -302,12 +302,7 @@ impl Desktop {
                         "最大化 / 还原",
                         egui::ViewportCommand::Maximized(!maximized),
                     ),
-                    (
-                        2,
-                        Icon::Close,
-                        "关闭主窗口并收起到托盘",
-                        egui::ViewportCommand::Close,
-                    ),
+                    (2, Icon::Close, "关闭主窗口", egui::ViewportCommand::Close),
                 ] {
                     if icon_button(
                         ui,
@@ -1115,11 +1110,28 @@ impl Desktop {
             }
             text(
                 ui,
-                o + egui::vec2(0.0, 401.0),
-                "默认跟随系统设置，可在此调整。",
-                12.0,
-                MUTED,
+                o + egui::vec2(0.0, 400.0),
+                "有人值守时关闭主窗口",
+                14.0,
+                INK,
                 false,
+            );
+            ui.scope_builder(
+                egui::UiBuilder::new().max_rect(at(o, w - 235.0, 398.0, 235.0, 28.0)),
+                |ui| {
+                    ui.horizontal(|ui| {
+                        for (behavior, label) in CloseBehavior::OPTIONS {
+                            if ui
+                                .selectable_label(self.close_behavior == behavior, label)
+                                .clicked()
+                                && self.close_behavior != behavior
+                                && let Err(error) = self.save_close_behavior(behavior)
+                            {
+                                self.message(format!("无法保存关闭偏好：{error}"), true);
+                            }
+                        }
+                    });
+                },
             );
             separator(ui, o, w, 433.0);
             text(ui, o + egui::vec2(0.0, 460.0), "本地录像", 18.0, INK, true);

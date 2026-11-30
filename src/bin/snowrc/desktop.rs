@@ -12,6 +12,9 @@ mod account_password;
 pub(super) mod background;
 #[path = "branding.rs"]
 pub(super) mod branding;
+#[path = "close_behavior.rs"]
+mod close_behavior;
+use close_behavior::{CloseBehavior, ClosePrompt};
 #[path = "ui.rs"]
 pub(super) mod design;
 #[path = "screens.rs"]
@@ -496,6 +499,8 @@ struct Snapshot {
 struct Desktop {
     tray: Option<tray::Tray>,
     quitting: bool,
+    close_behavior: CloseBehavior,
+    close_prompt: Option<ClosePrompt>,
     service_status: String,
     transition_timeout: bool,
     scroll_to_background: bool,
@@ -652,6 +657,10 @@ impl Desktop {
         let mut desktop = Self {
             tray: None,
             quitting: false,
+            close_behavior: data_folder()
+                .map(|dir| CloseBehavior::load(&dir))
+                .unwrap_or_default(),
+            close_prompt: None,
             service_status: String::new(),
             transition_timeout: false,
             scroll_to_background: false,
@@ -1292,10 +1301,7 @@ impl Desktop {
                 self.message(format!("托盘操作失败：{error}"), true);
             }
         }
-        if !self.quitting
-            && ctx.input(|i| i.viewport().close_requested())
-            && self.tray.as_ref().is_some_and(tray::Tray::hide)
-        {
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_main_close() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
     }
@@ -2027,10 +2033,14 @@ impl eframe::App for Desktop {
             self.network_policy
                 .send_modify(|p| *p = p.focus(true, false));
         }
-        self.confirm_trust(ctx);
-        self.microphone_permission(ctx);
-        self.login_modal(ctx);
-        self.password_change_modal(ctx);
+        if self.close_prompt.is_some() {
+            self.close_dialog(ctx);
+        } else {
+            self.confirm_trust(ctx);
+            self.microphone_permission(ctx);
+            self.login_modal(ctx);
+            self.password_change_modal(ctx);
+        }
         // Network jobs are polled promptly; a disconnected idle window has no timer.
         let interval = if self.camera_viewer.as_ref().is_some_and(|v| v.is_active())
             || self
