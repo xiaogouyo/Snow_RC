@@ -506,6 +506,7 @@ async fn same_account_authorization_and_data_channel() -> Result<()> {
     api.expect(
         Some(&other),
         Request::Begin {
+            prefer_grant: false,
             target: host.device.clone(),
             unattended: false,
             camera: false,
@@ -516,6 +517,7 @@ async fn same_account_authorization_and_data_channel() -> Result<()> {
     api.expect(
         Some(&caller),
         Request::Begin {
+            prefer_grant: false,
             target: host.device.clone(),
             unattended: true,
             camera: false,
@@ -527,6 +529,7 @@ async fn same_account_authorization_and_data_channel() -> Result<()> {
         api.expect(
             Some(&caller),
             Request::Begin {
+                prefer_grant: false,
                 target: host.device.clone(),
                 unattended: false,
                 camera: false,
@@ -588,6 +591,7 @@ async fn same_account_authorization_and_data_channel() -> Result<()> {
     api.expect(
         Some(&host),
         Request::Trust {
+            camera: false,
             device: caller.device.clone(),
             enabled: true,
         },
@@ -598,6 +602,7 @@ async fn same_account_authorization_and_data_channel() -> Result<()> {
         api.expect(
             Some(&caller),
             Request::Begin {
+                prefer_grant: false,
                 target: host.device.clone(),
                 unattended: true,
                 camera: false,
@@ -618,6 +623,7 @@ async fn same_account_authorization_and_data_channel() -> Result<()> {
     api.expect(
         Some(&host),
         Request::Trust {
+            camera: false,
             device: caller.device.clone(),
             enabled: false,
         },
@@ -636,6 +642,7 @@ async fn same_account_authorization_and_data_channel() -> Result<()> {
     api.expect(
         Some(&host),
         Request::Trust {
+            camera: false,
             device: caller.device,
             enabled: true,
         },
@@ -700,6 +707,7 @@ async fn verify_guest_flow(api: &Api) -> Result<()> {
     api.expect(
         Some(&receiver),
         Request::Trust {
+            camera: false,
             device: caller.device.clone(),
             enabled: true,
         },

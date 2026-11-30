@@ -184,7 +184,6 @@ pub struct Viewer {
     feedback_next: Instant,
     feedback_good: u8,
     feedback_desired: f64,
-    feedback_hold: Instant,
     display_hz: f64,
     network: watch::Sender<crate::network::Policy>,
     network_supported: watch::Receiver<bool>,
@@ -278,7 +277,6 @@ impl Viewer {
                 feedback_next: Instant::now(),
                 feedback_good: 0,
                 feedback_desired: 0.0,
-                feedback_hold: Instant::now() + Duration::from_secs(4),
                 display_hz: 60.0,
                 network,
                 network_supported: supported_rx,
@@ -387,6 +385,11 @@ impl Viewer {
         self.stop_recording();
         let stage = self.status.borrow().stage;
         self.release();
+        // A peer can send its capture error immediately before closing SCTP.
+        // Preserve that first failure when the task finishes cleaning up.
+        if stage == ConnectionStage::Failed {
+            return;
+        }
         let status = match result {
             Err(error) => ConnectionStatus::failure(error, stage),
             Ok(message) => {
@@ -515,7 +518,7 @@ impl Viewer {
                 .network_frames
                 .target(policy.fps(self.camera))
                 .min(self.display_hz);
-            let (ms, queue, _, display_fps, _) = self.recorder.sink.metrics();
+            let (ms, queue, _, _, _) = self.recorder.sink.metrics();
             let mut feedback = *self.feedback.borrow();
             let adaptive_detail = !self.camera && self.settings.borrow().adaptive_detail(policy);
             if !adaptive_detail {
@@ -524,17 +527,13 @@ impl Viewer {
             if (self.feedback_desired - requested).abs() > 0.01 {
                 self.feedback_desired = requested;
                 feedback.fps = requested;
-                self.feedback_hold = Instant::now() + Duration::from_secs(4);
+                self.feedback_good = 0;
             }
-            let received = self.network_frames.fps();
-            let rendering_slow = Instant::now() > self.feedback_hold
-                && display_fps > 0.0
-                && received > 0.0
-                && display_fps.min(received) < feedback.fps * 0.8;
-            let stressed = queue > 4 || ms * feedback.fps > 800.0 || rendering_slow;
+            // Arrival FPS also reflects the sender and the link. Feeding it back
+            // as a receiver limit makes every slow frame lower the next target.
+            let stressed = queue > 4 || ms * feedback.fps > 800.0;
             if stressed {
                 self.feedback_good = 0;
-                self.feedback_hold = Instant::now() + Duration::from_secs(3);
                 if adaptive_detail && feedback.max_width > 640 {
                     feedback.max_width = match feedback
                         .max_width
@@ -553,15 +552,12 @@ impl Viewer {
                     })
                     .min(feedback.fps * 0.8)
                     .clamp(1.0, 120.0);
-                    if rendering_slow {
-                        feedback.fps = feedback.fps.min(display_fps.min(received) * 0.95).max(1.0);
-                    }
                 }
             } else {
                 self.feedback_good = self.feedback_good.saturating_add(1);
-                if self.feedback_good >= 10 {
+                if self.feedback_good >= 3 {
                     self.feedback_good = 0;
-                    feedback.fps = (feedback.fps * 1.1).min(120.0);
+                    feedback.fps = (feedback.fps + (feedback.fps * 0.2).max(5.0)).min(requested);
                     if feedback.fps >= requested && feedback.max_width < 1920 {
                         feedback.max_width = match feedback
                             .max_width
@@ -594,7 +590,7 @@ impl Viewer {
                     .sum::<usize>()
                     > 64 * 1024 * 1024
             {
-                self.presentation_queue.pop_back();
+                self.presentation_queue.pop_front();
             }
         }
         let due = self.pacer.due(Instant::now(), rate);
@@ -962,19 +958,75 @@ fn virtual_key(key: egui::Key) -> Option<u16> {
     })
 }
 
-async fn monitor(backend: &Backend, id: &str, peer: &RTCPeerConnection) -> Result<()> {
+async fn monitor(
+    backend: &Backend,
+    id: &str,
+    peer: &RTCPeerConnection,
+    frames: Option<&crate::network::Frames>,
+) -> Result<()> {
     use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState::*;
     let mut previous = None;
+    let mut disconnected_since = None;
     loop {
         if backend.session(id).await?.status != Status::Approved {
             return Ok(());
         }
-        if matches!(peer.connection_state(), Disconnected | Failed | Closed) {
-            bail!("远程连接已断开");
+        match peer.connection_state() {
+            Disconnected => {
+                let since = disconnected_since.get_or_insert_with(Instant::now);
+                ensure!(since.elapsed() < Duration::from_secs(5), "远程连接已断开");
+            }
+            Failed | Closed => bail!("远程连接已断开"),
+            _ => disconnected_since = None,
         }
         let _ = backend.record_path(id, peer, &mut previous).await;
+        if let Some(frames) = frames {
+            *frames.relayed.lock().unwrap_or_else(|e| e.into_inner()) = previous;
+        }
         sleep(POLL).await;
     }
+}
+
+// Keep SCTP callbacks available for chunks, control messages and ACKs while
+// the blocking decoder runs. One pending JPEG bounds memory and frame age.
+type EncodedPicture = (Arc<Vec<u8>>, bool, Option<DisplaySettings>);
+
+async fn decode_stream(
+    mut latest: watch::Receiver<Option<EncodedPicture>>,
+    frames: watch::Sender<Option<Picture>>,
+    status: watch::Sender<ConnectionStatus>,
+    clock: Arc<std::sync::Mutex<Instant>>,
+) -> Result<()> {
+    while latest.changed().await.is_ok() {
+        let Some((jpeg, control, settings)) = latest.borrow_and_update().clone() else {
+            continue;
+        };
+        let decoded = tokio::task::spawn_blocking(move || -> Result<_> {
+            let mut picture = decode_picture(jpeg.as_slice(), control, settings)?;
+            let [width, height] = picture.image.size;
+            picture.recording = Some(crate::recording::Frame::new(
+                jpeg,
+                width as u32,
+                height as u32,
+            ));
+            Ok(picture)
+        })
+        .await?;
+        // Old frames may still be in flight after requesting a smaller size.
+        if let Ok(picture) = decoded {
+            frames.send_replace(Some(picture));
+            *clock.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+            status.send_if_modified(|s| {
+                if s.stage == ConnectionStage::Picture {
+                    *s = ConnectionStatus::phase(ConnectionStage::Connected);
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+    }
+    Ok(())
 }
 
 async fn wait_open(channel: &RTCDataChannel) -> Result<()> {
@@ -1004,8 +1056,13 @@ pub async fn view(
     let control = peer.create_data_channel(CONTROL, None).await?;
     let assembly = Arc::new(std::sync::Mutex::new(Assembly::default()));
     let last_picture = Arc::new(std::sync::Mutex::new(Instant::now()));
-    let picture_clock = last_picture.clone();
-    let frame_status = io.status.clone();
+    let (latest, encoded) = watch::channel(None);
+    let decode = decode_stream(
+        encoded,
+        io.frames.clone(),
+        io.status.clone(),
+        last_picture.clone(),
+    );
     let qos_supported = io.network_supported.clone();
     let network_frames = io.network_frames.clone();
     let weak = Arc::downgrade(&video);
@@ -1013,13 +1070,11 @@ pub async fn view(
 
     video.on_message(Box::new(move |message| {
         let assembly = assembly.clone();
-        let frames = io.frames.clone();
+        let latest = latest.clone();
         let video = weak.clone();
         let capabilities = io.capabilities.clone();
         let source = io.source.clone();
         let settings = current_settings.clone();
-        let status = frame_status.clone();
-        let clock = picture_clock.clone();
 
         let qos_supported = qos_supported.clone();
         let network_frames = network_frames.clone();
@@ -1050,29 +1105,9 @@ pub async fn view(
                 .ok()
                 .and_then(|mut state| state.push(&message.data));
             if let Some((jpeg, control)) = packet {
-                let jpeg = Arc::new(jpeg);
-                let encoded = jpeg.clone();
                 let requested = *settings.borrow();
-                if let Ok(Ok(mut frame)) = tokio::task::spawn_blocking(move || {
-                    decode_picture(encoded.as_slice(), control, Some(requested))
-                })
-                .await
-                {
-                    network_frames.received();
-                    frame.recording = Some(crate::recording::Frame::new(
-                        jpeg,
-                        frame.image.size[0] as u32,
-                        frame.image.size[1] as u32,
-                    ));
-                    frames.send_replace(Some(frame));
-                    *clock.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
-                    if !matches!(
-                        status.borrow().stage,
-                        ConnectionStage::Failed | ConnectionStage::Ended
-                    ) {
-                        status.send_replace(ConnectionStatus::phase(ConnectionStage::Connected));
-                    }
-                }
+                network_frames.received(jpeg.len());
+                latest.send_replace(Some((Arc::new(jpeg), control, Some(requested))));
                 if let Some(video) = video.upgrade() {
                     let _ = video.send_text("ack").await;
                 }
@@ -1092,7 +1127,8 @@ pub async fn view(
     io.status
         .send_replace(ConnectionStatus::phase(ConnectionStage::Picture));
     tokio::select! {
-        result = monitor(backend,id,peer) => result,
+        result = decode => result,
+        result = monitor(backend,id,peer,Some(&io.network_frames)) => result,
         result = async {
             wait_open(&video).await?;
             wait_open(&control).await?;
@@ -1103,6 +1139,7 @@ pub async fn view(
             crate::network::query(&video).await?;
             let policy=*io.network.borrow_and_update();crate::network::send_policy(&video,policy).await?;
             let mut queried=Instant::now();
+            let mut feedback_due=Instant::now();
             let mut interval = tokio::time::interval(Duration::from_millis(32));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
@@ -1117,7 +1154,11 @@ pub async fn view(
                     },
                     event = io.input.recv() => event,
                     _ = interval.tick() => {
-                        let feedback=*io.feedback.borrow();crate::network::send_feedback(&video,false,feedback).await?;
+                        if Instant::now() >= feedback_due {
+                            let feedback=*io.feedback.borrow();
+                            crate::network::send_feedback(&video,false,feedback).await?;
+                            feedback_due=Instant::now()+Duration::from_secs(1);
+                        }
                         if !*io.network_supported.borrow() && queried.elapsed()>Duration::from_secs(2){crate::network::query(&video).await?;let policy=*io.network.borrow();crate::network::send_policy(&video,policy).await?;queried=Instant::now();}
                         ensure!(last_picture.lock().unwrap_or_else(|e|e.into_inner()).elapsed()<Duration::from_secs(20),"画面接收超时");
                         if control.buffered_amount().await > 2048 || !io.move_input.has_changed().unwrap_or(false) { continue; }
@@ -1166,7 +1207,7 @@ pub async fn share(
         .change(Request::Answer { id: id.into(), sdp })
         .await?;
     tokio::select! {
-        result = monitor(backend,id,peer) => result,
+        result = monitor(backend,id,peer,None) => result,
         result = async {
             let (video,control) = timeout(Duration::from_secs(25), async {
                 let mut video = None;
@@ -1513,6 +1554,7 @@ mod tests {
             .status
             .send_replace(ConnectionStatus::phase(ConnectionStage::Approval));
         viewer.finish(&Err(anyhow!("对方拒绝了请求，或请求已过期")));
+        viewer.finish(&Ok("连接已停止。".into()));
         assert!(!viewer.is_active());
         assert!(!viewer.is_closed());
         assert_eq!(
@@ -1532,6 +1574,53 @@ mod tests {
         assert_eq!(frame.push(&[1, 1, 1, 0, 55]), Some((vec![42, 55], true)));
         assert!(frame.push(&[1, 1, 2, 0, 55]).is_none());
         assert!(frame.push(&[2, 1, 0, 0, 55]).is_none());
+    }
+
+    #[tokio::test]
+    async fn decoder_displays_latest_pending_jpeg_and_keeps_its_recording_timestamp() -> Result<()>
+    {
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut jpeg).encode(
+            &[30, 60, 90],
+            1,
+            1,
+            image::ExtendedColorType::Rgb8,
+        )?;
+        let (latest, encoded) = watch::channel(None);
+        for pts in [10, 20, 30] {
+            latest.send_replace(Some((
+                Arc::new(crate::media_clock::stamp_at(jpeg.clone(), pts)),
+                false,
+                None,
+            )));
+        }
+        let (frames, mut pictures) = watch::channel(None);
+        let (status, state) = watch::channel(ConnectionStatus::phase(ConnectionStage::Picture));
+        let decode = decode_stream(
+            encoded,
+            frames,
+            status,
+            Arc::new(std::sync::Mutex::new(Instant::now())),
+        );
+        let verify = async move {
+            pictures.changed().await?;
+            assert_eq!(
+                pictures
+                    .borrow()
+                    .as_ref()
+                    .unwrap()
+                    .recording
+                    .as_ref()
+                    .unwrap()
+                    .source_us,
+                Some(30)
+            );
+            assert_eq!(state.borrow().stage, ConnectionStage::Connected);
+            drop(latest);
+            Ok(())
+        };
+        tokio::try_join!(decode, verify)?;
+        Ok(())
     }
 
     #[test]

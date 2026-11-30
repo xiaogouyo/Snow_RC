@@ -24,10 +24,11 @@
       </ControlTemplate></Setter.Value></Setter>
     </Style>
     <Style x:Key="QuietButton" TargetType="Button">
+      <Setter Property="Padding" Value="8"/>
       <Setter Property="Background" Value="Transparent"/><Setter Property="Foreground" Value="#7E96B6"/>
       <Setter Property="Cursor" Value="Hand"/><Setter Property="BorderThickness" Value="0"/>
       <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button">
-        <Border x:Name="Surface" Background="{TemplateBinding Background}" CornerRadius="8" Padding="8">
+        <Border x:Name="Surface" Background="{TemplateBinding Background}" CornerRadius="8" Padding="{TemplateBinding Padding}">
           <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
         </Border>
         <ControlTemplate.Triggers>
@@ -95,7 +96,11 @@
       </Button>
       <CheckBox x:Name="LaunchAfter" Canvas.Left="580" Canvas.Top="533" Foreground="#7E98BA" FontSize="12" IsChecked="True" Content="安装完成后启动"/>
       <CheckBox x:Name="DesktopShortcut" Canvas.Left="773" Canvas.Top="533" Foreground="#7E98BA" FontSize="12" IsChecked="True" Content="桌面快捷方式" AutomationProperties.Name="桌面快捷方式"/>
-      <TextBlock x:Name="Status" Canvas.Left="566" Canvas.Top="569" Width="370" TextAlignment="Center" FontSize="11" Foreground="#8FA4BF" TextWrapping="Wrap"/>
+      <StackPanel x:Name="PrivacyLinks" Canvas.Left="566" Canvas.Top="550" Width="370" HorizontalAlignment="Center" Orientation="Horizontal" Visibility="Collapsed">
+        <Button x:Name="CameraPrivacy" Content="Windows 摄像头权限" Style="{StaticResource QuietButton}" Width="178" Height="28" Padding="4,2" Foreground="{StaticResource SnowBlue}"/>
+        <Button x:Name="MicPrivacy" Content="Windows 麦克风权限" Style="{StaticResource QuietButton}" Width="178" Height="28" Padding="4,2" Foreground="{StaticResource SnowBlue}"/>
+      </StackPanel>
+      <TextBlock x:Name="Status" Canvas.Left="566" Canvas.Top="580" Width="370" TextAlignment="Center" FontSize="11" Foreground="#8FA4BF" TextWrapping="Wrap"/>
       <TextBlock x:Name="Version" Canvas.Left="644" Canvas.Top="600" Foreground="#A3B8D4" FontSize="10"/>
       <Path Canvas.Left="923" Canvas.Top="561" Data="M 12,0 V 24 M 2,6 L 22,18 M 2,18 L 22,6 M 7,2 L 12,7 L 17,2 M 7,22 L 12,17 L 17,22" Stroke="#CEE3FF" StrokeThickness="1.7" IsHitTestVisible="False"/>
     </Canvas>

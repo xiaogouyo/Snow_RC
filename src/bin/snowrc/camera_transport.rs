@@ -52,21 +52,18 @@ pub(super) async fn view(
         ..Default::default()
     }));
     let clock = Arc::new(std::sync::Mutex::new(Instant::now()));
-    let busy = Arc::new(AtomicBool::new(false));
+    let (latest, encoded) = watch::channel(None);
+    let decode = decode_stream(encoded, io.frames.clone(), io.status.clone(), clock.clone());
     let weak = Arc::downgrade(&video);
-    let frames = io.frames;
     let status = io.status.clone();
-    let picture_clock = clock.clone();
 
     let qos_supported = io.network_supported.clone();
     let network_frames = io.network_frames.clone();
     video.on_message(Box::new(move |message| {
         let assembly = assembly.clone();
-        let clock = picture_clock.clone();
-        let frames = frames.clone();
+        let latest = latest.clone();
         let status = status.clone();
         let weak = weak.clone();
-        let busy = busy.clone();
 
         let qos_supported = qos_supported.clone();
         let network_frames = network_frames.clone();
@@ -89,42 +86,15 @@ pub(super) async fn view(
                 if let Ok(Message::Error { message }) = serde_json::from_slice(&message.data) {
                     let error =
                         anyhow!("摄像头：{}", message.chars().take(240).collect::<String>());
-                    status
-                        .send_replace(ConnectionStatus::failure(&error, ConnectionStage::Picture));
+                    let stage = status.borrow().stage;
+                    status.send_replace(ConnectionStatus::failure(&error, stage));
                 }
                 return;
             }
             let frame = assembly.lock().ok().and_then(|mut a| a.push(&message.data));
             if let Some((jpeg, _)) = frame {
-                if busy.swap(true, Ordering::AcqRel) {
-                    if let Some(video) = weak.upgrade() {
-                        let _ = video.send_text("ack").await;
-                    }
-                    return;
-                }
-                let jpeg = Arc::new(jpeg);
-                let encoded = jpeg.clone();
-                if let Ok(Ok(mut frame)) = tokio::task::spawn_blocking(move || {
-                    decode_picture(encoded.as_slice(), false, None)
-                })
-                .await
-                {
-                    network_frames.received();
-                    frame.recording = Some(crate::recording::Frame::new(
-                        jpeg,
-                        frame.image.size[0] as u32,
-                        frame.image.size[1] as u32,
-                    ));
-                    frames.send_replace(Some(frame));
-                    *clock.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
-                    if !matches!(
-                        status.borrow().stage,
-                        ConnectionStage::Failed | ConnectionStage::Ended
-                    ) {
-                        status.send_replace(ConnectionStatus::phase(ConnectionStage::Connected));
-                    }
-                }
-                busy.store(false, Ordering::Release);
+                network_frames.received(jpeg.len());
+                latest.send_replace(Some((Arc::new(jpeg), false, None)));
                 if let Some(video) = weak.upgrade() {
                     let _ = video.send_text("ack").await;
                 }
@@ -145,7 +115,8 @@ pub(super) async fn view(
         .send_replace(ConnectionStatus::phase(ConnectionStage::Picture));
     tokio::select! {
         _=audio=>Ok(()),
-        result=monitor(backend,id,peer)=>result,
+        result=decode=>result,
+        result=monitor(backend,id,peer,Some(&io.network_frames))=>result,
         result=async {
             timeout(Duration::from_secs(25),wait_open(&video)).await.context("对方版本不支持摄像头，请升级")??;
             crate::network::query(&video).await?;let policy=*io.network.borrow_and_update();crate::network::send_policy(&video,policy).await?;
@@ -300,7 +271,7 @@ pub async fn share(
     let result = tokio::select! {
         _=audio=>Ok(()),
         result=upload=>result,
-        result=monitor(backend,id,peer)=>result,
+        result=monitor(backend,id,peer,None)=>result,
         result=async {
             let mut interval=tokio::time::interval(Duration::from_millis(200));
             loop {interval.tick().await;ensure!(windows::default_desktop(),"摄像头共享已停止：本机桌面已锁定");}

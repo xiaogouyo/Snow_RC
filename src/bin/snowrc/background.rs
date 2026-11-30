@@ -432,7 +432,6 @@ async fn run_host(folder: &Path, config: Config, system: bool) -> Result<()> {
         if poll.is_none() && Instant::now() >= next {
             let backend = backend.clone();
             poll = Some(tokio::spawn(async move {
-                let _: Vec<Device> = backend.call(Request::Devices).await?;
                 backend
                     .call(Request::Pending {
                         ready: Some(snow_rc::protocol::Receiver::Desktop),
@@ -556,11 +555,10 @@ mod tests {
                 })
             };
             match request["op"].as_str().unwrap_or_default() {
-                "devices" if calls.polls.fetch_add(1, Ordering::SeqCst) == 0 => (
+                "pending" if calls.polls.fetch_add(1, Ordering::SeqCst) == 0 => (
                     axum::http::StatusCode::SERVICE_UNAVAILABLE,
                     Json(serde_json::json!({"error":"test transient outage"})),
                 ),
-                "devices" => (status, Json(serde_json::json!([]))),
                 "pending" => (
                     status,
                     Json(serde_json::json!([

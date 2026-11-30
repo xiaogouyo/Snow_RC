@@ -1228,7 +1228,15 @@ impl Desktop {
                     }
                     timeout(Duration::from_secs(90), async {
                         loop {
-                            match backend.session(&id).await?.status {
+                            let current = backend.session(&id).await?;
+                            if current.unattended
+                                && let Some(status) = &connection_status
+                            {
+                                status.send_replace(remote::ConnectionStatus::phase(
+                                    remote::ConnectionStage::AuthorizedHost,
+                                ));
+                            }
+                            match current.status {
                                 Status::Approved => break,
                                 Status::Pending => sleep(POLL).await,
                                 Status::Closed => bail!("对方拒绝了请求，或请求已过期"),

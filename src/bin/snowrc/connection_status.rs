@@ -18,7 +18,7 @@ impl Stage {
             Self::Approval => "等待对方确认",
             Self::Negotiating => "正在建立安全连接",
             Self::Picture => "等待对方共享画面",
-            Self::Connected => "远程桌面已连接",
+            Self::Connected => "媒体通道已连接",
             Self::Failed => "连接失败",
             Self::Ended => "会话已结束",
         }
@@ -93,8 +93,8 @@ pub fn diagnose(error: &anyhow::Error, stage: Stage) -> Diagnostic {
             (
                 "CAM-106",
                 "摄像头共享已停止",
-                "共享端进入锁屏或安全桌面，摄像头已停止采集。",
-                "让对方解锁并重新确认摄像头共享。",
+                "SnowRC 无法确认共享端处于已解锁的普通桌面，已停止采集。",
+                "请在被控端返回普通桌面，再从摄像头按钮重新连接。",
             )
         } else {
             (
@@ -189,12 +189,38 @@ pub fn diagnose(error: &anyhow::Error, stage: Stage) -> Diagnostic {
             "网络未能及时发送或处理输入，为避免误操作已断开。",
             "检查网络，降低画质后重新连接。",
         )
-    } else if value.contains("通道已关闭") || value.contains("连接已断开") {
+    } else if value.contains("通道已关闭")
+        || value.contains("已断开")
+        || value.contains("datachannel is not opened")
+        || value.contains("datachannel not opened")
+        || value.contains("data channel not open")
+        || value.contains("data channel is not open")
+        || value.contains("association closed")
+        || value.contains("broken pipe")
+        || value.contains("connection reset")
+    {
         (
             "RC-204",
             "远程连接已中断",
             "传输通道关闭或链路断开。",
             "检查两端网络和对方程序，再重新连接。",
+        )
+    } else if value.contains("发送拥堵") || value.contains("画面确认超时") {
+        (
+            "RC-205",
+            "画面发送受阻",
+            "发送缓冲区持续拥堵，或等待画面确认超时。",
+            "查看直连或中继状态，降低传输分辨率后再试。",
+        )
+    } else if error
+        .downcast_ref::<tokio::task::JoinError>()
+        .is_some_and(|error| error.is_panic())
+    {
+        (
+            "RC-206",
+            "会话任务意外退出",
+            "处理会话的后台任务发生异常。",
+            "请记录两端版本、错误编号和当时正在执行的操作。",
         )
     } else if value.contains("cannot reach")
         || value.contains("dns")

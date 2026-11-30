@@ -74,7 +74,7 @@ impl Viewer {
             return;
         }
         let policy = *self.network.borrow();
-        let fps = self.network_frames.fps();
+        let (fps, frame_bytes) = self.network_frames.recent_rate();
         let (encode_ms, queue, written, display_fps, source) = self.recorder.sink.metrics();
         let (fresh, repeated) = self.recorder.sink.frame_counts();
         let target = self
@@ -82,6 +82,11 @@ impl Viewer {
             .target(policy.fps(self.camera))
             .min(self.feedback.borrow().fps);
         let supported = *self.network_supported.borrow();
+        let path = *self
+            .network_frames
+            .relayed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         egui::TopBottomPanel::bottom(egui::Id::new(("session_network_status", self.camera)))
             .show_separator_line(false)
             .frame(
@@ -91,6 +96,11 @@ impl Viewer {
             )
             .show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
+                    ui.small(match path {
+                        Some(true) => "TURN 中继",
+                        Some(false) => "P2P 直连",
+                        None => "正在识别链路",
+                    });
                     ui.small(format!(
                         "{} · 接收 {:.1} FPS / 协商目标 {target:.2} FPS",
                         policy.label(),
@@ -103,9 +113,14 @@ impl Viewer {
                         ui.colored_label(MUTED, "等待对方确认网络设置；旧客户端需升级。");
                     } else if self.started.elapsed() > Duration::from_secs(4) && fps < target * 0.8
                     {
+                        let required_mbps = frame_bytes * 8.0 * target / 1_000_000.0;
                         ui.colored_label(
                             egui::Color32::from_rgb(170, 117, 35),
-                            "未达到目标：设备性能、延迟或可用带宽不足。",
+                            if required_mbps > f64::from(policy.upload_mbps) {
+                                format!("按当前帧大小，目标约需 {required_mbps:.1} Mbps，上传预算 {} Mbps", policy.upload_mbps)
+                            } else {
+                                "接收帧率低于目标，请检查采集性能和链路。".into()
+                            },
                         );
                     }
                     if let Some(texture) = &self.texture {
@@ -735,9 +750,9 @@ impl Viewer {
             .show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.small(if self.recording_with_audio {
-                        "经对方确认 · 麦克风仅用于本地录像"
+                        "摄像头共享 · 麦克风仅用于本地录像"
                     } else {
-                        "经对方确认共享 · 未启用麦克风"
+                        "摄像头共享 · 未启用麦克风"
                     });
                     ui.separator();
                     if let Some(texture) = &self.texture {

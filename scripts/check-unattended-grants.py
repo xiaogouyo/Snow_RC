@@ -62,6 +62,15 @@ def check(server, folder, client_tests):
         rpc(h, "trust", device=controller["device"], enabled=True, camera=True)
         assert_attended(begin(False))
         assert_attended(begin(True))
+        # The host's first desktop heartbeat can arrive after Begin. Only an
+        # opted-in, already granted request for that same medium can be claimed.
+        late = begin(False)
+        assert not late["unattended"]
+        rpc(h, "pending", ready="camera")
+        assert not rpc(c, "session", id=late["id"])["unattended"]
+        rpc(h, "pending", ready="desktop")
+        assert rpc(c, "session", id=late["id"])["unattended"]
+        end(late)
         rpc(h, "trust", device=controller["device"], enabled=False)
         rpc(h, "pending", ready="desktop")
         rpc(h, "pending", ready="camera")

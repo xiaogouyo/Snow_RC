@@ -157,7 +157,11 @@ impl Sink {
         };
         (
             if m.active { m.encode_ms } else { 0.0 },
-            m.history.len() + m.native_pending,
+            if m.active {
+                m.history.len() + m.native_pending
+            } else {
+                0
+            },
             m.written,
             fps,
             m.source_us,

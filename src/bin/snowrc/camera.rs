@@ -303,9 +303,31 @@ fn sample_rgb(sample: &IMFSample, format: Mode, stride: i32) -> Result<Raw> {
     Ok(Raw { rgb, mode: format })
 }
 
+enum CameraSample {
+    Frame(Raw),
+    Empty,
+    FormatChanged,
+}
+
+fn rgb_format(media: &IMFMediaType) -> Result<(Mode, i32)> {
+    let mode = mode(media)?;
+    ensure!(mode.valid(), "摄像头输出分辨率无效");
+    unsafe {
+        ensure!(
+            media.GetGUID(&MF_MT_SUBTYPE)? == MFVideoFormat_RGB32,
+            "摄像头输出格式已改变，需要 RGB32"
+        );
+        let stride = media
+            .GetUINT32(&MF_MT_DEFAULT_STRIDE)
+            .map(|n| n as i32)
+            .or_else(|_| MFGetStrideForBitmapInfoHeader(MFVideoFormat_RGB32.data1, mode.width))?;
+        Ok((mode, stride))
+    }
+}
+
 #[implement(IMFSourceReaderCallback)]
 struct Callback {
-    tx: sync::SyncSender<Result<Option<Raw>, String>>,
+    tx: sync::SyncSender<Result<CameraSample, String>>,
     format: Arc<std::sync::Mutex<Option<(Mode, i32)>>>,
 }
 impl IMFSourceReaderCallback_Impl for Callback_Impl {
@@ -317,27 +339,26 @@ impl IMFSourceReaderCallback_Impl for Callback_Impl {
         _timestamp: i64,
         sample: Ref<IMFSample>,
     ) -> ::windows::core::Result<()> {
-        let result = (|| -> Result<Option<Raw>> {
+        let result = (|| -> Result<CameraSample> {
             status
                 .ok()
                 .context("摄像头读取失败，设备可能被占用或权限已关闭")?;
             ensure!(
-                flags
-                    & (MF_SOURCE_READERF_ENDOFSTREAM.0
-                        | MF_SOURCE_READERF_ERROR.0
-                        | MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0) as u32
-                    == 0,
-                "摄像头已断开或格式发生改变"
+                flags & (MF_SOURCE_READERF_ENDOFSTREAM.0 | MF_SOURCE_READERF_ERROR.0) as u32 == 0,
+                "摄像头已断开或设备停止采集"
             );
+            if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0 {
+                return Ok(CameraSample::FormatChanged);
+            }
             let Some(sample) = sample.as_ref() else {
-                return Ok(None);
+                return Ok(CameraSample::Empty);
             };
             let (format, stride) = self
                 .format
                 .lock()
                 .map_err(|_| anyhow!("摄像头状态异常"))?
                 .context("摄像头格式未就绪")?;
-            sample_rgb(sample, format, stride).map(Some)
+            sample_rgb(sample, format, stride).map(CameraSample::Frame)
         })()
         .map_err(|error| format!("{error:#}"));
         let _ = self.tx.try_send(result);
@@ -354,7 +375,8 @@ impl IMFSourceReaderCallback_Impl for Callback_Impl {
 struct Source {
     reader: IMFSourceReader,
     source: IMFMediaSource,
-    rx: sync::Receiver<Result<Option<Raw>, String>>,
+    rx: sync::Receiver<Result<CameraSample, String>>,
+    format: Arc<std::sync::Mutex<Option<(Mode, i32)>>>,
     name: String,
 }
 impl Drop for Source {
@@ -453,21 +475,18 @@ impl Source {
                         continue;
                     }
                     let current = reader.GetCurrentMediaType(stream)?;
-                    let actual = mode(&current)?;
+                    let Ok((actual, stride)) = rgb_format(&current) else {
+                        continue;
+                    };
                     if (actual.width, actual.height) != (candidate.width, candidate.height) {
                         continue;
                     }
-                    let stride = current
-                        .GetUINT32(&MF_MT_DEFAULT_STRIDE)
-                        .map(|x| x as i32)
-                        .or_else(|_| {
-                            MFGetStrideForBitmapInfoHeader(MFVideoFormat_RGB32.data1, actual.width)
-                        })?;
                     *format.lock().map_err(|_| anyhow!("摄像头状态异常"))? = Some((actual, stride));
                     return Ok(Self {
                         reader,
                         source: source.clone(),
                         rx,
+                        format,
                         name,
                     });
                 }
@@ -487,6 +506,7 @@ impl Source {
             if stop.load(Ordering::Acquire) {
                 return Ok(None);
             }
+            ensure!(began.elapsed() < Duration::from_secs(10), "摄像头读取超时");
             unsafe {
                 self.reader.ReadSample(
                     MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
@@ -502,8 +522,17 @@ impl Source {
                     return Ok(None);
                 }
                 match self.rx.recv_timeout(Duration::from_millis(100)) {
-                    Ok(Ok(Some(raw))) => return Ok(Some(raw)),
-                    Ok(Ok(None)) => break,
+                    Ok(Ok(CameraSample::Frame(raw))) => return Ok(Some(raw)),
+                    Ok(Ok(CameraSample::Empty)) => break,
+                    Ok(Ok(CameraSample::FormatChanged)) => {
+                        let current = unsafe {
+                            self.reader
+                                .GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32)?
+                        };
+                        let updated = rgb_format(&current)?;
+                        *self.format.lock().map_err(|_| anyhow!("摄像头状态异常"))? = Some(updated);
+                        break;
+                    }
                     Ok(Err(error)) => bail!("{error}"),
                     Err(sync::RecvTimeoutError::Disconnected) => bail!("摄像头读取器已关闭"),
                     Err(sync::RecvTimeoutError::Timeout) => ensure!(

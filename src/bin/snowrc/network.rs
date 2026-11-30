@@ -285,7 +285,8 @@ impl Scheduler {
         s.last = now;
         for i in 0..2 {
             let rate = Self::rate(&s, i == 1, now);
-            s.tokens[i] = (s.tokens[i] + rate * dt).min((rate * 0.025).clamp(12_292.0, 24_584.0));
+            s.tokens[i] =
+                (s.tokens[i] + rate * dt).min((rate * 0.025).clamp(12_292.0, 256.0 * 1024.0));
         }
         let i = usize::from(camera);
         s.demand[i] = Some(now);
@@ -460,7 +461,11 @@ impl Governor {
     }
 }
 #[derive(Default)]
-pub struct Frames(Mutex<VecDeque<Instant>>, Mutex<Option<f64>>);
+pub struct Frames {
+    arrivals: Mutex<VecDeque<(Instant, usize)>>,
+    native_fps: Mutex<Option<f64>>,
+    pub(super) relayed: Mutex<Option<bool>>,
+}
 pub struct FrameClock {
     next: Instant,
     precise: bool,
@@ -510,42 +515,46 @@ impl FrameClock {
 impl Frames {
     pub fn camera_rate(&self, rate: f64) {
         if rate.is_finite() && rate > 0.0 {
-            *self.1.lock().unwrap_or_else(|e| e.into_inner()) = Some(rate);
+            *self.native_fps.lock().unwrap_or_else(|e| e.into_inner()) = Some(rate);
         }
     }
     pub fn target(&self, requested: u8) -> f64 {
-        self.1
+        self.native_fps
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .map_or(f64::from(requested), |rate| rate.min(f64::from(requested)))
     }
-    pub fn received(&self) {
-        let mut q = self.0.lock().unwrap_or_else(|e| e.into_inner());
+    pub fn received(&self, bytes: usize) {
+        let mut q = self.arrivals.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
-        q.push_back(now);
+        q.push_back((now, bytes));
         while q
             .front()
-            .is_some_and(|t| now.duration_since(*t) > Duration::from_secs(2))
+            .is_some_and(|(at, _)| now.duration_since(*at) > Duration::from_secs(2))
             || q.len() > 256
         {
             q.pop_front();
         }
     }
-    pub fn fps(&self) -> f64 {
-        let q = self.0.lock().unwrap_or_else(|e| e.into_inner());
+    pub fn recent_rate(&self) -> (f64, f64) {
+        let q = self.arrivals.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
-        let n = q
+        let mut recent = q
             .iter()
-            .filter(|t| now.saturating_duration_since(**t) <= Duration::from_secs(2))
-            .count();
-        if n < 2 {
-            return 0.0;
+            .filter(|(at, _)| now.duration_since(*at) <= Duration::from_secs(2));
+        let Some((start, first_size)) = recent.next() else {
+            return (0.0, 0.0);
+        };
+        let mut count = 0;
+        let mut bytes = *first_size;
+        for (_, size) in recent {
+            count += 1;
+            bytes += size;
         }
-        let start = q
-            .iter()
-            .find(|t| now.saturating_duration_since(**t) <= Duration::from_secs(2))
-            .unwrap();
-        (n - 1) as f64 / now.duration_since(*start).as_secs_f64().max(0.001)
+        (
+            count as f64 / now.duration_since(*start).as_secs_f64().max(0.001),
+            bytes as f64 / f64::from(count + 1),
+        )
     }
 }
 
@@ -629,10 +638,17 @@ mod tests {
         frames.camera_rate(30000.0 / 1001.0);
         assert!((frames.target(120) - 29.97002997).abs() < 0.0001);
         let now = Instant::now();
-        *frames.0.lock().unwrap() = (0..240)
-            .map(|n| now - Duration::from_secs_f64(f64::from(239 - n) / 120.0))
+        *frames.arrivals.lock().unwrap() = (0..240)
+            .map(|n| {
+                (
+                    now - Duration::from_secs_f64(f64::from(239 - n) / 120.0),
+                    100_000,
+                )
+            })
             .collect();
-        assert!(frames.fps() > 115.0);
+        let (fps, bytes) = frames.recent_rate();
+        assert!(fps > 115.0);
+        assert_eq!(bytes, 100_000.0);
         assert!(
             Policy {
                 desktop_fps: 120,

@@ -84,6 +84,8 @@ internal sealed class SetupWindow {
             }
         };
         action.Click+=async delegate{if(complete)Finish();else await Install();};
+        ((Button)Window.FindName("CameraPrivacy")).Click+=delegate{OpenPrivacy("ms-settings:privacy-webcam");};
+        ((Button)Window.FindName("MicPrivacy")).Click+=delegate{OpenPrivacy("ms-settings:privacy-microphone");};
         Window.Loaded+=delegate {
             double scale=Math.Min(1,Math.Min(SystemParameters.WorkArea.Width/1020.0,SystemParameters.WorkArea.Height/690.0));
             Window.Width=1000*scale;Window.Height=660*scale;
@@ -100,8 +102,14 @@ internal sealed class SetupWindow {
     private void SetComplete() {
         busy=false;complete=true;ready.Visibility=Visibility.Collapsed;progressPanel.Visibility=Visibility.Visible;
         title.Text="安装完成";detail.Text="已完成文件校验与快捷方式登记。";progress.IsIndeterminate=false;progress.Value=100;
-        action.IsEnabled=true;actionText.Text="完成安装";launch.IsEnabled=true;status.Text="感谢使用 SnowRC。";
+        action.IsEnabled=true;actionText.Text="完成安装";launch.IsEnabled=true;
+        ((StackPanel)Window.FindName("PrivacyLinks")).Visibility=Visibility.Visible;
+        status.Text="无人值守设备请在 SnowRC 设置中授权。";
         ((System.Windows.Shapes.Path)Window.FindName("DownloadIcon")).Data=Geometry.Parse("M 0,12 L 8,20 L 23,1");
+    }
+    private void OpenPrivacy(string uri) {
+        try {Process.Start(new ProcessStartInfo(uri){UseShellExecute=true});}
+        catch(System.ComponentModel.Win32Exception) {status.Text="请在 Windows 设置 → 隐私中检查桌面应用访问权限。";}
     }
     private async Task Install() {
         if(busy)return;

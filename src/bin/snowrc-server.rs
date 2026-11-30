@@ -116,6 +116,7 @@ impl Store {
                 target TEXT NOT NULL REFERENCES devices(id), unattended INTEGER NOT NULL, status INTEGER NOT NULL,
                 expires INTEGER NOT NULL, offer TEXT, answer TEXT);
             CREATE INDEX IF NOT EXISTS sessions_target ON sessions(target,status,expires);
+            CREATE TABLE IF NOT EXISTS grant_requests(session TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE);
             CREATE TABLE IF NOT EXISTS assistance_codes(device TEXT PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE,
                 digest BLOB NOT NULL UNIQUE, expires INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS guest_relay_leases(session TEXT PRIMARY KEY, expires INTEGER NOT NULL);
@@ -450,6 +451,14 @@ impl Store {
                     "INSERT INTO session_media VALUES (?,?)",
                     params![id, camera],
                 )?;
+                if prefer_grant && !unattended {
+                    // The authorized receiver may send its first heartbeat just
+                    // after Begin, especially after a service/server restart.
+                    tx.execute("INSERT INTO grant_requests SELECT ?1 WHERE EXISTS
+                        (SELECT 1 FROM trust WHERE target=?2 AND caller=?3)
+                        AND (?4=0 OR EXISTS(SELECT 1 FROM camera_trust WHERE target=?2 AND caller=?3))",
+                        params![id,target,device,camera])?;
+                }
                 tx.commit()?;
                 Ok(Json(json!(self.session(&id, device, time)?)))
             }
@@ -458,8 +467,17 @@ impl Store {
                     if guest {
                         return Err(DENIED);
                     }
-                    self.db.execute("INSERT INTO receiver_presence VALUES (?,?,?) ON CONFLICT(device,camera) DO UPDATE SET seen=excluded.seen",
-                        params![device, matches!(receiver, snow_rc::protocol::Receiver::Camera), time])?;
+                    let camera = matches!(receiver, snow_rc::protocol::Receiver::Camera);
+                    let tx = self.db.unchecked_transaction()?;
+                    tx.execute("INSERT INTO receiver_presence VALUES (?,?,?) ON CONFLICT(device,camera) DO UPDATE SET seen=excluded.seen",
+                        params![device, camera, time])?;
+                    tx.execute("UPDATE sessions SET unattended=1 WHERE target=?1 AND status=0
+                        AND expires>?2 AND unattended=0 AND id IN (SELECT session FROM grant_requests)
+                        AND EXISTS(SELECT 1 FROM session_media WHERE session=sessions.id AND camera=?3)
+                        AND EXISTS(SELECT 1 FROM trust t WHERE t.target=?1 AND t.caller=sessions.caller)
+                        AND (?3=0 OR EXISTS(SELECT 1 FROM camera_trust c WHERE c.target=?1 AND c.caller=sessions.caller))",
+                        params![device,time,camera])?;
+                    tx.commit()?;
                 }
                 let mut statement = self.db.prepare("SELECT id,caller,target,unattended,status,NULL,NULL,COALESCE((SELECT camera FROM session_media WHERE session=sessions.id),0),EXISTS(SELECT 1 FROM invitation_sessions WHERE session=sessions.id) FROM sessions WHERE target=? AND status=0 AND expires>? ORDER BY expires LIMIT 20")?;
                 let sessions = statement
@@ -792,7 +810,11 @@ async fn main() -> Result<()> {
         .route(
             "/health",
             axum::routing::get(|| async {
-                axum::Json(serde_json::json!({"service": "snowrc-coordination", "status": "ok"}))
+                axum::Json(serde_json::json!({
+                    "service": "snowrc-coordination",
+                    "status": "ok",
+                    "version": env!("CARGO_PKG_VERSION")
+                }))
             }),
         )
         .route("/v1/rpc", post(handle))
