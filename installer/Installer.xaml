@@ -5,6 +5,8 @@
         ResizeMode="NoResize" FontFamily="Microsoft YaHei UI, Segoe UI" FontSize="13"
         Foreground="#263C5A" UseLayoutRounding="True">
   <Window.Resources>
+    <SolidColorBrush x:Key="SnowBlue" Color="#3377ED"/>
+    <SolidColorBrush x:Key="FocusBlue" Color="#2658AA"/>
     <Style TargetType="CheckBox">
       <Setter Property="Cursor" Value="Hand"/>
       <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="CheckBox">
@@ -15,8 +17,8 @@
           <ContentPresenter VerticalAlignment="Center"/>
         </StackPanel>
         <ControlTemplate.Triggers>
-          <Trigger Property="IsChecked" Value="True"><Setter TargetName="Box" Property="Background" Value="#5D9BF6"/><Setter TargetName="Box" Property="BorderBrush" Value="#5D9BF6"/><Setter TargetName="Tick" Property="Visibility" Value="Visible"/></Trigger>
-          <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Box" Property="BorderBrush" Value="#244F8D"/></Trigger>
+          <Trigger Property="IsChecked" Value="True"><Setter TargetName="Box" Property="Background" Value="{StaticResource SnowBlue}"/><Setter TargetName="Box" Property="BorderBrush" Value="{StaticResource SnowBlue}"/><Setter TargetName="Tick" Property="Visibility" Value="Visible"/></Trigger>
+          <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Box" Property="BorderBrush" Value="{StaticResource FocusBlue}"/></Trigger>
           <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.6"/></Trigger>
         </ControlTemplate.Triggers>
       </ControlTemplate></Setter.Value></Setter>
@@ -41,7 +43,7 @@
       <Setter Property="BorderThickness" Value="0"/>
       <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button">
         <Border x:Name="Surface" CornerRadius="17">
-          <Border.Background><LinearGradientBrush StartPoint="0,0" EndPoint="1,1"><GradientStop Color="#68B0FF" Offset="0"/><GradientStop Color="#397EF2" Offset="1"/></LinearGradientBrush></Border.Background>
+          <Border.Background><LinearGradientBrush StartPoint="0,0" EndPoint="1,1"><GradientStop Color="#68B0FF" Offset="0"/><GradientStop Color="#3377ED" Offset="1"/></LinearGradientBrush></Border.Background>
           <Border.Effect><DropShadowEffect Color="#6F9BD8" Opacity="0.18" BlurRadius="18" ShadowDepth="5"/></Border.Effect>
           <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
         </Border>
@@ -49,7 +51,7 @@
           <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Surface" Property="Opacity" Value="0.9"/></Trigger>
           <Trigger Property="IsPressed" Value="True"><Setter TargetName="Surface" Property="Opacity" Value="0.75"/></Trigger>
           <Trigger Property="IsEnabled" Value="False"><Setter TargetName="Surface" Property="Opacity" Value="0.6"/></Trigger>
-          <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Surface" Property="BorderBrush" Value="#163E88"/><Setter TargetName="Surface" Property="BorderThickness" Value="2"/></Trigger>
+          <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Surface" Property="BorderBrush" Value="{StaticResource FocusBlue}"/><Setter TargetName="Surface" Property="BorderThickness" Value="2"/></Trigger>
         </ControlTemplate.Triggers>
       </ControlTemplate></Setter.Value></Setter>
     </Style>
@@ -79,7 +81,7 @@
         <Border Grid.Row="1" BorderBrush="#DCE9FC" BorderThickness="1" CornerRadius="12" Background="#F5F9FF">
           <Grid><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="64"/></Grid.ColumnDefinitions>
             <TextBox x:Name="InstallPath" Margin="13,6,4,6" Padding="0,4" BorderThickness="0" Background="Transparent" FontFamily="Segoe UI" Foreground="#375377" FontSize="13" VerticalContentAlignment="Center" AutomationProperties.Name="安装位置"/>
-            <Button x:Name="Browse" Grid.Column="1" Content="更改" Style="{StaticResource QuietButton}" Foreground="#4487F4" Margin="2" AutomationProperties.Name="更改安装位置"/>
+            <Button x:Name="Browse" Grid.Column="1" Content="更改" Style="{StaticResource QuietButton}" Foreground="{StaticResource SnowBlue}" Margin="2" AutomationProperties.Name="更改安装位置"/>
           </Grid>
         </Border>
       </Grid>

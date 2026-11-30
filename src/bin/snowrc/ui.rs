@@ -2,7 +2,7 @@
 use eframe::egui::{self, Color32};
 use std::time::{Duration, Instant};
 
-pub const ACCENT: Color32 = Color32::from_rgb(35, 112, 255);
+pub const ACCENT: Color32 = Color32::from_rgb(51, 119, 237);
 pub const INK: Color32 = Color32::from_rgb(28, 40, 62);
 pub const MUTED: Color32 = Color32::from_rgb(130, 143, 165);
 pub const LINE: Color32 = Color32::from_rgb(224, 230, 241);
@@ -11,6 +11,95 @@ pub const TINT: Color32 = Color32::from_rgb(234, 242, 255);
 pub const BACKGROUND: Color32 = Color32::from_rgb(250, 251, 253);
 pub const SIDEBAR: Color32 = Color32::from_rgb(241, 244, 248);
 pub const GOOD: Color32 = Color32::from_rgb(51, 137, 106);
+pub const ERROR: Color32 = Color32::from_rgb(183, 55, 64);
+const SELECTED_TEXT: Color32 = Color32::from_rgb(38, 88, 170);
+
+pub fn modal_frame(margin: i8) -> egui::Frame {
+    egui::Frame::new()
+        .fill(Color32::WHITE)
+        .corner_radius(16)
+        .inner_margin(margin)
+        .stroke(egui::Stroke::new(1.0_f32, LINE))
+        .shadow(egui::epaint::Shadow {
+            offset: [0, 12],
+            blur: 36,
+            spread: 0,
+            color: Color32::from_black_alpha(23),
+        })
+}
+
+pub fn backdrop(opacity: f32) -> Color32 {
+    Color32::from_rgba_unmultiplied(84, 108, 148, (58.0 * opacity) as u8)
+}
+
+pub fn segmented<T: Copy + PartialEq, const N: usize>(
+    ui: &mut egui::Ui,
+    id: &str,
+    rect: egui::Rect,
+    choices: [(T, &str); N],
+    current: T,
+) -> Option<T> {
+    let mut chosen = None;
+    let radius = rect.height() * 0.5;
+    let painter = ui.painter();
+    painter.rect_filled(rect, radius, SIDEBAR);
+    painter.rect_stroke(
+        rect,
+        radius,
+        egui::Stroke::new(1.0_f32, LINE),
+        egui::StrokeKind::Inside,
+    );
+    let width = rect.width() / N as f32;
+    for (index, (value, label)) in choices.into_iter().enumerate() {
+        let hit = egui::Rect::from_min_size(
+            rect.min + egui::vec2(index as f32 * width, 0.0),
+            egui::vec2(width, rect.height()),
+        );
+        let response = ui
+            .interact(hit, ui.id().with((id, index)), egui::Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let selected = value == current;
+        response.widget_info(|| {
+            egui::WidgetInfo::selected(
+                egui::WidgetType::RadioButton,
+                ui.is_enabled(),
+                selected,
+                label,
+            )
+        });
+        let face = hit.shrink(3.0);
+        if selected {
+            painter.rect_filled(face, radius - 3.0, Color32::WHITE);
+            painter.rect_stroke(
+                face,
+                radius - 3.0,
+                egui::Stroke::new(1.0_f32, FIELD_LINE),
+                egui::StrokeKind::Inside,
+            );
+        } else if response.hovered() {
+            painter.rect_filled(face, radius - 3.0, TINT);
+        }
+        if response.has_focus() {
+            painter.rect_stroke(
+                face,
+                radius - 3.0,
+                egui::Stroke::new(1.5_f32, ACCENT),
+                egui::StrokeKind::Inside,
+            );
+        }
+        painter.text(
+            face.center(),
+            egui::Align2::CENTER_CENTER,
+            label,
+            egui::FontId::proportional(13.0),
+            if selected { SELECTED_TEXT } else { INK },
+        );
+        if response.clicked() && !selected {
+            chosen = Some(value);
+        }
+    }
+    chosen
+}
 
 pub fn system_reduces_motion() -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -299,14 +388,19 @@ pub fn entrance(ctx: &egui::Context, started: Instant, reduced: bool) -> f32 {
 }
 
 pub fn setup(ctx: &egui::Context) {
+    ctx.set_theme(egui::Theme::Light);
     let mut visuals = egui::Visuals::light();
     visuals.override_text_color = Some(INK);
     visuals.panel_fill = BACKGROUND;
     visuals.window_fill = Color32::WHITE;
     visuals.window_corner_radius = 12.into();
     visuals.window_stroke = egui::Stroke::new(1.0_f32, LINE);
-    visuals.selection.bg_fill = Color32::from_rgb(220, 233, 253);
-    visuals.hyperlink_color = ACCENT;
+    visuals.selection.bg_fill = TINT;
+    visuals.selection.stroke = egui::Stroke::new(1.0_f32, SELECTED_TEXT);
+    visuals.error_fg_color = ERROR;
+    visuals.faint_bg_color = SIDEBAR;
+    visuals.menu_corner_radius = 10.into();
+    visuals.hyperlink_color = SELECTED_TEXT;
     visuals.extreme_bg_color = Color32::WHITE;
     visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, LINE);
     for widget in [
@@ -317,10 +411,18 @@ pub fn setup(ctx: &egui::Context) {
         widget.corner_radius = 8.into();
         widget.bg_stroke = egui::Stroke::new(1.0_f32, LINE);
     }
-    visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(245, 248, 252);
+    visuals.widgets.noninteractive.fg_stroke.color = INK;
+    visuals.widgets.inactive.bg_fill = Color32::WHITE;
+    visuals.widgets.inactive.fg_stroke.color = INK;
+    visuals.widgets.inactive.weak_bg_fill = SIDEBAR;
+    visuals.widgets.hovered.bg_fill = TINT;
+    visuals.widgets.hovered.fg_stroke.color = SELECTED_TEXT;
     visuals.widgets.hovered.weak_bg_fill = TINT;
     visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, FIELD_LINE);
     visuals.widgets.active.weak_bg_fill = Color32::from_rgb(220, 233, 253);
+    visuals.widgets.active.bg_fill = TINT;
+    visuals.widgets.active.bg_stroke.color = ACCENT;
+    visuals.widgets.active.fg_stroke.color = SELECTED_TEXT;
     ctx.set_visuals(visuals);
     ctx.style_mut(|style| {
         style.animation_time = 0.15;
@@ -336,4 +438,82 @@ pub fn setup(ctx: &egui::Context) {
             .text_styles
             .insert(egui::TextStyle::Heading, egui::FontId::proportional(18.0));
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn segments_accept_edge_clicks_and_keyboard_activation() {
+        let ctx = egui::Context::default();
+        setup(&ctx);
+        let bounds = egui::Rect::from_min_size(egui::pos2(20.0, 20.0), egui::vec2(246.0, 36.0));
+        let frame = |current, focus: Option<usize>, events| {
+            let mut choice = None;
+            let _ = ctx.run(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        if let Some(index) = focus {
+                            ui.memory_mut(|m| {
+                                m.request_focus(ui.id().with(("close_behavior", index)))
+                            });
+                        }
+                        choice = segmented(
+                            ui,
+                            "close_behavior",
+                            bounds,
+                            [(0, "每次询问"), (1, "后台运行"), (2, "关闭应用")],
+                            current,
+                        );
+                    });
+                },
+            );
+            choice
+        };
+        let mut current = 0;
+        frame(current, None, vec![]);
+        for next in [1, 2, 0, 0] {
+            let pos = bounds.left_top() + egui::vec2((next + 1) as f32 * 82.0 - 4.0, 18.0);
+            for pressed in [true, false] {
+                let choice = frame(
+                    current,
+                    None,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                );
+                if !pressed {
+                    assert_eq!(choice, (current != next).then_some(next));
+                }
+            }
+            current = next;
+        }
+        for (next, key) in [(1, egui::Key::Enter), (2, egui::Key::Space)] {
+            frame(current, Some(next), vec![]);
+            let choice = frame(
+                current,
+                None,
+                vec![egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+            assert_eq!(choice, Some(next));
+            current = next;
+        }
+    }
 }

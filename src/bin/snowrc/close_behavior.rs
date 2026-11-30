@@ -80,9 +80,8 @@ impl Desktop {
         let mut choice = None;
         let mut cancel = false;
         let modal = egui::Modal::new("main_close_dialog".into())
-            .frame(egui::Frame::new().fill(Color32::WHITE).corner_radius(16)
-                .inner_margin(24).stroke(egui::Stroke::new(1.0_f32, LINE)))
-            .backdrop_color(Color32::from_rgba_unmultiplied(84, 108, 148, 58))
+            .frame(design::modal_frame(24))
+            .backdrop_color(design::backdrop(1.0))
             .show(ctx, |ui| {
                 ui.set_width(350.0);
                 ui.label(RichText::new("关闭 SnowRC？").strong().size(22.0).color(INK));

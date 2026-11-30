@@ -617,24 +617,32 @@ impl Desktop {
         let state = microphone.state.borrow().clone();
         match state {
             remote::HostState::Pending(id) => {
-                egui::Modal::new(egui::Id::new("microphone_recording_permission")).show(ctx,|ui|{
-                    ui.set_width(390.0);ui.heading("对方申请有声摄像头录像");ui.add_space(12.0);
-                    ui.label("允许后将启用本机默认麦克风，声音通过加密连接传给对方，并保存在对方电脑的录像文件中。");ui.label("仅对本次录像有效；你可以随时停止麦克风共享。");ui.add_space(16.0);
-                    ui.horizontal(|ui|{
-                        if ui.button("拒绝").clicked(){microphone.decide(id.clone(),false);}
-                        if ui.button("允许本次录像使用麦克风").clicked(){microphone.decide(id.clone(),true);}
+                egui::Modal::new(egui::Id::new("microphone_recording_permission"))
+                    .frame(design::modal_frame(24))
+                    .backdrop_color(design::backdrop(1.0))
+                    .show(ctx, |ui| {
+                        ui.set_width(390.0);
+                        ui.heading("对方申请有声摄像头录像");
+                        ui.add_space(8.0);
+                        ui.label("允许后将启用本机默认麦克风，声音通过加密连接传给对方，并保存在对方电脑的录像文件中。");
+                        ui.colored_label(MUTED, "仅对本次录像有效；你可以随时停止麦克风共享。");
+                        ui.add_space(12.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.button("拒绝").clicked() {
+                                microphone.decide(id.clone(), false);
+                            }
+                            if ui.button("允许本次录像使用麦克风").clicked() {
+                                microphone.decide(id.clone(), true);
+                            }
+                        });
                     });
-                });
             }
             remote::HostState::Active(id) => {
                 egui::TopBottomPanel::bottom("microphone_sharing_active")
                     .show_separator_line(false)
                     .show(ctx, |ui| {
                         ui.horizontal_wrapped(|ui| {
-                            ui.colored_label(
-                                egui::Color32::from_rgb(196, 65, 65),
-                                "● 麦克风正在共享，用于对方本地录像",
-                            );
+                            ui.colored_label(design::ERROR, "● 麦克风正在共享，用于对方本地录像");
                             if ui.button("停止麦克风").clicked() {
                                 microphone.decide(id, false);
                             }
@@ -1555,10 +1563,13 @@ impl Desktop {
 
     fn confirm_trust(&mut self, ctx: &egui::Context) {
         if let (Some((device, name)), Some(backend)) = (self.trust.clone(), self.backend.clone()) {
-            egui::Window::new("确认无人值守授权")
-                .collapsible(false)
-                .resizable(false)
+            let modal = egui::Modal::new(egui::Id::new("confirm_device_trust"))
+                .frame(design::modal_frame(24))
+                .backdrop_color(design::backdrop(1.0))
                 .show(ctx, |ui| {
+                    ui.set_width(350.0);
+                    ui.heading("确认无人值守授权");
+                    ui.add_space(8.0);
                     ui.label(format!(
                         "允许 {} 在本机开启无人值守时免确认查看并操作桌面？",
                         compact(&name, 27)
@@ -1587,6 +1598,9 @@ impl Desktop {
                         }
                     });
                 });
+            if modal.should_close() {
+                self.trust = None;
+            }
         }
     }
 }

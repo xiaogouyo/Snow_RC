@@ -224,7 +224,7 @@ impl Desktop {
                 let status_color = match self.service.state {
                     service_status::State::Connected | service_status::State::Reachable => GOOD,
                     service_status::State::Checking => ACCENT,
-                    service_status::State::Failed => Color32::from_rgb(196, 65, 65),
+                    service_status::State::Failed => design::ERROR,
                 };
                 ui.painter().circle_filled(
                     o + egui::vec2(31.0, rect.height() - 43.0),
@@ -764,7 +764,11 @@ impl Desktop {
             false,
         );
         let search = at(o, 0.0, 110.0, (w * 0.42).min(338.0), 36.0);
-        input_outline(ui, search, false);
+        input_outline(
+            ui,
+            search,
+            ui.memory(|m| m.has_focus(ui.make_persistent_id("device_search"))),
+        );
         icon(
             ui,
             at(search.min, 14.0, 8.0, 20.0, 20.0),
@@ -780,34 +784,14 @@ impl Desktop {
             false,
         );
         let filters = at(o, search.width() + 14.0, 110.0, 168.0, 36.0);
-        ui.painter().rect_filled(filters, 18, SIDEBAR);
-        for (index, name) in ["全部", "在线", "离线"].iter().enumerate() {
-            let segment = at(filters.min, index as f32 * 56.0, 0.0, 56.0, 36.0);
-            let response = ui
-                .interact(
-                    segment,
-                    ui.id().with(("device_filter", index)),
-                    egui::Sense::click(),
-                )
-                .on_hover_cursor(egui::CursorIcon::PointingHand);
-            if response.clicked() {
-                self.device_filter = index;
-            }
-            let selected = self.device_filter == index;
-            response.widget_info(|| {
-                egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, selected, *name)
-            });
-            if selected || response.has_focus() {
-                ui.painter()
-                    .rect_filled(segment.shrink(3.0), 15, Color32::WHITE);
-            }
-            ui.painter().text(
-                segment.center(),
-                egui::Align2::CENTER_CENTER,
-                name,
-                egui::FontId::proportional(13.0),
-                if selected { ACCENT } else { MUTED },
-            );
+        if let Some(filter) = design::segmented(
+            ui,
+            "device_filter",
+            filters,
+            [(0, "全部"), (1, "在线"), (2, "离线")],
+            self.device_filter,
+        ) {
+            self.device_filter = filter;
         }
         let Some(backend) = backend else {
             icon(
@@ -1089,23 +1073,17 @@ impl Desktop {
                 INK,
                 false,
             );
-            ui.scope_builder(
-                egui::UiBuilder::new().max_rect(at(o, w - 235.0, 398.0, 235.0, 28.0)),
-                |ui| {
-                    ui.horizontal(|ui| {
-                        for (behavior, label) in CloseBehavior::OPTIONS {
-                            if ui
-                                .selectable_label(self.close_behavior == behavior, label)
-                                .clicked()
-                                && self.close_behavior != behavior
-                                && let Err(error) = self.save_close_behavior(behavior)
-                            {
-                                self.message(format!("无法保存关闭偏好：{error}"), true);
-                            }
-                        }
-                    });
-                },
-            );
+            let choices = at(o, w - 246.0, 391.0, 246.0, 36.0);
+            if let Some(behavior) = design::segmented(
+                ui,
+                "close_behavior",
+                choices,
+                CloseBehavior::OPTIONS,
+                self.close_behavior,
+            ) && let Err(error) = self.save_close_behavior(behavior)
+            {
+                self.message(format!("无法保存关闭偏好：{error}"), true);
+            }
             separator(ui, o, w, 433.0);
             text(ui, o + egui::vec2(0.0, 460.0), "本地录像", 18.0, INK, true);
             text(
@@ -1117,13 +1095,19 @@ impl Desktop {
                 false,
             );
             let recording_rect = at(o, 0.0, 525.0, (w - 182.0).max(100.0), 36.0);
-            ui.scope_builder(egui::UiBuilder::new().max_rect(recording_rect), |ui| {
-                ui.add_sized(
-                    recording_rect.size(),
-                    egui::TextEdit::singleline(&mut self.recording_draft)
-                        .hint_text("选择录像保存目录"),
-                );
-            });
+            input_outline(
+                ui,
+                recording_rect,
+                ui.memory(|m| m.has_focus(ui.make_persistent_id("recording_path"))),
+            );
+            input(
+                ui,
+                recording_rect.shrink2(egui::vec2(10.0, 1.0)),
+                "recording_path",
+                &mut self.recording_draft,
+                "选择录像保存目录",
+                false,
+            );
             if button(
                 ui,
                 at(o, w - 166.0, 525.0, 82.0, 36.0),
@@ -1363,7 +1347,11 @@ impl Desktop {
             );
             let width = (w - 232.0).clamp(100.0, 270.0);
             let rect = at(o, 0.0, 1070.0, width, 34.0);
-            input_outline(ui, rect, false);
+            input_outline(
+                ui,
+                rect,
+                ui.memory(|m| m.has_focus(ui.make_persistent_id("fixed_verification"))),
+            );
             input(
                 ui,
                 rect.shrink2(egui::vec2(8.0, 1.0)),
@@ -1913,25 +1901,8 @@ impl Desktop {
                 egui::Align2::CENTER_CENTER,
                 egui::vec2(0.0, 8.0 * (1.0 - progress)),
             ))
-            .frame(
-                egui::Frame::new()
-                    .fill(Color32::WHITE)
-                    .corner_radius(16)
-                    .inner_margin(32)
-                    .stroke(egui::Stroke::new(1.0_f32, LINE))
-                    .shadow(egui::epaint::Shadow {
-                        offset: [0, 12],
-                        blur: 36,
-                        spread: 0,
-                        color: Color32::from_black_alpha(23),
-                    }),
-            )
-            .backdrop_color(Color32::from_rgba_unmultiplied(
-                84,
-                108,
-                148,
-                (58.0 * progress) as u8,
-            ))
+            .frame(design::modal_frame(32))
+            .backdrop_color(design::backdrop(progress))
             .show(ctx, |ui| {
                 ui.multiply_opacity(0.6 + 0.4 * progress);
                 let (area, _) =
@@ -2059,7 +2030,7 @@ impl Desktop {
                         &hint,
                         11.0,
                         if !binding && !self.password.is_empty() && strength.error().is_some() {
-                            Color32::from_rgb(196, 65, 65)
+                            design::ERROR
                         } else {
                             MUTED
                         },
@@ -2105,11 +2076,7 @@ impl Desktop {
                         o + egui::vec2(0.0, if register { 355.0 } else { 282.0 }),
                         &compact(&self.status, 35),
                         11.0,
-                        if self.error {
-                            Color32::from_rgb(196, 65, 65)
-                        } else {
-                            MUTED
-                        },
+                        if self.error { design::ERROR } else { MUTED },
                         false,
                     );
                 }

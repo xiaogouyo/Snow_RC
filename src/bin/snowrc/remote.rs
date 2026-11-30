@@ -418,8 +418,6 @@ impl Viewer {
                     let _ = self.stop.send_replace(true);
                     return;
                 }
-                let previous_visuals = ctx.style().visuals.clone();
-                ctx.set_visuals(window_ui::visuals());
                 let content = |this: &mut Self, ctx: &egui::Context| {
                     this.window_chrome(ctx);
                     egui::CentralPanel::default()
@@ -455,7 +453,6 @@ impl Viewer {
                 } else {
                     Duration::from_secs(1)
                 });
-                ctx.set_visuals(previous_visuals);
             },
         );
     }
@@ -612,7 +609,7 @@ impl Viewer {
                         ui.label(
                             egui::RichText::new(error.code)
                                 .size(14.0)
-                                .color(egui::Color32::from_rgb(196, 65, 65)),
+                                .color(crate::desktop::design::ERROR),
                         );
                         ui.add_space(12.0);
                         ui.heading(error.title);

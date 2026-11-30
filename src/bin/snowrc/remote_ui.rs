@@ -1,31 +1,12 @@
 //! Lightweight session chrome shared with the main application's native design.
 use super::*;
-use crate::desktop::design::{
-    self, ACCENT, BACKGROUND, GOOD, INK, Icon, LINE, MUTED, SIDEBAR, TINT,
-};
-
-pub(super) fn visuals() -> egui::Visuals {
-    let mut visuals = egui::Visuals::light();
-    visuals.panel_fill = BACKGROUND;
-    visuals.window_fill = BACKGROUND;
-    visuals.override_text_color = Some(INK);
-    visuals.selection.bg_fill = TINT;
-    visuals.selection.stroke.color = ACCENT;
-    visuals.widgets.hovered.bg_fill = TINT;
-    visuals.widgets.active.bg_fill = TINT;
-    visuals.widgets.inactive.weak_bg_fill = BACKGROUND;
-    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, LINE);
-    visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(6);
-    visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(6);
-    visuals.widgets.active.corner_radius = egui::CornerRadius::same(6);
-    visuals
-}
+use crate::desktop::design::{self, ACCENT, BACKGROUND, GOOD, INK, Icon, MUTED, SIDEBAR};
 
 impl Viewer {
     fn network_menu(&mut self, ui: &mut egui::Ui) {
         let mut policy = *self.network.borrow();
         let before = policy;
-        ui.menu_button("网络 ▾", |ui| {
+        ui.menu_button("网络 ▼", |ui| {
             ui.set_min_width(275.0);
             ui.label(egui::RichText::new("两路共享的网络稳定策略").strong());
             ui.checkbox(
@@ -222,7 +203,7 @@ impl Viewer {
                     } else {
                         "● 停止录像"
                     })
-                    .color(egui::Color32::from_rgb(196, 65, 65)),
+                    .color(design::ERROR),
                 )
                 .clicked()
             {
@@ -234,7 +215,7 @@ impl Viewer {
                 && self.last_frame.elapsed() < Duration::from_secs(3);
             ui.add_enabled_ui(enabled, |ui| {
                 if self.camera {
-                    ui.menu_button("录像 ▾", |ui| {
+                    ui.menu_button("录像 ▼", |ui| {
                         if ui.button("开始录像（无声音）").clicked() {
                             self.start_recording(None);
                             ui.close_menu();
@@ -287,7 +268,7 @@ impl Viewer {
                                     "无声音"
                                 }
                             ))
-                            .color(egui::Color32::from_rgb(196, 65, 65)),
+                            .color(design::ERROR),
                         );
                         ui.small(path.display().to_string());
                     }
@@ -302,7 +283,7 @@ impl Viewer {
                     }
                     State::Failed(message) => {
                         ui.colored_label(
-                            egui::Color32::from_rgb(196, 65, 65),
+                            design::ERROR,
                             format!("录像错误：{message}；已完成片段仍在保存目录。"),
                         );
                     }
@@ -421,9 +402,7 @@ impl Viewer {
                         {
                             (GOOD, "已连接")
                         }
-                        ConnectionStage::Failed => {
-                            (egui::Color32::from_rgb(196, 65, 65), "连接失败")
-                        }
+                        ConnectionStage::Failed => (design::ERROR, "连接失败"),
                         ConnectionStage::Ended => (MUTED, "已结束"),
                         ConnectionStage::Connected => (MUTED, "等待画面恢复"),
                         _ => (ACCENT, stage.label()),
@@ -435,7 +414,7 @@ impl Viewer {
                     ui.add_space(10.0);
                     self.recording_button(ui);
                     self.network_menu(ui);
-                    let desktop = ui.menu_button("     桌面 ▾", |ui| {
+                    let desktop = ui.menu_button("     桌面 ▼", |ui| {
                         ui.set_min_width(205.0);
                         ui.label(egui::RichText::new("画面缩放").color(MUTED));
                         ui.radio_value(&mut self.fit, true, "自适应窗口");
@@ -464,7 +443,7 @@ impl Viewer {
                         self.keyboard = !self.keyboard;
                         self.release();
                     }
-                    ui.menu_button(if self.fit { "自适应 ▾" } else { "1:1 ▾" }, |ui| {
+                    ui.menu_button(if self.fit { "自适应 ▼" } else { "1:1 ▼" }, |ui| {
                         ui.selectable_value(&mut self.fit, true, "自适应窗口");
                         ui.selectable_value(&mut self.fit, false, "原始比例 1:1");
                     });
@@ -472,14 +451,14 @@ impl Viewer {
                     let supported = *self.capabilities.borrow() && active;
                     ui.add_enabled_ui(supported, |ui| {
                         ui.menu_button(
-                            format!("{} × {} ▾", settings.width, settings.height),
+                            format!("{} × {} ▼", settings.width, settings.height),
                             |ui| self.resolution_menu(ui),
                         );
-                        ui.menu_button(format!("{} ▾", quality_label(settings.quality)), |ui| {
+                        ui.menu_button(format!("{} ▼", quality_label(settings.quality)), |ui| {
                             self.quality_menu(ui)
                         });
                     });
-                    ui.add_space((ui.available_width() - 174.0).max(0.0));
+                    ui.add_space((ui.available_size_before_wrap().x - 174.0).max(0.0));
                     if ui
                         .button(if self.fullscreen {
                             "退出全屏"
@@ -499,7 +478,7 @@ impl Viewer {
                                 } else {
                                     "关闭窗口"
                                 })
-                                .color(egui::Color32::from_rgb(196, 65, 65)),
+                                .color(design::ERROR),
                             )
                             .fill(BACKGROUND)
                             .stroke(egui::Stroke::new(
@@ -610,16 +589,16 @@ impl Viewer {
                     self.network_menu(ui);
                     ui.menu_button(
                         if self.fit {
-                            "自适应 ▾"
+                            "自适应 ▼"
                         } else {
-                            "原始比例 ▾"
+                            "原始比例 ▼"
                         },
                         |ui| {
                             ui.selectable_value(&mut self.fit, true, "自适应窗口");
                             ui.selectable_value(&mut self.fit, false, "原始比例 1:1");
                         },
                     );
-                    ui.add_space((ui.available_width() - 185.0).max(0.0));
+                    ui.add_space((ui.available_size_before_wrap().x - 185.0).max(0.0));
                     if ui
                         .button(if self.fullscreen {
                             "退出全屏"
@@ -638,7 +617,7 @@ impl Viewer {
                             } else {
                                 "关闭窗口"
                             })
-                            .color(egui::Color32::from_rgb(196, 65, 65)),
+                            .color(design::ERROR),
                         )
                         .clicked()
                     {
@@ -782,7 +761,6 @@ mod tests {
                     ..Default::default()
                 },
                 |ctx| {
-                    ctx.set_visuals(visuals());
                     viewer.window_chrome(ctx);
                     egui::CentralPanel::default().show(ctx, |ui| {
                         assert!(
@@ -793,6 +771,21 @@ mod tests {
                 },
             );
             assert_eq!(output.viewport_output.len(), 1);
+            if width >= 1120.0 {
+                let text_y = |label| {
+                    output
+                        .shapes
+                        .iter()
+                        .find_map(|shape| match &shape.shape {
+                            egui::Shape::Text(text) if text.galley.job.text == label => {
+                                Some(text.pos.y)
+                            }
+                            _ => None,
+                        })
+                        .unwrap()
+                };
+                assert!((text_y("全屏") - text_y("网络 ▼")).abs() < 6.0);
+            }
             assert_eq!(*viewer.settings.borrow(), original);
             assert!(!viewer.is_closed());
             assert!(!viewer.stop_requested());

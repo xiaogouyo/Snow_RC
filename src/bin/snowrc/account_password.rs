@@ -118,14 +118,8 @@ impl Desktop {
                 width + f32::from(margin) * 2.0 + 2.0,
                 screen.y - 16.0,
             )))
-            .backdrop_color(egui::Color32::from_rgba_unmultiplied(38, 50, 70, 100))
-            .frame(
-                egui::Frame::new()
-                    .fill(egui::Color32::WHITE)
-                    .corner_radius(16)
-                    .inner_margin(margin)
-                    .stroke(egui::Stroke::new(1.0_f32, LINE)),
-            )
+            .backdrop_color(design::backdrop(1.0))
+            .frame(design::modal_frame(margin))
             .show(ctx, |ui| {
                 ui.set_width(width);
                 ui.horizontal(|ui| {
@@ -175,7 +169,7 @@ impl Desktop {
                             }
                             ui.checkbox(&mut form.visible, "显示密码");
                         });
-                        let red = egui::Color32::from_rgb(196, 65, 65);
+                        let red = design::ERROR;
                         let strength = snow_rc::password::assess(&form.new_password);
                         if form.new_password.is_empty() {
                             ui.label("至少 8 个字符，强度达到中或高即可。");
@@ -213,15 +207,7 @@ impl Desktop {
                         "确认修改并重新登录"
                     };
                     let size = egui::vec2(ui.available_width(), 38.0);
-                    submit |= ui
-                        .add_enabled(
-                            !busy,
-                            egui::Button::new(RichText::new(label).color(egui::Color32::WHITE))
-                                .fill(ACCENT)
-                                .corner_radius(8)
-                                .min_size(size),
-                        )
-                        .clicked();
+                    submit |= action(ui, !busy, label, size).clicked();
                 });
             });
         if cancel {
