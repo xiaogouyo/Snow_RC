@@ -16,6 +16,8 @@ pub(super) mod design;
 mod screens;
 #[path = "service_status.rs"]
 mod service_status;
+#[path = "tray.rs"]
+mod tray;
 #[path = "update_feed.rs"]
 mod update_feed;
 #[path = "update_mirrors.rs"]
@@ -30,6 +32,7 @@ type Inbox<T> = tokio::task::JoinHandle<Result<T>>;
 type DesktopLogin = (String, Arc<Backend>);
 
 const RELEASES: &str = "https://github.com/xiaogouyo/Snow_RC/releases";
+const DESKTOP_LOG: &str = "desktop.diagnostics.log";
 
 #[derive(Deserialize)]
 struct GithubRelease {
@@ -477,7 +480,7 @@ fn client(
             .build()?,
         url,
         credentials,
-        diagnostics: folder.join("desktop.diagnostics.log"),
+        diagnostics: folder.join(DESKTOP_LOG),
         access_code,
     })
 }
@@ -489,6 +492,8 @@ struct Snapshot {
 }
 
 struct Desktop {
+    tray: Option<tray::Tray>,
+    quitting: bool,
     startup_enabled: bool,
     startup_change: Option<Inbox<bool>>,
     background_change: Option<Inbox<bool>>,
@@ -638,6 +643,8 @@ impl Desktop {
             |settings| settings.code,
         );
         let mut desktop = Self {
+            tray: None,
+            quitting: false,
             startup_enabled: windows_service::enabled(),
             startup_change: None,
             background_change: None,
@@ -1178,6 +1185,64 @@ impl Desktop {
 }
 
 impl Desktop {
+    fn quit(&mut self, ctx: &egui::Context) {
+        self.quitting = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    fn tick_tray(&mut self, ctx: &egui::Context) {
+        while let Some(action) = self.tray.as_ref().and_then(tray::Tray::action) {
+            let result = match action {
+                tray::Action::Open | tray::Action::Settings => {
+                    if action == tray::Action::Settings {
+                        self.open_page(Page::Settings);
+                    }
+                    if let Some(tray) = &self.tray {
+                        tray.show();
+                    }
+                    Ok(())
+                }
+                tray::Action::Logs => (|| -> Result<()> {
+                    let dir = data_folder()?;
+                    fs::create_dir_all(&dir)?;
+                    let path = dir.join(DESKTOP_LOG);
+                    fs::OpenOptions::new()
+                        .append(true)
+                        .create(true)
+                        .open(&path)?;
+                    let system = std::env::var_os("SystemRoot").context("无法定位 Windows 目录")?;
+                    std::process::Command::new(PathBuf::from(system).join("System32/notepad.exe"))
+                        .arg(path)
+                        .spawn()?;
+                    Ok(())
+                })(),
+                tray::Action::Lock => {
+                    if unsafe { windows_sys::Win32::System::Shutdown::LockWorkStation() } == 0 {
+                        Err(std::io::Error::last_os_error().into())
+                    } else {
+                        Ok(())
+                    }
+                }
+                tray::Action::Exit => {
+                    self.quit(ctx);
+                    return;
+                }
+            };
+            if let Err(error) = result {
+                if let Some(tray) = &self.tray {
+                    tray.show();
+                }
+                self.message(format!("托盘操作失败：{error}"), true);
+            }
+        }
+        if !self.quitting
+            && ctx.input(|i| i.viewport().close_requested())
+            && self.tray.as_ref().is_some_and(tray::Tray::hide)
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
+    }
+
     fn open_page(&mut self, page: Page) {
         if page == Page::Settings && self.page != page {
             self.draft = NetworkSettings {
@@ -1458,6 +1523,7 @@ impl eframe::App for Desktop {
     }
 
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.tick_tray(ctx);
         if let Some(result) = Self::collect(&self.runtime, &mut self.startup_change) {
             let error = result.is_err();
             self.startup_enabled = windows_service::enabled();
@@ -1552,6 +1618,9 @@ impl eframe::App for Desktop {
         }
         self.tick_account(ctx);
         self.service.tick(&self.runtime, &self.server);
+        if let Some(tray) = &self.tray {
+            tray.update(self.unattended, self.service.state);
+        }
         ctx.request_repaint_after(self.service.wake_after());
         ctx.style_mut(|style| style.animation_time = if self.reduce_motion { 0.0 } else { 0.15 });
         if let Some(result) = Self::collect(&self.runtime, &mut self.update_check) {
@@ -1761,6 +1830,16 @@ impl eframe::App for Desktop {
         if let Some(result) = Self::collect(&self.runtime, &mut self.refresh) {
             match result {
                 Ok(snapshot) => {
+                    if self.receive
+                        && let Some(tray) = &self.tray
+                        && tray.hidden()
+                        && snapshot.pending.iter().any(|s| {
+                            !s.unattended && !self.snapshot.pending.iter().any(|old| old.id == s.id)
+                        })
+                    {
+                        tray.show();
+                        self.open_page(Page::Assist);
+                    }
                     if self.guest && !snapshot.pending.is_empty() {
                         self.issued_code = None;
                     }
@@ -1977,7 +2056,12 @@ pub fn run(runtime: tokio::runtime::Handle) -> Result<()> {
         options,
         Box::new(move |context| {
             configure_context(&context.egui_ctx);
-            Ok(Box::new(Desktop::new(runtime)))
+            let mut desktop = Desktop::new(runtime);
+            match tray::Tray::attach(context) {
+                Ok(tray) => desktop.tray = Some(tray),
+                Err(error) => desktop.message(format!("无法创建通知区域图标：{error}"), true),
+            }
+            Ok(Box::new(desktop))
         }),
     )
     .map_err(|error| anyhow!("{error}"))

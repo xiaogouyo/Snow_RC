@@ -302,7 +302,12 @@ impl Desktop {
                         "最大化 / 还原",
                         egui::ViewportCommand::Maximized(!maximized),
                     ),
-                    (2, Icon::Close, "关闭", egui::ViewportCommand::Close),
+                    (
+                        2,
+                        Icon::Close,
+                        "关闭主窗口并收起到托盘",
+                        egui::ViewportCommand::Close,
+                    ),
                 ] {
                     if icon_button(
                         ui,
@@ -1501,7 +1506,7 @@ impl Desktop {
                 self.update_notice = "请先结束远程连接，再重启更新。".into();
             } else if let Some(prepared) = &self.prepared_update {
                 match updater::install(prepared) {
-                    Ok(()) => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
+                    Ok(()) => self.quit(ui.ctx()),
                     Err(error) => self.update_notice = format!("无法安装：{error}"),
                 }
             }

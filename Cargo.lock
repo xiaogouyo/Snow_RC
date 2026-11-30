@@ -3517,7 +3517,7 @@ dependencies = [
 
 [[package]]
 name = "snow-rc"
-version = "0.0.22"
+version = "0.0.23"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -3529,6 +3529,7 @@ dependencies = [
  "hmac",
  "image",
  "rand 0.9.5",
+ "raw-window-handle",
  "reqwest",
  "rpassword",
  "rusqlite",
