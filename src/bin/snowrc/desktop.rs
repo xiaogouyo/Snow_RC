@@ -523,6 +523,7 @@ struct Desktop {
     close_prompt: Option<ClosePrompt>,
     service_status: String,
     transition_timeout: bool,
+    service_stable: bool,
     scroll_to_background: bool,
     startup_enabled: bool,
     startup_init: Option<std::sync::mpsc::Receiver<Result<()>>>,
@@ -601,7 +602,6 @@ struct Desktop {
     snapshot: Snapshot,
     receive: bool,
     unattended: bool,
-    outgoing_unattended: bool,
     trust: Option<(String, String)>,
     status: String,
     error: bool,
@@ -683,6 +683,7 @@ impl Desktop {
             close_prompt: None,
             service_status: String::new(),
             transition_timeout: false,
+            service_stable: false,
             scroll_to_background: false,
             startup_enabled: windows_service::enabled(),
             startup_init: None,
@@ -768,7 +769,6 @@ impl Desktop {
             snapshot: Snapshot::default(),
             receive: false,
             unattended: false,
-            outgoing_unattended: false,
             trust: None,
             status: String::new(),
             error: false,
@@ -838,7 +838,6 @@ impl Desktop {
         self.snapshot = Snapshot::default();
         self.receive = false;
         self.unattended = false;
-        self.outgoing_unattended = false;
         self.trust = None;
         self.guest = false;
         self.issued_code = None;
@@ -1006,7 +1005,7 @@ impl Desktop {
                 );
                 self.message("正在生成协助码…", false);
             }
-            GuestAction::Connect(code) => self.connection(backend, None, code, None),
+            GuestAction::Connect(code) => self.connection(backend, None, code, None, false),
         }
     }
 
@@ -1027,6 +1026,7 @@ impl Desktop {
         session: Option<String>,
         target: String,
         access: Option<Access>,
+        preauthorized_desktop: bool,
     ) {
         let camera = access == Some(Access::Camera) || (session.is_none() && self.outgoing_camera);
         if self.kind_busy(camera) {
@@ -1103,7 +1103,7 @@ impl Desktop {
         } else {
             None
         };
-        let unattended = self.outgoing_unattended && !camera;
+        let unattended = preauthorized_desktop && session.is_none() && !self.guest && !camera;
         let guest = self.guest;
         let network = self.network_scheduler.clone();
         let task = async move {
@@ -1260,6 +1260,10 @@ impl Desktop {
             .as_ref()
             .err()
             .is_some_and(|e| e.is::<windows_service::TransitionTimeout>());
+        if self.transition_timeout {
+            self.service_stable = false;
+            self.next_background_state = Instant::now();
+        }
         self.startup_issue = result.err().map(|error| format!("{error:#}"));
         if self.auth.is_none() {
             self.restore_background_if_ready();
@@ -1486,7 +1490,13 @@ impl Desktop {
         if let Some((id, accept)) = choice {
             self.snapshot.pending.retain(|session| session.id != id);
             if let Some(access) = accept {
-                self.connection(backend.clone(), Some(id), String::new(), Some(access));
+                self.connection(
+                    backend.clone(),
+                    Some(id),
+                    String::new(),
+                    Some(access),
+                    false,
+                );
             } else {
                 let backend = backend.clone();
                 self.start(
@@ -1669,11 +1679,15 @@ impl eframe::App for Desktop {
             self.background_state = background::state();
             if self.page == Page::Settings {
                 let (label, stable) = windows_service::display_status();
+                self.service_stable = stable;
                 self.service_status = format!("Windows 服务 · {label}");
                 if stable && self.transition_timeout {
-                    self.transition_timeout = false;
-                    self.startup_issue = (!windows_service::initialized())
-                        .then(|| "服务状态已稳定，可以重试初始化。".into());
+                    if windows_service::initialized() && windows_service::running() {
+                        self.transition_timeout = false;
+                        self.startup_issue = None;
+                    } else {
+                        self.startup_issue = Some("服务已结束状态切换，可以重试初始化。".into());
+                    }
                 }
                 self.startup_enabled = windows_service::enabled();
             }

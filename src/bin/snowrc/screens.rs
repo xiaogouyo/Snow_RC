@@ -642,7 +642,7 @@ impl Desktop {
         if connect_ready && (connect.clicked() || enter) {
             if let Some(backend) = account {
                 match account_target(&self.remote_code, &self.remote_verification) {
-                    Ok(target) => self.connection(backend.clone(), None, target, None),
+                    Ok(target) => self.connection(backend.clone(), None, target, None, false),
                     Err(error) => self.message(error.to_string(), true),
                 }
             } else {
@@ -747,7 +747,7 @@ impl Desktop {
                 && ready
                 && let Some(backend) = account
             {
-                self.connection(backend.clone(), None, entry.device.clone(), None);
+                self.connection(backend.clone(), None, entry.device.clone(), None, false);
             }
         }
     }
@@ -1262,7 +1262,7 @@ impl Desktop {
                         .wrap(),
                 )
                 .on_hover_text(issue);
-                if !self.transition_timeout
+                if (!self.transition_timeout || self.service_stable)
                     && self.startup_change.is_none()
                     && self.background_change.is_none()
                     && !self.any_activity()
@@ -1288,7 +1288,7 @@ impl Desktop {
             text(
                 ui,
                 o + egui::vec2(0.0, 798.0),
-                "后台接收远程桌面连接",
+                "本机无人值守",
                 14.0,
                 INK,
                 false,
@@ -1304,7 +1304,7 @@ impl Desktop {
                     design::toggle(
                         ui,
                         "unattended_background",
-                        "后台接收远程桌面连接",
+                        "本机无人值守",
                         at(o, w - 46.0, 796.0, 46.0, 24.0),
                         &mut desired,
                     );
@@ -1328,11 +1328,11 @@ impl Desktop {
             for (y, label) in [
                 (
                     831.0,
-                    "开启后自动打开开机自启，已授权同账号设备可免确认控制桌面。",
+                    "开启后，本机随 Windows 启动并接收已授权同账号设备的桌面连接，无需逐次确认。",
                 ),
                 (
                     855.0,
-                    "关闭主界面、锁屏、注销或 Windows 登录前仍可连接；关闭自启会关闭无人值守。",
+                    "关闭主界面、锁屏或注销后仍可连接本机。关闭开机自启会同时关闭本机无人值守。",
                 ),
                 (
                     879.0,
@@ -1348,7 +1348,7 @@ impl Desktop {
             } else if self.guest || self.backend.is_none() {
                 "请先登录账号，再开启无人值守。".into()
             } else {
-                "未开启；临时协助仍需本机确认。".into()
+                "本机无人值守已关闭，临时协助需本机确认。".into()
             };
             text(
                 ui,
@@ -1362,33 +1362,8 @@ impl Desktop {
                 },
                 false,
             );
-            text(
-                ui,
-                o + egui::vec2(0.0, 960.0),
-                "发起无人值守桌面连接",
-                14.0,
-                INK,
-                false,
-            );
-            ui.add_enabled_ui(self.backend.is_some() && !self.guest, |ui| {
-                design::toggle(
-                    ui,
-                    "outgoing_unattended",
-                    "发起无人值守桌面连接",
-                    at(o, w - 46.0, 958.0, 46.0, 24.0),
-                    &mut self.outgoing_unattended,
-                );
-            });
-            text(
-                ui,
-                o + egui::vec2(0.0, 992.0),
-                "登录后可开启。对方需预先授权本机。",
-                12.0,
-                MUTED,
-                false,
-            );
-            separator(ui, o, w, 1035.0);
-            self.reference_about(ui, o, w, 1063.0);
+            separator(ui, o, w, 950.0);
+            self.reference_about(ui, o, w, 978.0);
         } else {
             self.reference_about(ui, o, w, 183.0);
             if self.backend.is_some()
@@ -1597,13 +1572,13 @@ impl Desktop {
     fn settings_footer_y(&self) -> f32 {
         let panel_height = self.update_panel_height();
         if panel_height == 0.0 {
-            return if self.settings_about { 614.0 } else { 1217.0 };
+            return if self.settings_about { 614.0 } else { 1132.0 };
         }
-        let about_y = if self.settings_about { 183.0 } else { 1063.0 };
+        let about_y = if self.settings_about { 183.0 } else { 978.0 };
         (about_y + 150.0 + panel_height + 110.0).max(if self.settings_about {
             614.0
         } else {
-            1217.0
+            1132.0
         })
     }
 
@@ -2278,9 +2253,9 @@ impl Desktop {
             ui.colored_label(
                 INK,
                 if self.unattended {
-                    "后台接收远程桌面连接已开启"
+                    "本机无人值守已开启"
                 } else {
-                    "后台接收远程桌面连接已关闭"
+                    "本机无人值守已关闭"
                 },
             );
             if ui.link("打开后台与自启设置").clicked() {
@@ -2300,13 +2275,21 @@ impl Desktop {
             for (camera, label) in [(false, "远程桌面"), (true, "摄像头")] {
                 let enabled = online && !self.kind_busy(camera);
                 if action(ui, enabled, label, egui::vec2(88.0, 32.0)).clicked() && enabled {
-                    connect = Some(camera);
+                    connect = Some((camera, false));
                 }
             }
+            let available = online && !self.kind_busy(false);
+            if action(ui, available, "已授权桌面", egui::vec2(98.0, 32.0))
+                .on_hover_text("使用对方已授予本机的无人值守权限连接桌面")
+                .clicked()
+                && available
+            {
+                connect = Some((false, true));
+            }
         });
-        if let Some(camera) = connect {
+        if let Some((camera, preauthorized)) = connect {
             self.outgoing_camera = camera;
-            self.connection(backend.clone(), None, id.clone(), None);
+            self.connection(backend.clone(), None, id.clone(), None, preauthorized);
         }
         if !online {
             ui.colored_label(MUTED, "设备离线，上线后可连接。");
@@ -2427,6 +2410,7 @@ mod device_page_tests {
             "设备详情",
             "other-id",
             "远程桌面",
+            "已授权桌面",
             "摄像头",
             "设备离线，上线后可连接。",
             "授权此设备",
@@ -2443,10 +2427,12 @@ mod device_page_tests {
         let output = ctx.run(Default::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| desktop.reference_settings(ui));
         });
+        let rows = labels(&output);
+        assert_eq!(rows.iter().filter(|(s, _)| s == "本机无人值守").count(), 1);
         assert!(
-            labels(&output)
+            !rows
                 .iter()
-                .any(|(s, _)| s == "发起无人值守桌面连接")
+                .any(|(s, _)| s == "发起无人值守桌面连接" || s == "后台接收远程桌面连接")
         );
     }
 }
