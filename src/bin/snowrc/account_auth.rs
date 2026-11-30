@@ -28,6 +28,14 @@ pub(super) async fn post(
         .await
         .context("无法连接账号服务")?;
     let status = response.status();
+    if path == "/v1/auth/password/change" && !status.is_success() {
+        match status {
+            reqwest::StatusCode::UNAUTHORIZED => return Err(account_password::Expired.into()),
+            reqwest::StatusCode::TOO_MANY_REQUESTS => bail!("请求过于频繁，请稍后重试。"),
+            _ if status.is_server_error() => bail!("账号服务暂不可用，请稍后重试。"),
+            _ => {}
+        }
+    }
     let body: serde_json::Value = response
         .json()
         .await

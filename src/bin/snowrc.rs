@@ -123,6 +123,16 @@ impl Backend {
         let response = call.send().await.context("cannot reach Snow_RC server")?;
         let status = response.status();
         if !status.is_success() {
+            if matches!(request, Request::Login { .. }) {
+                use reqwest::StatusCode;
+                bail!(match status {
+                    StatusCode::UNAUTHORIZED => "邮箱或密码不正确，请重新输入。",
+                    StatusCode::TOO_MANY_REQUESTS => "登录请求过于频繁，请稍后再试。",
+                    StatusCode::BAD_REQUEST => "登录信息格式有误，请检查设备名称和密码长度。",
+                    StatusCode::FORBIDDEN => "服务器拒绝了登录请求，请联系管理员。",
+                    _ => "登录服务暂不可用，请稍后重试。",
+                });
+            }
             let payload = response.json::<Value>().await.unwrap_or_default();
             bail!(
                 "Snow_RC server: {status} {}",

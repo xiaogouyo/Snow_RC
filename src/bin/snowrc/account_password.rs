@@ -1,5 +1,14 @@
 use super::*;
 
+#[derive(Debug)]
+pub(super) struct Expired;
+impl std::fmt::Display for Expired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("改密凭据已失效，请重新登录。")
+    }
+}
+impl std::error::Error for Expired {}
+
 pub(super) struct Required {
     ticket: String,
     email: String,
@@ -32,6 +41,8 @@ pub(super) struct Form {
     confirm: String,
     expires: Instant,
     visible: bool,
+    attempted: bool,
+    failure: Option<String>,
 }
 impl Form {
     pub fn new(required: &Required) -> Self {
@@ -42,6 +53,35 @@ impl Form {
             confirm: String::new(),
             expires: Instant::now() + Duration::from_secs(600),
             visible: false,
+            attempted: false,
+            failure: None,
+        }
+    }
+
+    fn validation_error(&self) -> Option<(&'static str, String)> {
+        let length = self.new_password.trim().chars().count();
+        if self.new_password.len() > 128 {
+            Some((
+                "forced_new_password",
+                "新密码超过 128 字节，请缩短后重试。".into(),
+            ))
+        } else if length < 12 {
+            Some((
+                "forced_new_password",
+                format!(
+                    "新密码至少 12 个字符，当前 {length} 个，还差 {} 个。",
+                    12 - length
+                ),
+            ))
+        } else if self.confirm.is_empty() {
+            Some(("forced_confirm_password", "请再次输入新密码。".into()))
+        } else if self.new_password != self.confirm {
+            Some((
+                "forced_confirm_password",
+                "两次输入的密码不一致，请核对确认密码。".into(),
+            ))
+        } else {
+            None
         }
     }
 }
@@ -56,7 +96,16 @@ impl Desktop {
                     self.account_form = Some(AccountForm::Login);
                     self.message("密码已修改，请使用新密码重新登录。", false);
                 }
-                Err(error) => self.message(format!("修改失败：{error}"), true),
+                Err(error) if error.is::<Expired>() => {
+                    self.password_change = None;
+                    self.account_form = Some(AccountForm::Login);
+                    self.message(error.to_string(), true);
+                }
+                Err(error) => {
+                    if let Some(form) = &mut self.password_change {
+                        form.failure = Some(format!("修改失败：{error}"));
+                    }
+                }
             }
         }
         let Some(form) = &mut self.password_change else {
@@ -117,40 +166,36 @@ impl Desktop {
                                 ("forced_confirm_password", "确认新密码", &mut form.confirm),
                             ] {
                                 ui.label(label);
-                                ui.add_sized(
+                                let response = ui.add_sized(
                                     [ui.available_width(), 36.0],
                                     egui::TextEdit::singleline(value)
                                         .id(egui::Id::new(field))
                                         .password(!form.visible)
                                         .margin(egui::Margin::symmetric(9, 7)),
                                 );
+                                if response.changed() {
+                                    form.failure = None;
+                                }
+                                if field == "forced_confirm_password"
+                                    && response.lost_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                {
+                                    submit = true;
+                                }
                                 ui.add_space(4.0);
                             }
                             ui.checkbox(&mut form.visible, "显示密码");
                         });
-                        let (hint, color) = if form.new_password.len() > 128 {
-                            ("密码最多 128 字节", MUTED)
-                        } else if form.new_password.trim().chars().count() < 12 {
-                            ("新密码至少需要 12 个字符", MUTED)
-                        } else if form.confirm.is_empty() {
-                            ("请再次输入新密码", MUTED)
-                        } else if form.new_password != form.confirm {
-                            ("两次密码不一致", egui::Color32::from_rgb(196, 65, 65))
+                        let red = egui::Color32::from_rgb(196, 65, 65);
+                        if let Some(error) = &form.failure {
+                            ui.colored_label(red, error);
+                        } else if let Some((_, message)) = form.validation_error() {
+                            ui.colored_label(if form.attempted { red } else { MUTED }, message);
                         } else {
-                            ("两次密码一致", GOOD)
-                        };
-                        ui.colored_label(color, hint);
-                        if self.error
-                            && !self.status.is_empty()
-                            && self.status != "首次登录必须修改密码"
-                        {
-                            ui.colored_label(egui::Color32::from_rgb(196, 65, 65), &self.status);
+                            ui.colored_label(GOOD, "两次密码一致，可以确认修改。");
                         }
                     });
                 ui.add_space(10.0);
-                let valid = form.new_password.trim().chars().count() >= 12
-                    && form.new_password.len() <= 128
-                    && form.new_password == form.confirm;
                 ui.horizontal(|ui| {
                     cancel = ui
                         .add_enabled(
@@ -164,9 +209,9 @@ impl Desktop {
                         "确认修改并重新登录"
                     };
                     let size = egui::vec2(ui.available_width(), 38.0);
-                    submit = ui
+                    submit |= ui
                         .add_enabled(
-                            !busy && valid,
+                            !busy,
                             egui::Button::new(RichText::new(label).color(egui::Color32::WHITE))
                                 .fill(ACCENT)
                                 .corner_radius(8)
@@ -178,7 +223,14 @@ impl Desktop {
         if cancel {
             self.password_change = None;
             self.message("已取消登录。", false);
-        } else if submit {
+        } else if submit && !busy {
+            form.attempted = true;
+            if let Some((field, _)) = form.validation_error() {
+                ctx.memory_mut(|m| m.request_focus(egui::Id::new(field)));
+                ctx.request_repaint();
+                return;
+            }
+            form.failure = None;
             let ticket = form.ticket.clone();
             let password = form.new_password.clone();
             self.status.clear();
@@ -200,6 +252,126 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn confirm_validates_then_submits_the_entered_password() -> Result<()> {
+        use axum::{Json, Router, routing::post};
+        let runtime = tokio::runtime::Runtime::new()?;
+        let mut app = Desktop::new(runtime.handle().clone());
+        let listener = runtime.block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))?;
+        app.server = format!("http://{}", listener.local_addr()?);
+        let (tx, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let router = Router::new()
+            .route(
+                "/v1/auth/client",
+                post(|| async { reqwest::StatusCode::UNAUTHORIZED }),
+            )
+            .route(
+                "/v1/auth/password/change",
+                post(move |Json(body): Json<Value>| async move {
+                    tx.send(body).unwrap();
+                    Json(serde_json::json!({"changed": true}))
+                }),
+            );
+        runtime.spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let backend = client(&app.server, None, None)?;
+        let error = runtime
+            .block_on(backend.call::<Value>(Request::Login {
+                email: "owner@example.test".into(),
+                password: "wrong".into(),
+                name: "test".into(),
+            }))
+            .unwrap_err();
+        assert_eq!(error.to_string(), "邮箱或密码不正确，请重新输入。");
+        let ticket = "d".repeat(64);
+        let required = Required::from_reply(
+            &serde_json::json!({"ticket":ticket}),
+            "owner@example.test".into(),
+        )?;
+        let mut form = Form::new(&required);
+        form.new_password = "12345678".into();
+        form.confirm = form.new_password.clone();
+        app.password_change = Some(form);
+        let ctx = egui::Context::default();
+        configure_context(&ctx);
+        let frame = |app: &mut Desktop, events| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(620., 500.),
+                )),
+                events,
+                ..Default::default()
+            };
+            ctx.run(input, |ctx| app.password_change_modal(ctx))
+        };
+        let mut output = frame(&mut app, vec![]);
+        for _ in 0..3 {
+            output = frame(&mut app, vec![]);
+        }
+        let button = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.job.text == "确认修改并重新登录" => {
+                    Some(t.galley.rect.translate(t.pos.to_vec2()).center())
+                }
+                _ => None,
+            })
+            .expect("confirm action");
+        let click = |app: &mut Desktop| {
+            for pressed in [true, false] {
+                frame(
+                    app,
+                    vec![
+                        egui::Event::PointerMoved(button),
+                        egui::Event::PointerButton {
+                            pos: button,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+        };
+        click(&mut app);
+        let form = app.password_change.as_mut().unwrap();
+        assert!(form.attempted && app.password_update.is_none());
+        assert!(form.validation_error().unwrap().1.contains("还差 4 个"));
+        form.new_password = "1234567890密码".into();
+        click(&mut app);
+        assert!(app.password_update.is_none());
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(egui::Id::new("forced_confirm_password"))
+        );
+        let form = app.password_change.as_mut().unwrap();
+        form.confirm = form.new_password.clone();
+        click(&mut app);
+        let body = runtime
+            .block_on(async {
+                tokio::time::timeout(Duration::from_secs(5), received.recv()).await
+            })?
+            .unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({"ticket":ticket, "new_password":"1234567890密码"})
+        );
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !app.password_update.as_ref().unwrap().is_finished() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+        })?;
+        frame(&mut app, vec![]);
+        assert!(app.password_change.is_none());
+        assert!(app.account_form == Some(AccountForm::Login));
+        assert_eq!(app.email, "owner@example.test");
+        Ok(())
+    }
     #[test]
     fn password_dialog_keeps_actions_and_fields_in_view() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -326,7 +498,12 @@ mod tests {
         assert_eq!(form.new_password, "test-password-2026");
         assert_eq!(form.confirm, form.new_password);
         assert!(app.password_update.is_none());
-        assert!(app.status.contains("test unavailable"));
+        assert!(
+            form.failure
+                .as_deref()
+                .unwrap()
+                .contains("test unavailable")
+        );
         assert!(app.backend.is_none());
     }
     #[test]
