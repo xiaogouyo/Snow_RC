@@ -1398,6 +1398,65 @@ impl Drop for Desktop {
 }
 
 impl eframe::App for Desktop {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if raw.viewport_id != egui::ViewportId::ROOT {
+            return;
+        }
+        let focus = ctx.memory(|m| m.focused());
+        let account_field = self.account_form.is_some()
+            && ["account_email", "account_password", "account_verification"]
+                .iter()
+                .any(|name| focus == Some(egui::Id::new(("snowrc_account_input", *name))));
+        let change_field = self.password_change.is_some()
+            && ["forced_new_password", "forced_confirm_password"]
+                .iter()
+                .any(|name| focus == Some(egui::Id::new(*name)));
+        let key = egui::Id::new("snowrc_ime_composing_field");
+        if !account_field && !change_field || !raw.focused {
+            ctx.data_mut(|data| data.remove::<egui::Id>(key));
+            return;
+        }
+        use egui::{Event, ImeEvent};
+        let mut composing = ctx.data(|data| data.get_temp::<egui::Id>(key)) == focus;
+        let candidate_keys = composing
+            || raw.events.iter().any(|event| {
+                matches!(
+                    event,
+                    Event::Ime(ImeEvent::Enabled | ImeEvent::Preedit(_) | ImeEvent::Commit(_))
+                )
+            });
+        if !candidate_keys {
+            return;
+        }
+        let mut events = Vec::with_capacity(raw.events.len() + 1);
+        for event in raw.events.drain(..) {
+            match &event {
+                Event::Ime(ImeEvent::Enabled | ImeEvent::Preedit(_)) => composing = true,
+                Event::Ime(ImeEvent::Disabled) => composing = false,
+                Event::Ime(ImeEvent::Commit(_)) => {
+                    // Some Windows IMEs commit directly, or end composition just
+                    // before committing. Anchor egui's replacement at the current selection.
+                    events.push(Event::Ime(ImeEvent::Enabled));
+                    composing = false;
+                }
+                Event::Key {
+                    key: egui::Key::Enter | egui::Key::Escape,
+                    ..
+                } => continue,
+                _ => {}
+            }
+            events.push(event);
+        }
+        raw.events = events;
+        ctx.data_mut(|data| {
+            if let Some(focus) = focus.filter(|_| composing) {
+                data.insert_temp(key, focus);
+            } else {
+                data.remove::<egui::Id>(key);
+            }
+        });
+    }
+
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         if let Some(result) = Self::collect(&self.runtime, &mut self.startup_change) {
             let error = result.is_err();

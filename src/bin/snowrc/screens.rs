@@ -2208,6 +2208,73 @@ impl Desktop {
 mod paste_ui_tests {
     use super::*;
     #[test]
+    fn chinese_ime_commits_at_the_caret_and_enter_keeps_account_focus() {
+        use eframe::App;
+        use egui::{Event, ImeEvent};
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let mut app = Desktop::new(runtime.handle().clone());
+        for mode in [AccountForm::Login, AccountForm::Register] {
+            app.account_form = Some(mode);
+            for (field, suffix) in [("account_email", "@qq.com"), ("account_password", "密码")] {
+                app.email.clear();
+                app.password.clear();
+                let ctx = egui::Context::default();
+                configure_context(&ctx);
+                let id = egui::Id::new(("snowrc_account_input", field));
+                let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(980., 680.));
+                for _ in 0..3 {
+                    let _ = ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(rect),
+                            ..Default::default()
+                        },
+                        |ctx| app.reference_account(ctx),
+                    );
+                }
+                ctx.memory_mut(|m| m.request_focus(id));
+                let enter = Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                for events in [
+                    vec![Event::Text("123".into())],
+                    vec![Event::Ime(ImeEvent::Commit(suffix.into())), enter],
+                    vec![
+                        Event::Ime(ImeEvent::Enabled),
+                        Event::Ime(ImeEvent::Preedit("ce".into())),
+                    ],
+                    vec![
+                        Event::Ime(ImeEvent::Disabled),
+                        Event::Ime(ImeEvent::Commit("测".into())),
+                        Event::Ime(ImeEvent::Disabled),
+                    ],
+                ] {
+                    let mut raw = egui::RawInput {
+                        screen_rect: Some(rect),
+                        events,
+                        ..Default::default()
+                    };
+                    app.raw_input_hook(&ctx, &mut raw);
+                    let out = ctx.run(raw, |ctx| app.reference_account(ctx));
+                    assert!(
+                        out.platform_output.ime.is_some(),
+                        "lost IME focus for {field}"
+                    );
+                    assert!(app.auth.is_none(), "candidate selection submitted the form");
+                }
+                let value = if field == "account_email" {
+                    &app.email
+                } else {
+                    &app.password
+                };
+                assert_eq!(value, &format!("123{suffix}测"));
+            }
+        }
+    }
+    #[test]
     fn email_typing_keeps_qq_domain_across_modal_layout_changes() {
         let context = egui::Context::default();
         configure_context(&context);
