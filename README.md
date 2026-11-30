@@ -1,6 +1,6 @@
 # Snow_RC
 
-当前正式版 v0.0.30 支持在有人值守时选择关闭主窗口后的行为，并可记住选择。[v0.0.30 更新记录](docs/releases/v0.0.30.md)
+当前正式版 v0.0.31 更新了 Windows 托盘右键菜单，采用 SnowDown 风格的圆角卡片，并修复隐藏图标面板遮挡菜单的问题。[v0.0.31 更新记录](docs/releases/v0.0.31.md)
 
 Rust 远控项目的第一阶段：**自建账号与信令、WebRTC P2P 优先、TURN 中继兜底**。无需安装 Tailscale。同一个 `snowrc` 客户端可发起或接收连接，`snowrc-server` 是部署在服务器上的独立程序。
 

@@ -1,4 +1,6 @@
 //! Interactive notification icon. The service never owns a shell window.
+#[path = "tray_popup.rs"]
+mod popup;
 use super::service_status::State;
 use anyhow::{Context, Result, bail};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -27,11 +29,12 @@ const ITEMS: [(Action, &str, &str); 5] = [
     (Action::Settings, "设置", "\u{e713}"),
     (Action::Logs, "日志", "\u{e8a5}"),
     (Action::Lock, "锁定", "\u{e72e}"),
-    (Action::Exit, "退出", "\u{e8bb}"),
+    (Action::Exit, "退出", "\u{f3b1}"),
 ];
 const HEADER: u32 = 100;
 const FOOTER: u32 = 106;
 const NOTIFY: u32 = WM_APP + 1;
+const SHUTDOWN: u32 = WM_APP + 2;
 fn entry(id: u32) -> Option<&'static (Action, &'static str, &'static str)> {
     ITEMS.get(id.checked_sub(HEADER + 1)? as usize)
 }
@@ -85,16 +88,19 @@ impl Tray {
         let (ready, receive) = mpsc::sync_channel(1);
         let shared_status = status.clone();
         let registered = available.clone();
-        // A native menu runs a nested message loop. Keep recording, consent prompts
-        // and the renderer on their own thread while the user browses the menu.
+        // Keep tray interactions responsive even while the main window is hidden.
         let worker = std::thread::Builder::new()
             .name("snowrc-tray".into())
             .spawn(move || unsafe {
+                SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+                if !popup::register_class() {
+                    return;
+                }
                 let hwnd = CreateWindowExW(
-                    WS_EX_TOOLWINDOW,
-                    w!("STATIC"),
+                    WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+                    popup::CLASS,
                     w!("SnowRC 通知区域"),
-                    WS_POPUP,
+                    WS_POPUP | WS_CLIPCHILDREN,
                     0,
                     0,
                     0,
@@ -116,17 +122,19 @@ impl Tray {
                     registered,
                     taskbar: RegisterWindowMessageW(w!("TaskbarCreated")),
                     dpi: Cell::new(96),
+                    hover: Cell::new(None),
                 };
                 if !icon.is_null()
                     && SetWindowSubclass(hwnd, Some(callback), 1, (&owner as *const Owner) as usize)
                         != 0
                 {
+                    let buttons_ready = owner.create_buttons(hwnd);
                     if owner.taskbar != 0 {
                         ChangeWindowMessageFilterEx(hwnd, owner.taskbar, MSGFLT_ALLOW, null_mut());
                     }
                     owner.register(hwnd);
                     SetTimer(hwnd, 1, 1000, None);
-                    if ready.send(hwnd as usize).is_ok() {
+                    if buttons_ready && ready.send(hwnd as usize).is_ok() {
                         let mut msg = MSG::default();
                         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
                             TranslateMessage(&msg);
@@ -196,8 +204,7 @@ impl Tray {
 impl Drop for Tray {
     fn drop(&mut self) {
         unsafe {
-            PostMessageW(self.owner as HWND, WM_CANCELMODE, 0, 0);
-            PostMessageW(self.owner as HWND, WM_CLOSE, 0, 0);
+            PostMessageW(self.owner as HWND, SHUTDOWN, 0, 0);
         }
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
@@ -213,6 +220,7 @@ struct Owner {
     registered: Arc<AtomicBool>,
     taskbar: u32,
     dpi: Cell<u32>,
+    hover: Cell<Option<u32>>,
 }
 
 impl Owner {
@@ -253,72 +261,6 @@ impl Owner {
     fn px(&self, logical: i32) -> i32 {
         (logical * self.dpi.get() as i32 + 48) / 96
     }
-    fn menu(&self, hwnd: HWND, pos: POINT) {
-        unsafe {
-            let menu = CreatePopupMenu();
-            if menu.is_null() {
-                return;
-            }
-            let mut dpi = 96;
-            let mut other = 96;
-            GetDpiForMonitor(
-                MonitorFromPoint(pos, MONITOR_DEFAULTTONEAREST),
-                MDT_EFFECTIVE_DPI,
-                &mut dpi,
-                &mut other,
-            );
-            self.dpi.set(dpi.max(96));
-            let info = MENUINFO {
-                cbSize: size_of::<MENUINFO>() as u32,
-                fMask: MIM_BACKGROUND | MIM_STYLE,
-                dwStyle: MNS_NOCHECK,
-                hbrBack: GetStockObject(WHITE_BRUSH),
-                ..Default::default()
-            };
-            SetMenuInfo(menu, &info);
-            for id in HEADER..=FOOTER {
-                let label = entry(id).map_or(
-                    if id == HEADER {
-                        "SnowRC"
-                    } else {
-                        "服务状态"
-                    },
-                    |e| e.1,
-                );
-                let mut wide: Vec<_> = label.encode_utf16().chain(Some(0)).collect();
-                let item = MENUITEMINFOW {
-                    cbSize: size_of::<MENUITEMINFOW>() as u32,
-                    fMask: MIIM_FTYPE | MIIM_STRING | MIIM_ID | MIIM_STATE,
-                    fType: MFT_OWNERDRAW,
-                    fState: if entry(id).is_some() {
-                        MFS_ENABLED
-                    } else {
-                        MFS_DISABLED
-                    },
-                    wID: id,
-                    dwTypeData: wide.as_mut_ptr(),
-                    ..Default::default()
-                };
-                InsertMenuItemW(menu, id - HEADER, 1, &item);
-            }
-            SetForegroundWindow(hwnd);
-            let id = TrackPopupMenuEx(
-                menu,
-                TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_RIGHTALIGN | TPM_BOTTOMALIGN | TPM_WORKAREA,
-                pos.x,
-                pos.y,
-                hwnd,
-                null(),
-            ) as u32;
-            DestroyMenu(menu);
-            PostMessageW(hwnd, WM_NULL, 0, 0);
-            if let Some(&(action, _, _)) = entry(id) {
-                self.dispatch(action);
-            } else {
-                Shell_NotifyIconW(NIM_SETFOCUS, &self.data(hwnd));
-            }
-        }
-    }
 }
 
 // The owner lives on this message loop's stack until the subclass is removed.
@@ -341,7 +283,23 @@ unsafe extern "system" fn callback(
                             x: wp as i16 as i32,
                             y: (wp >> 16) as i16 as i32,
                         };
-                        if event == WM_RBUTTONUP || (point.x == -1 && point.y == -1) {
+                        if point.x == -1 && point.y == -1 {
+                            let id = NOTIFYICONIDENTIFIER {
+                                cbSize: size_of::<NOTIFYICONIDENTIFIER>() as u32,
+                                hWnd: hwnd,
+                                uID: 1,
+                                ..Default::default()
+                            };
+                            let mut r = RECT::default();
+                            if Shell_NotifyIconGetRect(&id, &mut r) >= 0 {
+                                point = POINT {
+                                    x: (r.left + r.right) / 2,
+                                    y: (r.top + r.bottom) / 2,
+                                };
+                            } else {
+                                GetCursorPos(&mut point);
+                            }
+                        } else if event == WM_RBUTTONUP {
                             GetCursorPos(&mut point);
                         }
                         owner.menu(hwnd, point);
@@ -351,24 +309,33 @@ unsafe extern "system" fn callback(
                     _ => {}
                 }
             }
-            WM_MEASUREITEM if lp != 0 => {
-                let item = &mut *(lp as *mut MEASUREITEMSTRUCT);
-                if item.CtlType == ODT_MENU {
-                    item.itemWidth = owner.px(256) as u32;
-                    item.itemHeight = owner.px(match item.itemID {
-                        HEADER => 66,
-                        FOOTER => 35,
-                        _ => 38,
-                    }) as u32;
-                    return 1;
+            WM_COMMAND if (wp >> 16) == BN_CLICKED as usize && lp != 0 => {
+                if let Some(&(action, _, _)) = entry(wp as u16 as u32)
+                    && GetParent(lp as HWND) == hwnd
+                    && IsWindowVisible(hwnd) != 0
+                {
+                    ShowWindow(hwnd, SW_HIDE);
+                    owner.dispatch(action);
                 }
             }
             WM_DRAWITEM if lp != 0 => {
                 let item = &*(lp as *const DRAWITEMSTRUCT);
-                if item.CtlType == ODT_MENU {
-                    owner.draw(item);
+                if item.CtlType == ODT_BUTTON {
+                    let active = owner
+                        .hover
+                        .get()
+                        .map_or(item.itemState & ODS_FOCUS != 0, |id| id == item.CtlID);
+                    owner.draw_part(item.hDC, item.rcItem, item.CtlID, active);
                     return 1;
                 }
+            }
+            WM_PAINT => owner.paint(hwnd),
+            WM_ERASEBKGND => return 1,
+            WM_ACTIVATE if wp as u16 == WA_INACTIVE as u16 => {
+                ShowWindow(hwnd, SW_HIDE);
+            }
+            WM_CLOSE | WM_CANCELMODE => {
+                ShowWindow(hwnd, SW_HIDE);
             }
             n if n != 0 && n == owner.taskbar => {
                 owner.register(hwnd);
@@ -377,6 +344,9 @@ unsafe extern "system" fn callback(
                 if !owner.registered.load(Ordering::Acquire) {
                     owner.register(hwnd);
                 }
+                if IsWindowVisible(hwnd) != 0 {
+                    InvalidateRect(hwnd, &owner.footer_rect(hwnd), 0);
+                }
                 if IsWindowVisible(owner.root) == 0 {
                     if !owner.registered.load(Ordering::Acquire) {
                         ShowWindowAsync(owner.root, SW_SHOW);
@@ -384,180 +354,13 @@ unsafe extern "system" fn callback(
                     PostMessageW(owner.root, WM_PAINT, 0, 0);
                 }
             }
-            WM_CLOSE => {
-                EndMenu();
+            SHUTDOWN => {
                 PostQuitMessage(0);
             }
             _ => return DefSubclassProc(hwnd, msg, wp, lp),
         }
     }
     0
-}
-
-impl Owner {
-    fn draw(&self, item: &DRAWITEMSTRUCT) {
-        let dc = item.hDC;
-        let r = item.rcItem;
-        let px = |v| self.px(v);
-        let rect = |x, y, right, bottom| RECT {
-            left: r.left + px(x),
-            top: r.top + px(y),
-            right: r.right - px(right),
-            bottom: r.bottom - px(bottom),
-        };
-        let ink = 0x003e281c;
-        let muted = 0x00a58f82;
-        let accent = 0x00ff7023;
-        unsafe {
-            let saved = SaveDC(dc);
-            FillRect(dc, &r, GetStockObject(WHITE_BRUSH));
-            SetBkMode(dc, TRANSPARENT as i32);
-            SelectObject(dc, GetStockObject(DC_BRUSH));
-            SelectObject(dc, GetStockObject(NULL_PEN));
-            let label =
-                |value: &str, bounds: RECT, font: *const u16, size, weight, color, align| {
-                    let hfont = CreateFontW(
-                        -px(size),
-                        0,
-                        0,
-                        0,
-                        weight,
-                        0,
-                        0,
-                        0,
-                        DEFAULT_CHARSET as u32,
-                        0,
-                        0,
-                        CLEARTYPE_QUALITY as u32,
-                        0,
-                        font,
-                    );
-                    let old = SelectObject(dc, hfont);
-                    SetTextColor(dc, color);
-                    let wide: Vec<_> = value.encode_utf16().collect();
-                    let mut bounds = bounds;
-                    DrawTextW(
-                        dc,
-                        wide.as_ptr(),
-                        wide.len() as i32,
-                        &mut bounds,
-                        align | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                    );
-                    SelectObject(dc, old);
-                    DeleteObject(hfont);
-                };
-            let font = w!("Microsoft YaHei UI");
-            match item.itemID {
-                HEADER => {
-                    DrawIconEx(
-                        dc,
-                        r.left + px(14),
-                        r.top + px(15),
-                        self.icon,
-                        px(34),
-                        px(34),
-                        0,
-                        null_mut(),
-                        DI_NORMAL,
-                    );
-                    label(
-                        "SnowRC",
-                        rect(58, 8, 8, 24),
-                        w!("Segoe UI"),
-                        16,
-                        700,
-                        ink,
-                        DT_LEFT,
-                    );
-                    label(
-                        "远程协助",
-                        rect(58, 32, 8, 8),
-                        font,
-                        11,
-                        400,
-                        muted,
-                        DT_LEFT,
-                    );
-                    label(
-                        concat!("v", env!("CARGO_PKG_VERSION")),
-                        rect(0, 8, 14, 24),
-                        w!("Segoe UI"),
-                        11,
-                        400,
-                        muted,
-                        DT_RIGHT,
-                    );
-                }
-                FOOTER => {
-                    let status = *self.status.lock().unwrap_or_else(|e| e.into_inner());
-                    SetDCBrushColor(dc, 0x00f1e6e0);
-                    FillRect(
-                        dc,
-                        &RECT {
-                            left: r.left + px(12),
-                            right: r.right - px(12),
-                            top: r.top + px(2),
-                            bottom: r.top + px(3),
-                        },
-                        GetStockObject(DC_BRUSH),
-                    );
-                    SetDCBrushColor(
-                        dc,
-                        match status.service {
-                            State::Connected | State::Reachable => 0x0084ad65,
-                            State::Failed => 0x006d73d4,
-                            State::Checking => muted,
-                        },
-                    );
-                    Ellipse(
-                        dc,
-                        r.left + px(16),
-                        r.top + px(17),
-                        r.left + px(22),
-                        r.top + px(23),
-                    );
-                    label(
-                        &status.footer(),
-                        rect(29, 4, 10, 0),
-                        font,
-                        11,
-                        400,
-                        muted,
-                        DT_LEFT,
-                    );
-                }
-                id => {
-                    if let Some(&(_, title, glyph)) = entry(id) {
-                        let active = item.itemState & ODS_SELECTED != 0;
-                        if active {
-                            SetDCBrushColor(dc, 0x00fff2ea);
-                            let row = rect(8, 1, 8, 1);
-                            RoundRect(dc, row.left, row.top, row.right, row.bottom, px(12), px(12));
-                        }
-                        label(
-                            glyph,
-                            rect(19, 0, 0, 0),
-                            w!("Segoe MDL2 Assets"),
-                            15,
-                            400,
-                            if active { accent } else { muted },
-                            DT_LEFT,
-                        );
-                        label(
-                            title,
-                            rect(47, 0, 12, 0),
-                            font,
-                            14,
-                            400,
-                            if active { accent } else { ink },
-                            DT_LEFT,
-                        );
-                    }
-                }
-            }
-            RestoreDC(dc, saved);
-        }
-    }
 }
 
 #[cfg(test)]
@@ -674,69 +477,47 @@ mod tests {
             }
             assert!(!desktop.tray.as_ref().unwrap().hidden());
         }
-        // Exercise the real right-click menu. Address only the test owner's
-        // queue; no system-wide mouse or keyboard injection is involved.
-        let thread = unsafe { GetWindowThreadProcessId(hwnd, null_mut()) };
-        unsafe {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_END, VK_ESCAPE, VK_RETURN};
+        let open = || unsafe {
             PostMessageW(
                 hwnd,
                 NOTIFY,
                 (350 << 16) | 310,
                 (1 << 16) | WM_CONTEXTMENU as isize,
             );
-        }
-        let mut gui = GUITHREADINFO {
-            cbSize: size_of::<GUITHREADINFO>() as u32,
-            ..Default::default()
+            let until = Instant::now() + Duration::from_secs(3);
+            while IsWindowVisible(hwnd) == 0 && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_ne!(IsWindowVisible(hwnd), 0);
         };
-        let until = Instant::now() + Duration::from_secs(3);
-        while Instant::now() < until {
-            unsafe {
-                GetGUIThreadInfo(thread, &mut gui);
-            }
-            if gui.hwndMenuOwner == hwnd {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert_eq!(gui.hwndMenuOwner, hwnd);
-        let mut popup = null_mut();
-        let until = Instant::now() + Duration::from_secs(3);
-        while Instant::now() < until {
-            popup = unsafe { FindWindowExW(null_mut(), popup, w!("#32768"), null()) };
-            if !popup.is_null() && unsafe { GetWindowThreadProcessId(popup, null_mut()) } == thread
-            {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(!popup.is_null());
-        let mut menu = 0;
-        assert_ne!(
-            unsafe {
-                SendMessageTimeoutW(popup, MN_GETHMENU, 0, 0, SMTO_ABORTIFHUNG, 500, &mut menu)
-            },
-            0
-        );
-        let menu = menu as HMENU;
-        assert_eq!(unsafe { GetMenuItemCount(menu) }, 7);
-        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_RETURN};
-        let selected = || {
-            (HEADER..=FOOTER)
-                .find(|id| unsafe { GetMenuState(menu, *id, MF_BYCOMMAND) } & MF_HILITE != 0)
-        };
-        for _ in 0..8 {
-            if selected() == Some(FOOTER - 1) {
-                break;
-            }
-            unsafe {
-                PostMessageW(popup, WM_KEYDOWN, VK_DOWN as usize, 1);
-            }
-            std::thread::sleep(Duration::from_millis(70));
-        }
-        assert_eq!(selected(), Some(FOOTER - 1));
+        open();
+        let first = unsafe { GetDlgItem(hwnd, HEADER as i32 + 1) };
+        let last = unsafe { GetDlgItem(hwnd, FOOTER as i32 - 1) };
+        assert!(!first.is_null() && !last.is_null());
         unsafe {
-            PostMessageW(popup, WM_KEYDOWN, VK_RETURN as usize, 1);
+            assert_ne!(GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST, 0);
+            let region = CreateRectRgn(0, 0, 0, 0);
+            let kind = GetWindowRgn(hwnd, region);
+            let square_corner = PtInRegion(region, 0, 0);
+            let inside = PtInRegion(region, 30, 30);
+            DeleteObject(region);
+            assert_eq!(kind, COMPLEXREGION);
+            assert_eq!(square_corner, 0);
+            assert_ne!(inside, 0);
+            SendMessageW(first, WM_KEYDOWN, VK_ESCAPE as usize, 0);
+            assert_eq!(IsWindowVisible(hwnd), 0);
+        }
+        open();
+        unsafe {
+            SendMessageW(first, WM_KEYDOWN, VK_END as usize, 0);
+            let mut gui = GUITHREADINFO {
+                cbSize: size_of::<GUITHREADINFO>() as u32,
+                ..Default::default()
+            };
+            GetGUIThreadInfo(GetWindowThreadProcessId(hwnd, null_mut()), &mut gui);
+            assert_eq!(gui.hwndFocus, last);
+            PostMessageW(last, WM_KEYDOWN, VK_RETURN as usize, 0);
         }
         let until = Instant::now() + Duration::from_secs(3);
         let issued = loop {
