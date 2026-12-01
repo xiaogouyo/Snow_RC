@@ -331,6 +331,7 @@ async fn serve(
     session: String,
     mut stop: watch::Receiver<bool>,
 ) -> Result<()> {
+    crate::diagnostics::event("INFO", "unattended", Some(&session), "session_start", "");
     let mut peer = None;
     let result = tokio::select! {
         _ = stop.wait_for(|v| *v) => Ok(()),
@@ -345,6 +346,10 @@ async fn serve(
             remote::share(&backend,&session,peer.as_ref().unwrap(),Access::Control,Arc::new(crate::network::Scheduler::default())).await
         } => result,
     };
+    if let Err(error) = &result {
+        crate::diagnostics::error("unattended", Some(&session), error);
+    }
+    crate::diagnostics::event("INFO", "unattended", Some(&session), "session_end", "");
     if let Some(peer) = peer {
         let _ = peer.close().await;
     }
@@ -386,6 +391,7 @@ async fn run_host(folder: &Path, config: Config, system: bool) -> Result<()> {
     let mut poll: Option<Inbox<Vec<Session>>> = None;
     let mut next = Instant::now();
     let mut message = "正在连接协调服务器".to_owned();
+    let mut last_poll_error = None;
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     while if system {
         windows_service::system_host::configured(folder, &generation)
@@ -404,8 +410,17 @@ async fn run_host(folder: &Path, config: Config, system: bool) -> Result<()> {
         }
         if poll.as_ref().is_some_and(|t| t.is_finished()) {
             let connected;
-            match poll.take().unwrap().await {
-                Ok(Ok(pending)) => {
+            match poll
+                .take()
+                .unwrap()
+                .await
+                .context("后台轮询任务退出")
+                .and_then(|v| v)
+            {
+                Ok(pending) => {
+                    if last_poll_error.take().is_some() {
+                        crate::diagnostics::event("INFO", "unattended_poll", None, "recovered", "");
+                    }
                     connected = true;
                     if sharing.is_none() {
                         message = "等待已授权设备连接".into();
@@ -419,7 +434,12 @@ async fn run_host(folder: &Path, config: Config, system: bool) -> Result<()> {
                         }
                     }
                 }
-                _ => {
+                Err(error) => {
+                    let detail = format!("{error:#}");
+                    if last_poll_error.as_ref() != Some(&detail) {
+                        crate::diagnostics::error("unattended_poll", None, &error);
+                        last_poll_error = Some(detail);
+                    }
                     connected = false;
                     message = "协调服务暂不可用，正在重试".into();
                 }

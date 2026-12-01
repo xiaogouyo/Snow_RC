@@ -763,6 +763,9 @@ unsafe extern "system" fn service_main(argc: u32, argv: *mut *mut u16) {
     if result.is_err() {
         STOP.store(true, Ordering::SeqCst);
     }
+    if let Err(error) = &result {
+        crate::diagnostics::error("windows_service", None, error);
+    }
     let exit_code = result.as_ref().err().map_or(0, |err| {
         err.downcast_ref::<std::io::Error>()
             .and_then(|e| e.raw_os_error())

@@ -33,6 +33,10 @@ const POLL: Duration = Duration::from_millis(500);
 const PROBE: &str = "snowrc-latency-v1";
 
 #[cfg(all(windows, feature = "desktop"))]
+#[path = "snowrc/diagnostics.rs"]
+mod diagnostics;
+
+#[cfg(all(windows, feature = "desktop"))]
 #[path = "snowrc/desktop.rs"]
 mod desktop;
 
@@ -251,6 +255,14 @@ impl Backend {
                     "session={id} path={}",
                     if relayed { "relay" } else { "direct" }
                 )?;
+                #[cfg(all(windows, feature = "desktop"))]
+                diagnostics::event(
+                    "INFO",
+                    "transport",
+                    Some(id),
+                    "ice_path",
+                    if relayed { "relay" } else { "direct" },
+                );
                 *previous = Some(relayed);
             }
         }
@@ -497,6 +509,17 @@ async fn host(backend: &Backend, unattended: bool) -> Result<()> {
 }
 
 fn main() -> Result<()> {
+    #[cfg(all(windows, feature = "desktop"))]
+    diagnostics::initialize();
+    let result = run();
+    #[cfg(all(windows, feature = "desktop"))]
+    if let Err(error) = &result {
+        diagnostics::error("startup", None, error);
+    }
+    result
+}
+
+fn run() -> Result<()> {
     #[cfg(all(windows, feature = "desktop"))]
     if desktop::windows_service::entry()? {
         return Ok(());

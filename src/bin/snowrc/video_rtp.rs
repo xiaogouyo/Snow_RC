@@ -45,6 +45,9 @@ unsafe extern "C" {
     fn snow_surface_download(p: *mut c_void, rgba: i32, data: *mut u8, size: u32) -> i32;
     fn snow_surface_gl(p: *mut c_void, texture: u32) -> i32;
     fn snow_codec_error_line() -> i32;
+    fn snow_codec_error_hresult() -> i32;
+    fn snow_codec_error_operation() -> *const std::ffi::c_char;
+    fn snow_codec_encoder_adapter() -> *const std::ffi::c_char;
     fn snow_decoder_new() -> *mut c_void;
     fn snow_decoder_read(
         p: *mut c_void,
@@ -60,6 +63,25 @@ unsafe extern "C" {
     fn snow_decoder_close(p: *mut c_void);
 }
 const MAX_UNIT: usize = 12 * 1024 * 1024;
+fn native_error() -> String {
+    // All getters return the calling thread's last native codec operation.
+    unsafe {
+        let operation = snow_codec_error_operation();
+        let operation = if operation.is_null() {
+            String::new()
+        } else {
+            std::ffi::CStr::from_ptr(operation)
+                .to_string_lossy()
+                .into_owned()
+        };
+        let adapter = std::ffi::CStr::from_ptr(snow_codec_encoder_adapter()).to_string_lossy();
+        format!(
+            "HRESULT=0x{:08X}, video_mf.cpp:{}, operation={operation}, encoder_adapter={adapter}",
+            snow_codec_error_hresult() as u32,
+            snow_codec_error_line()
+        )
+    }
+}
 pub(crate) struct Encoder {
     ptr: NonNull<c_void>,
     pub source: [u32; 2],
@@ -80,7 +102,18 @@ impl Encoder {
         let ptr = NonNull::new(unsafe {
             snow_encoder_new(size[0], size[1], fps, bps, &mut sw, &mut sh, camera.into())
         })
-        .context("当前显卡不支持此 H.264 硬编码模式")?;
+        .with_context(|| format!("H.264 硬编码初始化失败：{}; requested={}x{}, fps={fps}, bitrate={bps}, camera={camera}",
+            native_error(), size[0], size[1]))?;
+        crate::diagnostics::event(
+            "INFO",
+            "encoder",
+            None,
+            "initialized",
+            &format!(
+                "source={sw}x{sh} output={}x{} fps={fps} bitrate={bps} camera={camera}",
+                size[0], size[1]
+            ),
+        );
         Ok(Self {
             ptr,
             source: [sw, sh],
@@ -117,9 +150,12 @@ impl Encoder {
                 rgb.map_or(std::ptr::null(), <[u8]>::as_ptr),
             )
         };
-        ensure!(hr >= 0, "硬编码不可用 ({hr:#x}, MF {})", unsafe {
-            snow_codec_error_line()
-        });
+        ensure!(
+            hr >= 0,
+            "H.264 硬编码不可用 (HRESULT=0x{:08X}; {})",
+            hr as u32,
+            native_error()
+        );
         if hr != 0 {
             return Ok(None);
         }
@@ -176,7 +212,17 @@ impl Surface {
 struct Decoder(NonNull<c_void>);
 impl Decoder {
     fn new() -> Option<Self> {
-        NonNull::new(unsafe { snow_decoder_new() }).map(Self)
+        let decoder = NonNull::new(unsafe { snow_decoder_new() }).map(Self);
+        if decoder.is_none() {
+            crate::diagnostics::event(
+                "ERROR",
+                "decoder",
+                None,
+                "initialization_failed",
+                &native_error(),
+            );
+        }
+        decoder
     }
     fn picture(
         &mut self,
@@ -203,9 +249,12 @@ impl Decoder {
                 &mut surface,
             )
         };
-        ensure!(hr >= 0, "H.264 解码失败 ({hr:#x}, MF {})", unsafe {
-            snow_codec_error_line()
-        });
+        ensure!(
+            hr >= 0,
+            "H.264 解码失败 (HRESULT=0x{:08X}; {})",
+            hr as u32,
+            native_error()
+        );
         if hr != 0 {
             return Ok(None);
         }
@@ -678,8 +727,18 @@ pub(super) async fn receive(
     camera: bool,
     clock: Arc<std::sync::Mutex<Instant>>,
 ) {
-    let Some(track) = tracks.recv().await else {
-        return;
+    let track = match timeout(Duration::from_secs(8), tracks.recv()).await {
+        Ok(Some(track)) => track,
+        _ => {
+            let stage = status.borrow().stage;
+            if stage != ConnectionStage::Failed {
+                status.send_replace(ConnectionStatus::failure(
+                    &anyhow!("H.264 首帧超时：未收到视频轨数据"),
+                    stage,
+                ));
+            }
+            return;
+        }
     };
     let (tx, mut rx) = mpsc::channel::<(Vec<u8>, u64, bool)>(2);
     let counts = stats.clone();
@@ -694,7 +753,15 @@ pub(super) async fn receive(
                 if !flags.enabled.load(Ordering::Acquire) {
                     break;
                 }
-                stats.h264.store(true, Ordering::Release);
+                if !stats.h264.swap(true, Ordering::AcqRel) {
+                    crate::diagnostics::event(
+                        "INFO",
+                        "decoder",
+                        None,
+                        "first_decoded_frame",
+                        if camera { "camera" } else { "desktop" },
+                    );
+                }
                 frames.send_replace(Some(picture));
                 *clock.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
                 status.send_if_modified(|s| {
@@ -750,12 +817,20 @@ pub(super) async fn receive(
         }
         Ok::<(), anyhow::Error>(())
     };
-    tokio::select! {_=worker=>{},_=packets=>{}}
+    let result = tokio::select! {
+        result=worker => result.context("H.264 解码线程退出").and_then(|v| v),
+        result=packets => result,
+    };
+    if let Err(error) = &result {
+        crate::diagnostics::error("video_receive", None, error);
+    }
     info.enabled.store(false, Ordering::Release);
     let stage = failed_status.borrow().stage;
     if stage != ConnectionStage::Failed {
         failed_status.send_replace(ConnectionStatus::failure(
-            &anyhow!("H.264 视频解码、呈现或数据接收中断，请检查显卡驱动和网络"),
+            &result.err().unwrap_or_else(|| {
+                anyhow!("H.264 视频解码、呈现或数据接收中断，请检查显卡驱动和网络")
+            }),
             stage,
         ));
     }

@@ -22,13 +22,21 @@
 
 using Microsoft::WRL::ComPtr;
 static thread_local int error_line;
+static thread_local HRESULT error_hresult = S_OK;
+static thread_local const char *error_operation = "";
+static thread_local char encoder_adapter[512] = "not selected";
 extern "C" int snow_codec_error_line() { return error_line; }
+extern "C" int snow_codec_error_hresult() { return static_cast<int>(error_hresult); }
+extern "C" const char *snow_codec_error_operation() { return error_operation; }
+extern "C" const char *snow_codec_encoder_adapter() { return encoder_adapter; }
+static void reset_error() { error_line = 0; error_hresult = S_OK; error_operation = ""; }
 #define CHECK(call)                                                                                          \
     do {                                                                                                     \
         HRESULT hr_ = (call);                                                                                \
         if (FAILED(hr_)) {                                                                                   \
-            if (!error_line)                                                                                 \
-                error_line = __LINE__;                                                                       \
+            if (!error_line) {                                                                               \
+                error_line = __LINE__; error_hresult = hr_; error_operation = #call;                           \
+            }                                                                                                \
             return hr_;                                                                                      \
         }                                                                                                    \
     } while (0)
@@ -186,6 +194,10 @@ struct Encoder {
         }
         if (!source_w || !source_h)
             return E_FAIL;
+        DXGI_ADAPTER_DESC1 adapter_description{};
+        if (SUCCEEDED(adapter->GetDesc1(&adapter_description)))
+            WideCharToMultiByte(CP_UTF8, 0, adapter_description.Description, -1,
+                                encoder_adapter, sizeof(encoder_adapter), nullptr, nullptr);
         double scale = std::min({1.0, double(max_w) / source_w, double(max_h) / source_h});
         w = UINT(source_w * scale + 0.000001) & ~1u;
         h = UINT(source_h * scale + 0.000001) & ~1u;
@@ -228,6 +240,7 @@ struct Encoder {
         HRESULT result = MF_E_TOPO_CODEC_NOT_FOUND;
         for (UINT i = 0; i < count; ++i) {
             if (FAILED(result)) {
+                reset_error();
                 codec = Codec{};
                 result = devices[i]->ActivateObject(IID_PPV_ARGS(&codec.transform));
                 if (SUCCEEDED(result))
@@ -461,18 +474,29 @@ struct Encoder {
 
 extern "C" void *snow_encoder_new(unsigned w, unsigned h, unsigned fps, unsigned bps, unsigned *native_w,
                                   unsigned *native_h, int camera) {
+    reset_error();
+    strcpy_s(encoder_adapter, "not selected");
+    try {
     auto p = std::unique_ptr<Encoder>(new (std::nothrow) Encoder);
-    if (!p || FAILED(p->init(w, h, fps, bps, camera != 0)))
+    HRESULT hr = p ? p->init(w, h, fps, bps, camera != 0) : E_OUTOFMEMORY;
+    if (FAILED(hr)) {
+        error_hresult = hr;
+        if (!error_line) { error_line = __LINE__; error_operation = "Encoder::init"; }
         return nullptr;
+    }
     *native_w = p->source_w;
     *native_h = p->source_h;
     return p.release();
+    } catch (const std::bad_alloc &) {
+        error_hresult = E_OUTOFMEMORY; error_line = __LINE__; error_operation = "Encoder::init allocation";
+        return nullptr;
+    }
 }
 extern "C" int snow_encoder_tick(void *handle, long long time, int idr, unsigned bitrate, long long *pts,
                                  const BYTE **data, unsigned *length, const BYTE *rgb) {
     auto &p = *static_cast<Encoder *>(handle);
     try {
-        error_line = 0;
+        reset_error();
         auto hr = p.tick(time, idr != 0, bitrate, pts, rgb);
         if (hr == S_OK) {
             *data = p.bytes.data();
@@ -810,9 +834,13 @@ struct Decoder {
 } // namespace
 extern "C" void *snow_decoder_new() {
     for (bool hardware : {true, false}) {
+        reset_error();
         auto p = std::unique_ptr<Decoder>(new (std::nothrow) Decoder);
-        if (p && SUCCEEDED(p->init(hardware)))
+        HRESULT hr = p ? p->init(hardware) : E_OUTOFMEMORY;
+        if (SUCCEEDED(hr))
             return p.release();
+        error_hresult = hr;
+        if (!error_line) { error_line = __LINE__; error_operation = "Decoder::init"; }
     }
     return nullptr;
 }
@@ -820,7 +848,7 @@ extern "C" int snow_decoder_read(void *handle, const BYTE *data, unsigned length
                                  unsigned *h, const BYTE **nv12, long long *output_pts, void **surface) {
     auto &dec = *static_cast<Decoder *>(handle);
     try {
-        error_line = 0;
+        reset_error();
         HRESULT hr = dec.decode(data, length, pts);
         if (hr == S_OK) {
             *w = dec.width;

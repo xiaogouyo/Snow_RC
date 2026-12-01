@@ -403,6 +403,13 @@ impl Viewer {
         let status = match result {
             Err(error) => ConnectionStatus::failure(error, stage),
             Ok(message) => {
+                if stage == ConnectionStage::Picture && message != "连接已停止。" {
+                    self.status.send_replace(ConnectionStatus::failure(
+                        &anyhow!("H.264 首帧未到达前会话已结束"),
+                        stage,
+                    ));
+                    return;
+                }
                 let mut status = ConnectionStatus::phase(ConnectionStage::Ended);
                 status.stopped_by_user = message == "连接已停止。";
                 status
@@ -1147,6 +1154,27 @@ pub async fn view(
     backend: &Backend,
     id: &str,
     peer: &RTCPeerConnection,
+    io: ViewerIo,
+) -> Result<()> {
+    crate::diagnostics::event(
+        "INFO",
+        "viewer",
+        Some(id),
+        "starting",
+        if io.camera { "camera" } else { "desktop" },
+    );
+    let result = view_inner(backend, id, peer, io).await;
+    if let Err(error) = &result {
+        crate::diagnostics::error("viewer", Some(id), error);
+    }
+    crate::diagnostics::event("INFO", "viewer", Some(id), "ended", "");
+    result
+}
+
+async fn view_inner(
+    backend: &Backend,
+    id: &str,
+    peer: &RTCPeerConnection,
     mut io: ViewerIo,
 ) -> Result<()> {
     if io.camera {
@@ -1314,6 +1342,22 @@ pub async fn share(
     access: Access,
     network: Arc<crate::network::Scheduler>,
 ) -> Result<()> {
+    let result = share_inner(backend, id, peer, access, network).await;
+    if let Err(error) = &result {
+        crate::diagnostics::error("desktop_host", Some(id), error);
+    }
+    crate::diagnostics::event("INFO", "desktop_host", Some(id), "ended", "");
+    result
+}
+
+async fn share_inner(
+    backend: &Backend,
+    id: &str,
+    peer: &RTCPeerConnection,
+    access: Access,
+    network: Arc<crate::network::Scheduler>,
+) -> Result<()> {
+    crate::diagnostics::event("INFO", "desktop_host", Some(id), "starting", "H.264/SRTP");
     let _network_lease = network.register(false);
     ensure!(access != Access::Camera, "摄像头必须使用独立通道");
     ensure!(
@@ -1396,6 +1440,7 @@ pub async fn share(
                 let mut clock=crate::network::FrameClock::new();
 
                 let mut reported_source = None;
+                let mut first_frame = true;
                 let capture=stream.as_ref().map(|_|video_rtp::DesktopCapture::new());
                 let media_started=Instant::now();
                 let mut last_idle=Instant::now();
@@ -1422,6 +1467,11 @@ pub async fn share(
                             }
                             match worker.frame(request).await {
                                 Ok(Some(unit))=>{
+                                    if first_frame {
+                                        crate::diagnostics::event("INFO", "desktop_host", Some(id), "first_encoded_frame",
+                                            &format!("source={}x{} requested={}x{} fps={} bitrate={} bytes={}",unit.source[0],unit.source[1],mode.size[0],mode.size[1],mode.fps,request.bitrate,unit.data.len()));
+                                        first_frame=false;
+                                    }
                                     last_idle=Instant::now();
                                     let source=DesktopSource{desktop_pixels:unit.source};
                                     if reported_source!=Some(source){video.send_text(serde_json::to_string(&source)?).await?;reported_source=Some(source);}
@@ -1437,14 +1487,18 @@ pub async fn share(
                                     clock.wait_rate(network.fps(false)).await;continue;
                                 }
                                 Err(error)=>{
+                                    crate::diagnostics::error("desktop_capture_encode", Some(id), &error);
                                     let reason=format!("snowrc-codec:H.264 采集或编码失败：{error:#}");
-                                    video.send_text(reason.chars().take(128).collect::<String>()).await?;
+                                    let _=video.send_text(reason.chars().take(128).collect::<String>()).await;
+                                    return Err(error.context("H.264 采集或编码失败"));
                                 }
                             }
                         }
                         if sender.feedback.stop.load(Ordering::Acquire) {
+                            crate::diagnostics::event("ERROR", "desktop_host", Some(id), "receiver_failed", "H.264 接收端解码或呈现失败");
                             video.send_text("snowrc-codec:H.264 接收端解码或呈现失败").await?;
                         } else if !ready && media_started.elapsed()>=Duration::from_secs(5) {
+                            crate::diagnostics::event("ERROR", "desktop_host", Some(id), "first_frame_timeout", "H.264 首帧确认超时");
                             video.send_text("snowrc-codec:H.264 首帧确认超时").await?;
                         }
 
@@ -1661,6 +1715,25 @@ mod test_signaling;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn session_ending_before_first_picture_keeps_a_video_failure() {
+        let (stop, _) = watch::channel(false);
+        let (mut viewer, _io) = Viewer::new(stop);
+        viewer
+            .status
+            .send_replace(ConnectionStatus::phase(ConnectionStage::Picture));
+        viewer.finish(&Ok("远程桌面已结束".into()));
+        assert_eq!(viewer.status.borrow().stage, ConnectionStage::Failed);
+        assert_eq!(
+            viewer.status.borrow().diagnostic.as_ref().unwrap().code,
+            "VID-104"
+        );
+        viewer
+            .status
+            .send_replace(ConnectionStatus::phase(ConnectionStage::Picture));
+        viewer.finish(&Ok("连接已停止。".into()));
+        assert_eq!(viewer.status.borrow().stage, ConnectionStage::Ended);
+    }
     use super::*;
 
     #[test]

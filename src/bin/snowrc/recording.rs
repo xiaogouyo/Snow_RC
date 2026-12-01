@@ -461,6 +461,9 @@ impl Recorder {
         let stop = self.stop.clone();
         self.worker = Some(std::thread::spawn(move || {
             let result = mp4::record(&directory, format, camera, &sink, &state, &stop);
+            if let Err(error) = &result {
+                crate::diagnostics::error("recording", None, error);
+            }
             {
                 let mut media = sink.0.lock().unwrap_or_else(|e| e.into_inner());
                 media.format = None;

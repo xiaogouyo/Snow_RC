@@ -179,9 +179,17 @@ impl Status {
         }
     }
     pub fn failure(error: &anyhow::Error, stage: Stage) -> Self {
+        let diagnostic = diagnose(error, stage);
+        crate::diagnostics::event(
+            "ERROR",
+            "connection",
+            None,
+            diagnostic.code,
+            &format!("stage={stage:?} ({}); {error:#}", stage.label()),
+        );
         Self {
             stage: Stage::Failed,
-            diagnostic: Some(diagnose(error, stage)),
+            diagnostic: Some(diagnostic),
             stopped_by_user: false,
         }
     }

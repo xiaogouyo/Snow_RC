@@ -150,6 +150,23 @@ pub async fn share(
     microphone_io: audio_transport::HostAudioIo,
     network: Arc<crate::network::Scheduler>,
 ) -> Result<()> {
+    crate::diagnostics::event("INFO", "camera_host", Some(id), "starting", "");
+    let result = share_inner(backend, id, peer, device, microphone_io, network).await;
+    if let Err(error) = &result {
+        crate::diagnostics::error("camera_host", Some(id), error);
+    }
+    crate::diagnostics::event("INFO", "camera_host", Some(id), "ended", "");
+    result
+}
+
+async fn share_inner(
+    backend: &Backend,
+    id: &str,
+    peer: &RTCPeerConnection,
+    device: String,
+    microphone_io: audio_transport::HostAudioIo,
+    network: Arc<crate::network::Scheduler>,
+) -> Result<()> {
     let _network_lease = network.register(true);
     ensure!(backend.session(id).await?.camera, "摄像头会话类型未授权");
     ensure!(
@@ -303,6 +320,7 @@ pub async fn share(
     };
     drop(capture);
     if let Err(error) = &result {
+        crate::diagnostics::error("camera_host", Some(id), error);
         let message = Message::Error {
             message: format!("{error:#}").chars().take(240).collect(),
         };

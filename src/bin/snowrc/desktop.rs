@@ -822,6 +822,9 @@ impl Desktop {
 
     fn message(&mut self, status: impl Into<String>, error: bool) {
         let status = status.into();
+        if error {
+            crate::diagnostics::event("ERROR", "application", None, "ui_error", &status);
+        }
         self.status = if error && status == "cannot reach Snow_RC server" {
             "无法连接服务器。请检查网络后重试。".into()
         } else {
@@ -1346,6 +1349,9 @@ impl Desktop {
             Err(TryRecvError::Disconnected) => Err(anyhow!("后台初始化任务已中断。")),
         };
         self.startup_init = None;
+        if let Err(error) = &result {
+            crate::diagnostics::error("service_initialization", None, error);
+        }
         self.startup_enabled = windows_service::enabled();
         self.transition_timeout = result
             .as_ref()
@@ -1392,16 +1398,28 @@ impl Desktop {
                     Ok(())
                 }
                 tray::Action::Logs => (|| -> Result<()> {
-                    let dir = data_folder()?;
+                    let dir = crate::diagnostics::folder();
                     fs::create_dir_all(&dir)?;
-                    let path = dir.join(DESKTOP_LOG);
-                    fs::OpenOptions::new()
-                        .append(true)
-                        .create(true)
-                        .open(&path)?;
+                    // Collect the protected service's readable logs into the user folder.
+                    // SYSTEM keeps writing its own files, even when no user is logged on.
+                    if let Ok(exe) = windows_service::worker_executable()
+                        && let Some(parent) = exe.parent()
+                        && let Ok(entries) = fs::read_dir(parent.join("logs"))
+                    {
+                        for entry in entries.flatten() {
+                            let name = entry.file_name();
+                            if name.to_string_lossy().starts_with("snowrc-")
+                                && entry.path().extension().is_some_and(|v| v == "log")
+                                && entry.file_type().is_ok_and(|v| v.is_file())
+                                && let Err(error) = fs::copy(entry.path(), dir.join(name))
+                            {
+                                crate::diagnostics::error("logs_export", None, &error.into());
+                            }
+                        }
+                    }
                     let system = std::env::var_os("SystemRoot").context("无法定位 Windows 目录")?;
-                    std::process::Command::new(PathBuf::from(system).join("System32/notepad.exe"))
-                        .arg(path)
+                    std::process::Command::new(PathBuf::from(system).join("explorer.exe"))
+                        .arg(dir)
                         .spawn()?;
                     Ok(())
                 })(),
@@ -2140,6 +2158,7 @@ impl eframe::App for Desktop {
                                 .any(|previous| previous.id == s.id)
                     }) {
                         self.issued_code = None;
+                        self.refresh_invitation();
                     }
                     self.snapshot = snapshot;
                 }
@@ -2475,6 +2494,35 @@ mod developer_tests {
         );
         assert_eq!(app.issued_code.as_ref().unwrap().0, "123456ABCDEF12345678");
         assert!(app.receive && !app.error);
+        app.refresh = Some(runtime.spawn(async {
+            Ok(Snapshot {
+                devices: vec![],
+                pending: vec![Session {
+                    h264: false,
+                    id: "consumed-invitation".into(),
+                    caller: "guest-peer".into(),
+                    target: "own-device".into(),
+                    unattended: false,
+                    camera: false,
+                    invitation: true,
+                    status: Status::Pending,
+                    offer: None,
+                    answer: None,
+                }],
+            })
+        }));
+        render_until(&mut app, |app| {
+            app.snapshot
+                .pending
+                .iter()
+                .any(|s| s.id == "consumed-invitation")
+                && app.issued_code.is_some()
+                && app.issuing.is_none()
+        });
+        assert!(
+            received.try_iter().any(|op| op == "create_invitation"),
+            "consuming an invitation must automatically issue the next one"
+        );
         let backend = app.backend.clone().unwrap();
         app.issue_invitation(backend.clone(), Some(Some("FACE2026".into())));
         render_until(&mut app, |app| app.issuing.is_none());
