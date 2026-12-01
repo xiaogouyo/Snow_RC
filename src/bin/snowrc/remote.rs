@@ -714,6 +714,7 @@ impl Viewer {
                         );
                         ui.add_space(16.0);
                         ui.small(format!("失败阶段：{}", error.stage.label()));
+                        ui.hyperlink_to("查看错误码说明", format!("https://rc.snoweven.com/errors.html#{}", error.code));
                         if ui.button("复制错误信息").clicked() {
                             ui.ctx().copy_text(format!(
                                 "SnowRC {}\n{}：{}\n失败阶段：{}\n{}",

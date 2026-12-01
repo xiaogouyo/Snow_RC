@@ -14,7 +14,7 @@ async function post(path, body, expected) {
   results.push({ path, status: response.status });
 }
 (async () => {
-  for (const [path, text] of [['/', '轻盈连接'], ['/account', '创建 SnowRC 账号'], ['/privacy', '隐私说明'], ['/terms', '使用说明']]) {
+  for (const [path, text] of [['/', '轻盈连接'], ['/account', '创建 SnowRC 账号'], ['/privacy', '隐私说明'], ['/terms', '使用说明'], ['/errors.html', '错误码速查']]) {
     const response = await request(path);
     assert.equal(response.status, 200, path);
     assert.match(response.headers.get('content-type'), /text\/html/);

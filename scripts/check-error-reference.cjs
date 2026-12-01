@@ -1,0 +1,16 @@
+const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/strict');
+const catalog=JSON.parse(fs.readFileSync('src/error_codes.json','utf8'));
+const html=fs.readFileSync('web/errors.html','utf8');
+const cards=catalog.map(c=>({id:c.code,textContent:Object.values(c).join(' '),hidden:false,scrollIntoView(){this.scrolled=true}}));
+for(const c of catalog)assert(html.includes('id="'+c.code+'"')&&html.includes(c.title));
+const handlers={};const query={value:'',addEventListener:(event,fn)=>handlers[event]=fn,focus(){}};
+const form={addEventListener:(event,fn)=>handlers[event]=fn};
+const count={},empty={};
+const document={querySelector:s=>({'#error-search':form,'#query':query,'#error-count':count,'#no-errors':empty}[s]),querySelectorAll:()=>cards,getElementById:id=>cards.find(c=>c.id===id)};
+const location={hash:'#VID-103',pathname:'/errors.html'};
+vm.runInNewContext(fs.readFileSync('web/assets/errors.js','utf8'),{document,location,history:{replaceState(){}},window:{addEventListener:(e,fn)=>handlers[e]=fn}});
+assert.equal(cards.filter(c=>!c.hidden).length,1);assert.equal(cards.find(c=>c.id==='VID-103').scrolled,true);
+query.value='录像';handlers.input();assert(cards.filter(c=>!c.hidden).every(c=>c.textContent.includes('录像')));
+query.value='<script>';handlers.input();assert(empty.hidden===false);assert(cards.every(c=>c.hidden));
+handlers.reset();assert.equal(cards.filter(c=>!c.hidden).length,catalog.length);
+console.log('PASS: 35 static entries, direct code anchor, keyword filtering, empty results, reset');

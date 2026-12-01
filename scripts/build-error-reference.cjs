@@ -1,0 +1,8 @@
+const fs=require('node:fs');
+const codes=JSON.parse(fs.readFileSync('src/error_codes.json'));
+fs.writeFileSync('web/assets/error-codes.json',fs.readFileSync('src/error_codes.json'));
+const escape=s=>s.replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const base=fs.readFileSync('web/privacy.html','utf8');
+const body=String.raw`<main class="wrap error-guide"><span class="eyebrow">SUPPORT</span><h1>错误码速查</h1><p class="lead">输入错误码或关键词，查看原因和处理步骤。</p><form role="search" id="error-search"><label for="query">搜索错误码、现象或处理方法</label><div class="search-row"><input id="query" type="search" placeholder="例如 RC-104、H.264、录像" autocomplete="off"><button class="secondary" type="reset">清空</button></div></form><p id="error-count" role="status" aria-live="polite">共 ${codes.length} 个错误码</p><noscript><p>使用浏览器的页面查找功能，也可定位下方错误码。</p></noscript><div id="error-results">${codes.map(c=>`<article class="error-card" id="${c.code}" data-category="${escape(c.category)}"><div class="error-heading"><a href="#${c.code}">${c.code}</a><span>${escape(c.category)}</span></div><h2>${escape(c.title)}</h2><p>${escape(c.reason)}</p><h3>处理方法</h3><p>${escape(c.suggestion)}</p></article>`).join('')}</div><p id="no-errors" hidden>未找到匹配的错误码，请检查编号或尝试更短的关键词。</p><p class="fine">反馈问题时请附上软件版本、错误码、失败阶段和复现步骤。请隐去密码、验证码和设备令牌。</p></main>`;
+let html=base.replace(/<title>.*?<\/title>/,'<title>错误码速查 · SnowRC</title>').replace('</head>','<link rel="stylesheet" href="/assets/errors.css"><script src="/assets/errors.js" defer></script></head>').replace(/<main[\s\S]*?<\/main>/,body);
+fs.writeFileSync('web/errors.html',html);

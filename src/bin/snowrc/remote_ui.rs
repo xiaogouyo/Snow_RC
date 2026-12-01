@@ -309,9 +309,17 @@ impl Viewer {
                         ui.small(format!("录像已保存：{}", path.display()));
                     }
                     State::Failed(message) => {
+                        let diagnostic = super::connection_status::diagnose(
+                            &anyhow!("录像：{message}"),
+                            ConnectionStage::Connected,
+                        );
                         ui.colored_label(
                             design::ERROR,
-                            format!("录像错误：{message}；已完成片段仍在保存目录。"),
+                            format!("{}：{message}；已完成片段仍在保存目录。", diagnostic.code),
+                        );
+                        ui.hyperlink_to(
+                            "查看错误码说明",
+                            format!("https://rc.snoweven.com/errors.html#{}", diagnostic.code),
                         );
                     }
                     State::Idle => {}
