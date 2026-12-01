@@ -38,9 +38,23 @@ impl AudioFormat {
     }
 }
 #[derive(Clone)]
+enum FramePixels {
+    Jpeg(Arc<Vec<u8>>),
+    Nv12(Arc<Vec<u8>>),
+    Surface(Arc<crate::remote::video_rtp::Surface>),
+}
+impl FramePixels {
+    fn byte_len(&self) -> usize {
+        match self {
+            Self::Jpeg(bytes) | Self::Nv12(bytes) => bytes.len(),
+            Self::Surface(s) => s.size[0] * s.size[1] * 6,
+        }
+    }
+}
+#[derive(Clone)]
 struct Video {
     rate: f64,
-    jpeg: Arc<Vec<u8>>,
+    pixels: FramePixels,
     width: u32,
     height: u32,
     arrived: Instant,
@@ -52,7 +66,7 @@ pub(crate) struct Frame {
     pub rate: f64,
     pub id: u64,
     pub source_us: Option<u64>,
-    jpeg: Arc<Vec<u8>>,
+    pixels: FramePixels,
     width: u32,
     height: u32,
 }
@@ -64,9 +78,44 @@ impl Frame {
             rate: 30.0,
             id,
             source_us: crate::media_clock::pts(&jpeg),
-            jpeg,
+            pixels: FramePixels::Jpeg(jpeg),
             width,
             height,
+        }
+    }
+    pub fn nv12(data: Arc<Vec<u8>>, width: u32, height: u32, pts: u64) -> Self {
+        let id = next_frame();
+        Self {
+            id,
+            presentation: id,
+            rate: 30.0,
+            source_us: Some(pts),
+            pixels: FramePixels::Nv12(data),
+            width,
+            height,
+        }
+    }
+    pub fn surface(
+        surface: Arc<crate::remote::video_rtp::Surface>,
+        width: u32,
+        height: u32,
+        pts: u64,
+    ) -> Self {
+        let id = next_frame();
+        Self {
+            id,
+            presentation: id,
+            source_us: Some(pts),
+            pixels: FramePixels::Surface(surface),
+            width,
+            height,
+            rate: 30.0,
+        }
+    }
+    pub fn gpu(&self) -> Option<&Arc<crate::remote::video_rtp::Surface>> {
+        match &self.pixels {
+            FramePixels::Surface(s) => Some(s),
+            _ => None,
         }
     }
     pub fn schedule(&mut self) {
@@ -91,7 +140,8 @@ struct Media {
     native_pending: usize,
     encode_ms: f64,
     written: u64,
-    presentations: VecDeque<Instant>,
+    unique_presentations: VecDeque<Instant>,
+    longest_interval: Duration,
     source_us: Option<u64>,
     video_anchor: Option<(u64, Instant)>,
     audio_origin: Option<(String, u64)>,
@@ -145,16 +195,15 @@ impl Sink {
     }
     pub(crate) fn metrics(&self) -> (f64, usize, u64, f64, Option<u64>) {
         let m = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let q = m
-            .presentations
+        let now = Instant::now();
+        let mut recent = m
+            .unique_presentations
             .iter()
-            .filter(|at| at.elapsed() < Duration::from_secs(2))
-            .collect::<Vec<_>>();
-        let fps = if q.len() > 1 {
-            (q.len() - 1) as f64 / q.first().unwrap().elapsed().as_secs_f64().max(0.001)
-        } else {
-            0.0
-        };
+            .copied()
+            .filter(|&at| now.duration_since(at) < Duration::from_secs(2));
+        let fps = recent.next().map_or(0.0, |first| {
+            recent.count() as f64 / now.duration_since(first).as_secs_f64().max(0.001)
+        });
         (
             if m.active { m.encode_ms } else { 0.0 },
             if m.active {
@@ -165,6 +214,27 @@ impl Sink {
             m.written,
             fps,
             m.source_us,
+        )
+    }
+    pub(crate) fn presentation_intervals(&self) -> (Duration, Duration) {
+        let m = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut intervals: Vec<_> = m
+            .unique_presentations
+            .iter()
+            .zip(m.unique_presentations.iter().skip(1))
+            .map(|(a, b)| b.duration_since(*a))
+            .collect();
+        let p99 = (intervals.len() * 99)
+            .div_ceil(100)
+            .checked_sub(1)
+            .map_or(Duration::ZERO, |i| *intervals.select_nth_unstable(i).1);
+        (
+            p99,
+            m.longest_interval.max(
+                m.unique_presentations
+                    .back()
+                    .map_or(Duration::ZERO, Instant::elapsed),
+            ),
         )
     }
     #[cfg(test)]
@@ -186,10 +256,20 @@ impl Sink {
             return;
         }
         media.last_presented = Some(frame.presentation);
-        if media.source_frame == Some(frame.id) {
+        if media.source_frame == Some(frame.id)
+            || (frame.source_us.is_some() && frame.source_us == media.source_us)
+        {
             media.repeated_frames += 1;
         } else {
             media.new_frames += 1;
+            let now = Instant::now();
+            if let Some(previous) = media.unique_presentations.back() {
+                media.longest_interval = media.longest_interval.max(now.duration_since(*previous));
+            }
+            media.unique_presentations.push_back(now);
+            if media.unique_presentations.len() > 256 {
+                media.unique_presentations.pop_front();
+            }
         }
         media.source_frame = Some(frame.id);
         media.source_us = frame.source_us;
@@ -198,23 +278,19 @@ impl Sink {
         {
             media.video_anchor = Some((source, Instant::now()));
         }
-        media.presentations.push_back(Instant::now());
-        while media.presentations.len() > 256 {
-            media.presentations.pop_front();
-        }
         #[cfg(test)]
         media.presented_ids.push(frame.id);
         let video = Video {
             rate: frame.rate,
-            jpeg: frame.jpeg.clone(),
+            pixels: frame.pixels.clone(),
             width: frame.width,
             height: frame.height,
             arrived: Instant::now(),
         };
         if media.active {
-            let bytes: usize = media.history.iter().map(|v| v.jpeg.len()).sum();
+            let bytes: usize = media.history.iter().map(|v| v.pixels.byte_len()).sum();
             if media.history.len() >= 240
-                || bytes.saturating_add(video.jpeg.len()) > 128 * 1024 * 1024
+                || bytes.saturating_add(video.pixels.byte_len()) > 128 * 1024 * 1024
             {
                 media.fault = Some("录像编码速度不足，已停止录像，避免静默丢帧".into());
             } else {
@@ -515,7 +591,10 @@ fn record_avi(
                 writer = Some(opened);
             }
             let writer = writer.as_mut().unwrap();
-            writer.video(&video.jpeg)?;
+            let FramePixels::Jpeg(bytes) = &video.pixels else {
+                bail!("AVI test writer requires JPEG")
+            };
+            writer.video(bytes)?;
             if let Some(format) = audio {
                 let end = (ticks + 1) * u64::from(format.rate) / u64::from(FPS);
                 let mut pcm = vec![0u8; (end - cursor) as usize * format.align()];

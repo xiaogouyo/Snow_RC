@@ -209,10 +209,10 @@ impl Backend {
             },
             ..Default::default()
         };
-        Ok(APIBuilder::new()
-            .build()
-            .new_peer_connection(config)
-            .await?)
+        let builder = APIBuilder::new();
+        #[cfg(all(windows, feature = "desktop"))]
+        let builder = remote::media_api(builder)?;
+        Ok(builder.build().new_peer_connection(config).await?)
     }
 
     async fn record_path(
@@ -471,6 +471,7 @@ async fn host(backend: &Backend, unattended: bool) -> Result<()> {
                     .change(Request::Decide {
                         id: id.clone(),
                         accept,
+                        h264: false,
                     })
                     .await?;
                 if accept {

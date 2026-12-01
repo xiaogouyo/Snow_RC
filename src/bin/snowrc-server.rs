@@ -85,6 +85,7 @@ fn token_hash(token: &str) -> Vec<u8> {
 
 fn read_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
     Ok(Session {
+        h264: row.get(9)?,
         id: row.get(0)?,
         caller: row.get(1)?,
         target: row.get(2)?,
@@ -116,6 +117,7 @@ impl Store {
                 target TEXT NOT NULL REFERENCES devices(id), unattended INTEGER NOT NULL, status INTEGER NOT NULL,
                 expires INTEGER NOT NULL, offer TEXT, answer TEXT);
             CREATE INDEX IF NOT EXISTS sessions_target ON sessions(target,status,expires);
+            CREATE TABLE IF NOT EXISTS h264_sessions(session TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE);
             CREATE TABLE IF NOT EXISTS grant_requests(session TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE);
             CREATE TABLE IF NOT EXISTS assistance_codes(device TEXT PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE,
                 digest BLOB NOT NULL UNIQUE, expires INTEGER NOT NULL);
@@ -252,7 +254,8 @@ impl Store {
         self.db.query_row("SELECT id,caller,target,unattended,CASE WHEN expires<=? THEN 2 ELSE status END,
             CASE WHEN expires>? AND status=1 THEN offer END, CASE WHEN expires>? AND status=1 THEN answer END,
             COALESCE((SELECT camera FROM session_media WHERE session=sessions.id),0),
-            EXISTS(SELECT 1 FROM invitation_sessions WHERE session=sessions.id)
+            EXISTS(SELECT 1 FROM invitation_sessions WHERE session=sessions.id),
+            EXISTS(SELECT 1 FROM h264_sessions WHERE session=sessions.id)
             FROM sessions WHERE id=? AND (caller=? OR target=?)", params![time,time,time,id,device,device], read_session)
             .optional()?.ok_or(DENIED)
     }
@@ -479,13 +482,13 @@ impl Store {
                         params![device,time,camera])?;
                     tx.commit()?;
                 }
-                let mut statement = self.db.prepare("SELECT id,caller,target,unattended,status,NULL,NULL,COALESCE((SELECT camera FROM session_media WHERE session=sessions.id),0),EXISTS(SELECT 1 FROM invitation_sessions WHERE session=sessions.id) FROM sessions WHERE target=? AND status=0 AND expires>? ORDER BY expires LIMIT 20")?;
+                let mut statement = self.db.prepare("SELECT id,caller,target,unattended,status,NULL,NULL,COALESCE((SELECT camera FROM session_media WHERE session=sessions.id),0),EXISTS(SELECT 1 FROM invitation_sessions WHERE session=sessions.id),0 FROM sessions WHERE target=? AND status=0 AND expires>? ORDER BY expires LIMIT 20")?;
                 let sessions = statement
                     .query_map(params![device, time], read_session)?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 Ok(Json(json!(sessions)))
             }
-            Request::Decide { id, accept } => {
+            Request::Decide { id, accept, h264 } => {
                 let session = self.session(&id, device, time)?;
                 if session.target != device {
                     return Err(DENIED);
@@ -493,10 +496,15 @@ impl Store {
                 if session.status != Status::Pending {
                     return Err(CONFLICT);
                 }
-                self.db.execute(
+                let tx = self.db.unchecked_transaction()?;
+                if accept && h264 {
+                    tx.execute("INSERT INTO h264_sessions(session) VALUES (?)", [&id])?;
+                }
+                tx.execute(
                     "UPDATE sessions SET status=?,expires=? WHERE id=?",
                     params![if accept { 1 } else { 2 }, time + 180, id],
                 )?;
+                tx.commit()?;
                 Ok(Json(json!(self.session(&id, device, time)?)))
             }
             Request::Session { id } => {
@@ -901,7 +909,8 @@ mod camera_session_tests {
         assert!(
             visitor(Request::Decide {
                 id: pending.id.clone(),
-                accept: true
+                accept: true,
+                h264: false
             })
             .is_err()
         );
@@ -916,7 +925,8 @@ mod camera_session_tests {
         assert!(
             host(Request::Decide {
                 id: pending.id,
-                accept: true
+                accept: true,
+                h264: false
             })
             .is_err()
         );
@@ -926,6 +936,7 @@ mod camera_session_tests {
             host(Request::Decide {
                 id: pending.id.clone(),
                 accept: true,
+                h264: false,
             })
             .unwrap()
             .0,
@@ -1112,7 +1123,8 @@ mod camera_session_tests {
                 .call(
                     Request::Decide {
                         id: pending.id.clone(),
-                        accept: true
+                        accept: true,
+                        h264: false
                     },
                     Some(&caller),
                     false,
@@ -1127,6 +1139,7 @@ mod camera_session_tests {
                 Request::Decide {
                     id: pending.id.clone(),
                     accept: true,
+                    h264: false,
                 },
                 Some(&host),
                 false,
@@ -1206,6 +1219,7 @@ mod camera_session_tests {
                 Request::Decide {
                     id: desktop.id.clone(),
                     accept: true,
+                    h264: false,
                 },
                 Some(&host),
                 false,
@@ -1288,7 +1302,8 @@ mod camera_session_tests {
                 .call(
                     Request::Decide {
                         id: session.id.clone(),
-                        accept: true
+                        accept: true,
+                        h264: false
                     },
                     Some(&caller),
                     false,
@@ -1303,6 +1318,7 @@ mod camera_session_tests {
                 Request::Decide {
                     id: session.id.clone(),
                     accept: true,
+                    h264: false,
                 },
                 Some(&host),
                 false,

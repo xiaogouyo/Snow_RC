@@ -324,6 +324,12 @@ impl Scheduler {
             sleep(Duration::from_millis(2)).await;
         }
     }
+    pub fn video_bitrate(&self, camera: bool) -> u32 {
+        let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        s.demand[usize::from(camera)] = Some(now);
+        (Self::rate(&s, camera, now) * 8.0) as u32
+    }
     pub fn desktop_budget(&self, fps: u8) -> f64 {
         let s = self.0.lock().unwrap_or_else(|e| e.into_inner());
         Self::rate(&s, false, Instant::now()) / f64::from(fps.max(1))
@@ -462,6 +468,11 @@ impl Governor {
 }
 #[derive(Default)]
 pub struct Frames {
+    pub(super) h264: std::sync::atomic::AtomicBool,
+    pub(super) gpu_failed: std::sync::atomic::AtomicBool,
+    pub(super) idle_at: Mutex<Option<Instant>>,
+    pub(super) rtt_ms: Mutex<Option<f64>>,
+    pub(super) protocol: Mutex<Option<String>>,
     arrivals: Mutex<VecDeque<(Instant, usize)>>,
     native_fps: Mutex<Option<f64>>,
     pub(super) relayed: Mutex<Option<bool>>,

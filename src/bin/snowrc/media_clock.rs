@@ -55,16 +55,16 @@ impl Pacer {
         let Some(pts) = pts else {
             return true;
         };
-        let (source, local) = *self
-            .source_anchor
-            .get_or_insert((pts, now + Duration::from_millis(16)));
+        let (source, local) = *self.source_anchor.get_or_insert((pts, now));
         let delta = pts.saturating_sub(source);
         // Clock reset, stream replacement or a corrupt far-future timestamp.
         if pts < source
             || delta > 86_400_000_000
             || local
                 .checked_add(Duration::from_micros(delta))
-                .is_none_or(|at| at.saturating_duration_since(now) > Duration::from_millis(250))
+                .is_none_or(|at| {
+                    at.saturating_duration_since(now) > Duration::from_secs_f64(1.0 / self.rate)
+                })
         {
             self.source_anchor = Some((pts, now));
             return true;
@@ -128,7 +128,7 @@ mod tests {
     fn source_clock_schedules_by_pts_and_rebases_a_clock_reset() {
         let mut p = Pacer::new();
         let now = Instant::now();
-        assert!(!p.source_ready(Some(1_000_000), now));
+        assert!(p.source_ready(Some(1_000_000), now));
         assert!(p.source_ready(Some(1_000_000), now + Duration::from_millis(20)));
         assert!(!p.source_ready(Some(1_033_333), now + Duration::from_millis(30)));
         assert!(p.source_ready(Some(1_033_333), now + Duration::from_millis(50)));

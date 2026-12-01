@@ -338,7 +338,7 @@ async fn serve(
             // Re-fetch before deciding; trust revocation and expiry are checked on the server too.
             let current = backend.session(&session).await?;
             ensure!(permitted(&current,&backend.credentials.as_ref().context("设备未登录")?.device), "无人值守请求已失效");
-            backend.change(Request::Decide { id: session.clone(), accept: true }).await?;
+            backend.change(Request::Decide { id: session.clone(), accept: true, h264: false }).await?;
             peer = Some(backend.peer(&session).await?);
             remote::share(&backend,&session,peer.as_ref().unwrap(),Access::Control,Arc::new(crate::network::Scheduler::default())).await
         } => result,
@@ -661,6 +661,7 @@ mod tests {
     #[test]
     fn only_unattended_desktop_for_this_device_can_be_auto_approved() {
         let mut session = Session {
+            h264: false,
             invitation: false,
             id: "test".into(),
             caller: "trusted".into(),

@@ -10,6 +10,9 @@ pub(super) struct Pair {
 
 impl Pair {
     pub async fn new(camera: bool) -> Result<Self> {
+        Self::with_codec(camera, false).await
+    }
+    pub async fn with_codec(camera: bool, h264: bool) -> Result<Self> {
         let backend = |url, credentials| -> Result<Arc<Backend>> {
             Ok(Arc::new(Backend {
                 url,
@@ -70,6 +73,7 @@ impl Pair {
             host.change(Request::Decide {
                 id: s.id.clone(),
                 accept: true,
+                h264,
             })
             .await?;
             ensure!(viewer.session(&s.id).await?.status == Status::Approved);
@@ -82,6 +86,7 @@ impl Pair {
         }
         let id = "media-test".to_owned();
         let state = Arc::new(std::sync::Mutex::new(Session {
+            h264,
             invitation: false,
             id: id.clone(),
             caller: "viewer".into(),

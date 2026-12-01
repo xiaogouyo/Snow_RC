@@ -51,6 +51,8 @@ pub enum Request {
     Decide {
         id: String,
         accept: bool,
+        #[serde(default)]
+        h264: bool,
     },
     Session {
         id: String,
@@ -111,6 +113,8 @@ pub enum Status {
 
 #[derive(Serialize, Deserialize)]
 pub struct Session {
+    #[serde(default)]
+    pub h264: bool,
     pub id: String,
     pub caller: String,
     pub target: String,
@@ -142,6 +146,7 @@ mod tests {
     #[test]
     fn camera_receiver_requires_a_pending_grant_for_this_target() {
         let mut s = Session {
+            h264: false,
             id: "session".into(),
             caller: "viewer".into(),
             target: "host".into(),

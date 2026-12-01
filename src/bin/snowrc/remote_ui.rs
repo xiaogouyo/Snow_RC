@@ -106,7 +106,14 @@ impl Viewer {
                         policy.label(),
                         fps
                     ));
-                    ui.small(format!("显示 {display_fps:.1} FPS · 编码 {encode_ms:.1} ms · 待写 {queue} 帧 · 已提交编码 {written} 帧"));
+                    ui.small(if self.network_frames.h264.load(Ordering::Acquire) { "H.264 / SRTP" } else { "JPEG / SCTP" });
+                    if let Some(rtt)=*self.network_frames.rtt_ms.lock().unwrap_or_else(|e|e.into_inner()){ui.small(format!("ICE RTT {rtt:.1} ms"));}
+                    if let Some(protocol)=self.network_frames.protocol.lock().unwrap_or_else(|e|e.into_inner()).as_ref(){ui.small(protocol.to_ascii_uppercase());}
+                    let (p99,longest)=self.recorder.sink.presentation_intervals();
+                    ui.small(format!("呈现新帧 {display_fps:.1} FPS · 实收 {:.1} Mbps · 新帧间隔 P99 {:.1} ms · 最长 {} ms", fps * frame_bytes * 8.0 / 1_000_000.0, p99.as_secs_f64()*1000.0, longest.as_millis()));
+                    if self.recorder.busy() {
+                        ui.small(format!("录像编码 {encode_ms:.1} ms · 待写 {queue} 帧 · 已提交 {written} 帧"));
+                    }
                     ui.small(format!("窗口新帧 {fresh} · 保持/重复帧 {repeated}"));
                     if source.is_none(){ui.colored_label(MUTED,"旧端未提供源时钟，使用本地显示时间轴");}
                     if !supported {
@@ -762,7 +769,11 @@ impl Viewer {
                             texture.size()[1]
                         ));
                     }
-                    ui.small("JPEG 质量 100 · 帧率取决于摄像头与带宽");
+                    ui.small(if self.network_frames.h264.load(Ordering::Acquire) {
+                        "H.264 · 原生分辨率"
+                    } else {
+                        "JPEG 质量 100 · 原生分辨率"
+                    });
                 });
             });
     }

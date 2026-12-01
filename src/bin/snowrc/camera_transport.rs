@@ -27,6 +27,20 @@ pub(super) async fn view(
     mut io: ViewerIo,
 ) -> Result<()> {
     let video = peer.create_data_channel(CAMERA, None).await?;
+    let tracks = video_rtp::subscribe(peer, backend.session(id).await?.h264).await?;
+    let info = Arc::new(video_rtp::StreamInfo::default());
+    let clock = Arc::new(std::sync::Mutex::new(Instant::now()));
+    let media = video_rtp::receive(
+        peer,
+        tracks,
+        info.clone(),
+        video.clone(),
+        io.frames.clone(),
+        io.status.clone(),
+        io.network_frames.clone(),
+        true,
+        clock.clone(),
+    );
     let microphone = peer
         .create_data_channel(audio_transport::MICROPHONE, None)
         .await?;
@@ -51,7 +65,6 @@ pub(super) async fn view(
         camera: true,
         ..Default::default()
     }));
-    let clock = Arc::new(std::sync::Mutex::new(Instant::now()));
     let (latest, encoded) = watch::channel(None);
     let decode = decode_stream(encoded, io.frames.clone(), io.status.clone(), clock.clone());
     let weak = Arc::downgrade(&video);
@@ -60,6 +73,7 @@ pub(super) async fn view(
     let qos_supported = io.network_supported.clone();
     let network_frames = io.network_frames.clone();
     video.on_message(Box::new(move |message| {
+        let info = info.clone();
         let assembly = assembly.clone();
         let latest = latest.clone();
         let status = status.clone();
@@ -69,6 +83,9 @@ pub(super) async fn view(
         let network_frames = network_frames.clone();
         Box::pin(async move {
             if message.is_string {
+                if info.announce(&message.data) {
+                    return;
+                }
                 if let Ok(Message::Info {
                     fps_num, fps_den, ..
                 }) = serde_json::from_slice(&message.data)
@@ -93,6 +110,7 @@ pub(super) async fn view(
             }
             let frame = assembly.lock().ok().and_then(|mut a| a.push(&message.data));
             if let Some((jpeg, _)) = frame {
+                network_frames.h264.store(false, Ordering::Release);
                 network_frames.received(jpeg.len());
                 latest.send_replace(Some((Arc::new(jpeg), false, None)));
                 if let Some(video) = weak.upgrade() {
@@ -114,6 +132,7 @@ pub(super) async fn view(
     io.status
         .send_replace(ConnectionStatus::phase(ConnectionStage::Picture));
     tokio::select! {
+        _=async{media.await;std::future::pending::<()>().await}=>Ok(()),
         _=audio=>Ok(()),
         result=decode=>result,
         result=monitor(backend,id,peer,Some(&io.network_frames))=>result,
@@ -170,10 +189,8 @@ pub async fn share(
             }
         })
     }));
-    peer.set_remote_description(RTCSessionDescription::offer(
-        wait_for_signal(backend, id, false).await?,
-    )?)
-    .await?;
+    let offer = wait_for_signal(backend, id, false).await?;
+    let mut stream = video_rtp::Sender::accept_offer(peer, offer).await?;
     let sdp = local_sdp(peer, peer.create_answer(None).await?).await?;
     backend
         .change(Request::Answer { id: id.into(), sdp })
@@ -184,13 +201,30 @@ pub async fn share(
         .context("摄像头通道不可用")?;
     wait_open(&video).await?;
     let (acks, mut ack) = mpsc::channel(32);
+    let stream_feedback = stream.as_ref().map(|s| s.feedback.clone());
     let qos = network.clone();
     let weak_video = Arc::downgrade(&video);
     video.on_message(Box::new(move |message| {
         let acks = acks.clone();
+        let feedback = stream_feedback.clone();
         let qos = qos.clone();
         let weak_video = weak_video.clone();
         Box::pin(async move {
+            if message.is_string
+                && let Some(f) = feedback
+            {
+                match message.data.as_ref() {
+                    b"snowrc-h264-fallback" => {
+                        f.stop.store(true, Ordering::Release);
+                        return;
+                    }
+                    b"snowrc-h264-decoded" => {
+                        f.confirmed.store(true, Ordering::Release);
+                        return;
+                    }
+                    _ => {}
+                }
+            }
             if message.is_string
                 && let Some(video) = weak_video.upgrade()
                 && qos.handle(&message.data, &video).await
@@ -217,6 +251,7 @@ pub async fn share(
         std::future::pending::<()>().await
     };
     let upload = async {
+        let started = Instant::now();
         let mut announced = None;
         let mut pending = std::collections::VecDeque::<Instant>::new();
         let mut clock = crate::network::FrameClock::new();
@@ -245,7 +280,19 @@ pub async fn share(
                 .map_err(anyhow::Error::msg)?;
             // Overlap the next native capture/encode with transport and pacing.
             // The bounded single-frame queue prevents growing latency.
-            capture.request()?;
+            if let Some(sender) = &stream
+                && (sender.feedback.stop.load(Ordering::Acquire)
+                    || (!sender.feedback.confirmed.load(Ordering::Acquire)
+                        && started.elapsed() > Duration::from_secs(5)))
+            {
+                stream = None;
+            }
+            let native = frame.mode.frame_rate().unwrap_or(30.0);
+            let mode = video_rtp::EncodeMode {
+                size: [frame.mode.width, frame.mode.height],
+                fps: network.fps(true).min(native).round().clamp(1.0, 120.0) as u32,
+            };
+            capture.request_video(stream.as_mut().map(|s| s.request(&network, true, mode)))?;
             if announced != Some(frame.mode) {
                 let info = Message::Info {
                     name: frame.name.chars().take(100).collect(),
@@ -257,6 +304,18 @@ pub async fn share(
                 };
                 video.send_text(serde_json::to_string(&info)?).await?;
                 announced = Some(frame.mode);
+            }
+            if frame.h264 {
+                if let Some(sender) = &mut stream
+                    && !frame.jpeg.is_empty()
+                {
+                    network.frame(true, frame.jpeg.len());
+                    sender
+                        .send(frame.jpeg, frame.source_us, false, &video, &network, true)
+                        .await?;
+                }
+                clock.wait_rate(network.fps(true).min(native)).await;
+                continue;
             }
             pending.push_back(Instant::now());
             frame.jpeg = crate::media_clock::stamp_at(frame.jpeg, frame.source_us);

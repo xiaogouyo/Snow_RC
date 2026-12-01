@@ -146,7 +146,20 @@ impl Mp4 {
         Ok(())
     }
     pub fn video(&self, frame: &Video, time: i64, duration: i64) -> Result<()> {
-        let rgb = image::load_from_memory(&frame.jpeg)?.into_rgb8();
+        let bytes = match &frame.pixels {
+            FramePixels::Nv12(data) => {
+                ensure!(
+                    data.len() == self.width as usize * self.height as usize * 3 / 2,
+                    "录像画面尺寸不一致"
+                );
+                return self.sample(self.video, data, time, duration);
+            }
+            FramePixels::Surface(surface) => {
+                return self.sample(self.video, &surface.download(false)?, time, duration);
+            }
+            FramePixels::Jpeg(bytes) => bytes,
+        };
+        let rgb = image::load_from_memory(bytes)?.into_rgb8();
         let w = self.width as usize;
         let h = self.height as usize;
         let mut nv12 = vec![0u8; w * h * 3 / 2];
@@ -404,7 +417,7 @@ mod tests {
         )?;
         let base = Instant::now();
         let frame = Video {
-            jpeg: Arc::new(jpeg),
+            pixels: FramePixels::Jpeg(Arc::new(jpeg)),
             width: 320,
             height: 240,
             arrived: base,
@@ -484,7 +497,7 @@ mod tests {
             )?;
             let video = Video {
                 rate: numerator as f64 / denominator as f64,
-                jpeg: Arc::new(jpeg),
+                pixels: FramePixels::Jpeg(Arc::new(jpeg)),
                 width: 320,
                 height: 240,
                 arrived: Instant::now(),

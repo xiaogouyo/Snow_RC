@@ -544,6 +544,7 @@ async fn same_account_authorization_and_data_channel() -> Result<()> {
         Request::Decide {
             id: pending.id.clone(),
             accept: true,
+            h264: false,
         },
         StatusCode::FORBIDDEN,
     )
@@ -569,6 +570,7 @@ async fn same_account_authorization_and_data_channel() -> Result<()> {
         Request::Decide {
             id: pending.id,
             accept: false,
+            h264: false,
         },
         StatusCode::OK,
     )
@@ -616,6 +618,7 @@ async fn same_account_authorization_and_data_channel() -> Result<()> {
         Request::Decide {
             id: approved.id.clone(),
             accept: true,
+            h264: false,
         },
         StatusCode::OK,
     )
@@ -753,6 +756,7 @@ async fn verify_guest_flow(api: &Api) -> Result<()> {
         Request::Decide {
             id: joined.id.clone(),
             accept: true,
+            h264: false,
         },
         StatusCode::FORBIDDEN,
     )
@@ -763,12 +767,13 @@ async fn verify_guest_flow(api: &Api) -> Result<()> {
             Request::Decide {
                 id: joined.id.clone(),
                 accept: true,
+                h264: true,
             },
             StatusCode::OK,
         )
         .await?,
     )?;
-    ensure!(accepted.status == Status::Approved);
+    ensure!(accepted.status == Status::Approved && accepted.h264);
     let extra: AssistanceCode = serde_json::from_value(
         api.expect(Some(&receiver), Request::IssueCode, StatusCode::OK)
             .await?,
@@ -790,6 +795,7 @@ async fn verify_guest_flow(api: &Api) -> Result<()> {
         Request::Decide {
             id: desktop.id.clone(),
             accept: true,
+            h264: false,
         },
         StatusCode::OK,
     )

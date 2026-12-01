@@ -1216,6 +1216,7 @@ impl Desktop {
                         .change(Request::Decide {
                             id: id.clone(),
                             accept: true,
+                            h264: true,
                         })
                         .await?;
                 } else {
@@ -1619,7 +1620,11 @@ impl Desktop {
                 self.start(
                     async move {
                         backend
-                            .change(Request::Decide { id, accept: false })
+                            .change(Request::Decide {
+                                id,
+                                accept: false,
+                                h264: false,
+                            })
                             .await?;
                         Ok("已拒绝请求。".into())
                     },

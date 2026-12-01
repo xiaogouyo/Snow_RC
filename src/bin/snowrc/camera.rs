@@ -49,6 +49,7 @@ impl Mode {
 }
 
 pub struct Encoded {
+    pub h264: bool,
     pub source_us: u64,
     pub jpeg: Vec<u8>,
     pub mode: Mode,
@@ -546,13 +547,14 @@ impl Source {
 }
 
 pub struct Capture {
-    request: sync::SyncSender<()>,
+    request: sync::SyncSender<Option<crate::remote::video_rtp::EncodeRequest>>,
     pub frames: mpsc::Receiver<Result<Encoded, String>>,
     stop: Arc<AtomicBool>,
 }
 impl Capture {
     pub fn start(id: String) -> Result<Self> {
-        let (request, rx) = sync::sync_channel(1);
+        let (request, rx) =
+            sync::sync_channel::<Option<crate::remote::video_rtp::EncodeRequest>>(1);
         let (frames, received) = mpsc::channel(1);
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
@@ -562,15 +564,17 @@ impl Capture {
                 let result = (|| -> Result<()> {
                     let _platform = Platform::new()?;
                     let source = Source::open(&id)?;
+                    let mut encoder = crate::remote::video_rtp::EncodeState::default();
+                    let mut hardware_available = true;
                     loop {
                         if stopped.load(Ordering::Acquire) {
                             break;
                         }
-                        match rx.recv_timeout(Duration::from_millis(100)) {
-                            Ok(()) => {}
+                        let request = match rx.recv_timeout(Duration::from_millis(100)) {
+                            Ok(value) => value,
                             Err(sync::RecvTimeoutError::Timeout) => continue,
                             Err(sync::RecvTimeoutError::Disconnected) => break,
-                        }
+                        };
                         let Some(raw) = source.frame(&stopped)? else {
                             break;
                         };
@@ -578,8 +582,27 @@ impl Capture {
                             break;
                         }
                         let source_us = crate::media_clock::source_us();
-                        let jpeg = encode_raw(&raw)?;
+                        let mut result = None;
+                        if let Some(req) = request
+                            && hardware_available
+                            && req.mode.size == [raw.mode.width, raw.mode.height]
+                        {
+                            match encoder.frame(req, source_us, Some(&raw.rgb)) {
+                                Ok(unit) => result = Some(unit),
+                                Err(_) => {
+                                    hardware_available = false;
+                                    encoder = Default::default();
+                                }
+                            }
+                        }
+                        let h264 = result.is_some();
+                        let (jpeg, source_us) = match result {
+                            Some(Some(unit)) => (unit.data, unit.pts),
+                            Some(None) => (Vec::new(), source_us),
+                            None => (encode_raw(&raw)?, source_us),
+                        };
                         let encoded = Encoded {
+                            h264,
                             source_us,
                             jpeg,
                             mode: raw.mode,
@@ -602,8 +625,14 @@ impl Capture {
         })
     }
     pub fn request(&self) -> Result<()> {
+        self.request_video(None)
+    }
+    pub fn request_video(
+        &self,
+        req: Option<crate::remote::video_rtp::EncodeRequest>,
+    ) -> Result<()> {
         self.request
-            .try_send(())
+            .try_send(req)
             .map_err(|_| anyhow!("摄像头采集线程不可用"))
     }
 }

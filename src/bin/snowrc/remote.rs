@@ -19,6 +19,9 @@ mod connection_status;
 mod window_ui;
 pub use connection_status::{Stage as ConnectionStage, Status as ConnectionStatus};
 
+#[path = "video_rtp.rs"]
+pub(crate) mod video_rtp;
+pub(crate) use video_rtp::media_api;
 const VIDEO: &str = "snowrc-video-v1";
 const CONTROL: &str = "snowrc-control-v1";
 const CAMERA: &str = "snowrc-camera-v1";
@@ -410,6 +413,20 @@ impl Viewer {
         self.last_modifiers = egui::Modifiers::NONE;
     }
 
+    fn media_age(&self) -> Duration {
+        if self.network_frames.h264.load(Ordering::Acquire) && !self.camera {
+            let latest = *self
+                .network_frames
+                .idle_at
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            return latest
+                .map_or(self.last_frame, |t| t.max(self.last_frame))
+                .elapsed();
+        }
+        self.last_frame.elapsed()
+    }
+
     fn stale_after(&self) -> Duration {
         Duration::from_secs(if self.camera { 30 } else { 5 })
     }
@@ -469,7 +486,7 @@ impl Viewer {
                                     if this.fullscreen
                                         && this.texture.is_some()
                                         && this.is_active()
-                                        && this.last_frame.elapsed() <= this.stale_after()
+                                        && this.media_age() <= this.stale_after()
                                     {
                                         egui::Color32::BLACK
                                     } else {
@@ -481,7 +498,7 @@ impl Viewer {
                         .show(ctx, |ui| {
                             let central_status = this.texture.is_none()
                                 || !this.is_active()
-                                || this.last_frame.elapsed() > this.stale_after();
+                                || this.media_age() > this.stale_after();
                             if this.fit || central_status {
                                 this.show(ui);
                             } else {
@@ -622,16 +639,31 @@ impl Viewer {
                 self.control = frame.control;
                 self.pending_presentation = frame.recording.clone();
                 self.last_frame = Instant::now();
-                match &mut self.texture {
-                    Some(texture) => {
-                        texture.set(frame.image.as_ref().clone(), egui::TextureOptions::LINEAR)
-                    }
-                    None => {
+                if frame.recording.as_ref().and_then(|f| f.gpu()).is_some() {
+                    if self
+                        .texture
+                        .as_ref()
+                        .is_none_or(|t| t.size() != frame.image.size)
+                    {
                         self.texture = Some(ui.ctx().load_texture(
-                            "remote_screen",
-                            frame.image.as_ref().clone(),
+                            "h264_screen",
+                            egui::ColorImage::new(frame.image.size, egui::Color32::BLACK),
                             egui::TextureOptions::LINEAR,
-                        ))
+                        ));
+                    }
+                } else {
+                    match &mut self.texture {
+                        Some(texture) => texture.set(
+                            egui::ImageData::Color(frame.image.clone()),
+                            egui::TextureOptions::LINEAR,
+                        ),
+                        None => {
+                            self.texture = Some(ui.ctx().load_texture(
+                                "remote_screen",
+                                egui::ImageData::Color(frame.image.clone()),
+                                egui::TextureOptions::LINEAR,
+                            ))
+                        }
                     }
                 }
             }
@@ -641,7 +673,7 @@ impl Viewer {
         }
         ui.ctx().request_repaint_after(self.pacer.delay());
         let status = self.status.borrow().clone();
-        let stalled = self.texture.is_some() && self.last_frame.elapsed() > self.stale_after();
+        let stalled = self.texture.is_some() && self.media_age() > self.stale_after();
         if self.texture.is_none()
             || matches!(
                 status.stage,
@@ -758,6 +790,15 @@ impl Viewer {
         } else {
             0.0
         };
+        let surface = self
+            .pending_presentation
+            .as_ref()
+            .and_then(|f| f.gpu())
+            .cloned();
+        let prepare = surface
+            .as_ref()
+            .map(|_| ui.painter().add(egui::Shape::Noop));
+        let uploaded = surface.as_ref().map(|_| Arc::new(AtomicBool::new(false)));
         let response = ui
             .horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
@@ -768,6 +809,25 @@ impl Viewer {
                 )
             })
             .inner;
+        if let (Some(idx), Some(surface), Some(uploaded)) = (prepare, surface, uploaded.clone()) {
+            let texture = texture.id();
+            let stats = self.network_frames.clone();
+            ui.painter().set(
+                idx,
+                egui::PaintCallback {
+                    rect: response.rect,
+                    callback: Arc::new(eframe::egui_glow::CallbackFn::new(move |_, painter| {
+                        let ok = painter
+                            .texture(texture)
+                            .is_some_and(|t| surface.paint(t.0.get()));
+                        uploaded.store(ok, Ordering::Release);
+                        if !ok {
+                            stats.gpu_failed.store(true, Ordering::Release);
+                        }
+                    })),
+                },
+            );
+        }
         if ui.is_rect_visible(response.rect)
             && let Some(mut frame) = self.pending_presentation.clone()
         {
@@ -780,14 +840,19 @@ impl Viewer {
                 callback: Arc::new(eframe::egui_glow::CallbackFn::new(move |_, _| {
                     // Runs after the preceding remote image has been processed
                     // by the real GL renderer, not during UI layout/sizing.
-                    sink.present(&frame);
+                    if uploaded
+                        .as_ref()
+                        .is_none_or(|ok| ok.load(Ordering::Acquire))
+                    {
+                        sink.present(&frame);
+                    }
                 })),
             });
         }
         let can_control = !self.camera
             && self.control
             && self.keyboard
-            && self.last_frame.elapsed() < Duration::from_secs(5);
+            && self.media_age() < Duration::from_secs(5);
         let (events, window_focused, modifiers) =
             ui.input(|state| (state.events.clone(), state.focused, state.modifiers));
         let quit = events.iter().any(|event| matches!(event, egui::Event::Key {key: egui::Key::Escape, pressed: true, modifiers, ..} if modifiers.shift));
@@ -981,6 +1046,31 @@ async fn monitor(
         }
         let _ = backend.record_path(id, peer, &mut previous).await;
         if let Some(frames) = frames {
+            use webrtc::stats::StatsReportType;
+            let report = peer.get_stats().await;
+            let selected = report
+                .reports
+                .values()
+                .filter_map(|stat| match stat {
+                    StatsReportType::CandidatePair(pair) if pair.nominated => Some(pair),
+                    _ => None,
+                })
+                .max_by_key(|p| p.last_packet_received_timestamp);
+            let rtt = selected
+                .filter(|p| p.responses_received > 0 && p.current_round_trip_time > 0.0)
+                .map(|p| p.current_round_trip_time * 1000.0);
+            let protocol = selected
+                .and_then(|p| report.reports.get(&p.local_candidate_id))
+                .and_then(|s| match s {
+                    StatsReportType::LocalCandidate(c) => Some(if c.relay_protocol.is_empty() {
+                        c.network_type.to_string()
+                    } else {
+                        c.relay_protocol.clone()
+                    }),
+                    _ => None,
+                });
+            *frames.protocol.lock().unwrap_or_else(|e| e.into_inner()) = protocol;
+            *frames.rtt_ms.lock().unwrap_or_else(|e| e.into_inner()) = rtt;
             *frames.relayed.lock().unwrap_or_else(|e| e.into_inner()) = previous;
         }
         sleep(POLL).await;
@@ -1063,12 +1153,28 @@ pub async fn view(
         io.status.clone(),
         last_picture.clone(),
     );
+    let tracks = video_rtp::subscribe(peer, backend.session(id).await?.h264).await?;
+    let info = Arc::new(video_rtp::StreamInfo::default());
+    let media = video_rtp::receive(
+        peer,
+        tracks,
+        info.clone(),
+        video.clone(),
+        io.frames.clone(),
+        io.status.clone(),
+        io.network_frames.clone(),
+        false,
+        last_picture.clone(),
+    );
+    let heartbeat = last_picture.clone();
     let qos_supported = io.network_supported.clone();
     let network_frames = io.network_frames.clone();
     let weak = Arc::downgrade(&video);
     let current_settings = io.settings.clone();
 
     video.on_message(Box::new(move |message| {
+        let info = info.clone();
+        let heartbeat = heartbeat.clone();
         let assembly = assembly.clone();
         let latest = latest.clone();
         let video = weak.clone();
@@ -1080,6 +1186,19 @@ pub async fn view(
         let network_frames = network_frames.clone();
         Box::pin(async move {
             if message.is_string {
+                if info.announce(&message.data) {
+                    return;
+                }
+                if message.data.as_ref() == b"snowrc-desktop-idle"
+                    && network_frames.h264.load(Ordering::Acquire)
+                {
+                    *network_frames
+                        .idle_at
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+                    *heartbeat.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+                    return;
+                }
                 if crate::network::supported(&message.data) {
                     qos_supported.send_replace(true);
                 }
@@ -1106,6 +1225,7 @@ pub async fn view(
                 .and_then(|mut state| state.push(&message.data));
             if let Some((jpeg, control)) = packet {
                 let requested = *settings.borrow();
+                network_frames.h264.store(false, Ordering::Release);
                 network_frames.received(jpeg.len());
                 latest.send_replace(Some((Arc::new(jpeg), control, Some(requested))));
                 if let Some(video) = video.upgrade() {
@@ -1127,6 +1247,7 @@ pub async fn view(
     io.status
         .send_replace(ConnectionStatus::phase(ConnectionStage::Picture));
     tokio::select! {
+        _ = async {media.await;std::future::pending::<()>().await} => Ok(()),
         result = decode => result,
         result = monitor(backend,id,peer,Some(&io.network_frames)) => result,
         result = async {
@@ -1198,10 +1319,8 @@ pub async fn share(
             }
         })
     }));
-    peer.set_remote_description(RTCSessionDescription::offer(
-        wait_for_signal(backend, id, false).await?,
-    )?)
-    .await?;
+    let offer = wait_for_signal(backend, id, false).await?;
+    let mut stream = video_rtp::Sender::accept_offer(peer, offer).await?;
     let sdp = local_sdp(peer, peer.create_answer(None).await?).await?;
     backend
         .change(Request::Answer { id: id.into(), sdp })
@@ -1238,12 +1357,20 @@ pub async fn share(
             }));
             // Settings travel on the video channel and are allowed in view-only
             // sessions too; they can never grant keyboard/mouse permission.
+            let stream_feedback=stream.as_ref().map(|s|s.feedback.clone());
             let network_settings=network.clone();
             video.on_message(Box::new(move |message| {
-                let video=display_video.clone();let settings=settings.clone();let acks=acks.clone();let network=network_settings.clone();
+                let stream_feedback=stream_feedback.clone();let video=display_video.clone();let settings=settings.clone();let acks=acks.clone();let network=network_settings.clone();
                 Box::pin(async move {
                     if !message.is_string || message.data.len()>512{return;}
                     if let Some(channel)=video.upgrade() && network.handle(&message.data,&channel).await{return;}
+                    if let Some(f)=stream_feedback {
+                        match message.data.as_ref(){
+                            b"snowrc-h264-fallback"=>{f.stop.store(true,Ordering::Release);return;}
+                            b"snowrc-h264-decoded"=>{f.confirmed.store(true,Ordering::Release);return;}
+                            _=>{}
+                        }
+                    }
                     if message.data.as_ref()==b"ack"{let _=acks.try_send(());}
                     else if message.data.as_ref()==b"snowrc-display-query"{if let Some(video)=video.upgrade(){let _=video.send_text("snowrc-display-v2").await;}}
                     else if let Ok(value)=serde_json::from_slice::<DisplaySettings>(&message.data) && value.valid(){settings.send_replace(value);}
@@ -1257,6 +1384,10 @@ pub async fn share(
                 let mut clock=crate::network::FrameClock::new();
                 let mut desktop_unavailable: Option<Instant> = None;
                 let mut reported_source = None;
+                let mut capture=stream.as_ref().map(|_|video_rtp::DesktopCapture::new());
+                let media_started=Instant::now();
+                let mut last_idle=Instant::now();
+                let mut last_bootstrap=Instant::now();
                 loop {
                     let cycle=Instant::now();
                     while ack.try_recv().is_ok(){pending.pop_front();}
@@ -1264,6 +1395,40 @@ pub async fn share(
                     if pending.front().is_some_and(|t|t.elapsed()>Duration::from_secs(5)){bail!("屏幕画面确认超时");}
                     let policy=network.policy();
                     let requested=*display_settings.borrow_and_update();
+                    if let (Some(sender),Some(worker))=(&mut stream,&capture) {
+                        let ready=sender.feedback.confirmed.load(Ordering::Acquire);
+                        if !sender.feedback.stop.load(Ordering::Acquire) && (ready || media_started.elapsed()<Duration::from_secs(5)) {
+                            let mut size=[requested.width,requested.height];
+                            if requested.adaptive_detail(policy) {
+                                let cap=network.feedback(false).max_width;
+                                if size[0]>cap {size=[cap, (size[1]*cap/size[0]).max(2)];}
+                            }
+                            let mode=video_rtp::EncodeMode{size,fps:network.fps(false).round().clamp(1.0,120.0) as u32};
+                            let mut request=sender.request(&network,false,mode);
+                            if !ready && last_bootstrap.elapsed()>=Duration::from_millis(350) {
+                                request.idr=true;last_bootstrap=Instant::now();
+                            }
+                            match worker.frame(request).await {
+                                Ok(Some(unit))=>{
+                                    last_idle=Instant::now();
+                                    let source=DesktopSource{desktop_pixels:unit.source};
+                                    if reported_source!=Some(source){video.send_text(serde_json::to_string(&source)?).await?;reported_source=Some(source);}
+                                    network.frame(false,unit.data.len());
+                                    sender.send(unit.data,unit.pts,access==Access::Control,&video,&network,false).await?;
+                                    clock.wait_rate(network.fps(false)).await;
+                                    continue;
+                                }
+                                Ok(None)=>{
+                                    if ready && last_idle.elapsed()>Duration::from_secs(1){
+                                        video.send_text("snowrc-desktop-idle").await?;last_idle=Instant::now();
+                                    }
+                                    clock.wait_rate(network.fps(false)).await;continue;
+                                }
+                                Err(_)=>{}
+                            }
+                        }
+                        capture=None;stream=None;
+                    }
                     let mut encode_policy=policy;encode_policy.smart_fps=false;encode_policy.desktop_fps=network.fps(false).ceil().clamp(1.0,120.0) as u8;
                     let mut settings=governor.settings(requested,encode_policy);
                     if requested.adaptive_detail(policy) { let cap=network.feedback(false).max_width;if settings.width>cap {settings.width=cap;settings.height=cap*9/16;} }
