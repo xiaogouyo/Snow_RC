@@ -565,7 +565,7 @@ impl Capture {
                     let _platform = Platform::new()?;
                     let source = Source::open(&id)?;
                     let mut encoder = crate::remote::video_rtp::EncodeState::default();
-                    let mut hardware_available = true;
+
                     loop {
                         if stopped.load(Ordering::Acquire) {
                             break;
@@ -584,15 +584,11 @@ impl Capture {
                         let source_us = crate::media_clock::source_us();
                         let mut result = None;
                         if let Some(req) = request
-                            && hardware_available
                             && req.mode.size == [raw.mode.width, raw.mode.height]
                         {
                             match encoder.frame(req, source_us, Some(&raw.rgb)) {
                                 Ok(unit) => result = Some(unit),
-                                Err(_) => {
-                                    hardware_available = false;
-                                    encoder = Default::default();
-                                }
+                                Err(error) => return Err(error.context("摄像头 H.264 编码失败")),
                             }
                         }
                         let h264 = result.is_some();

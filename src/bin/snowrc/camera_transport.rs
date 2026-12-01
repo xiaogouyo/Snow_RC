@@ -61,23 +61,15 @@ pub(super) async fn view(
         }
         std::future::pending::<()>().await
     };
-    let assembly = Arc::new(std::sync::Mutex::new(Assembly {
-        camera: true,
-        ..Default::default()
-    }));
-    let (latest, encoded) = watch::channel(None);
-    let decode = decode_stream(encoded, io.frames.clone(), io.status.clone(), clock.clone());
-    let weak = Arc::downgrade(&video);
+
     let status = io.status.clone();
 
     let qos_supported = io.network_supported.clone();
     let network_frames = io.network_frames.clone();
     video.on_message(Box::new(move |message| {
         let info = info.clone();
-        let assembly = assembly.clone();
-        let latest = latest.clone();
+
         let status = status.clone();
-        let weak = weak.clone();
 
         let qos_supported = qos_supported.clone();
         let network_frames = network_frames.clone();
@@ -108,15 +100,11 @@ pub(super) async fn view(
                 }
                 return;
             }
-            let frame = assembly.lock().ok().and_then(|mut a| a.push(&message.data));
-            if let Some((jpeg, _)) = frame {
-                network_frames.h264.store(false, Ordering::Release);
-                network_frames.received(jpeg.len());
-                latest.send_replace(Some((Arc::new(jpeg), false, None)));
-                if let Some(video) = weak.upgrade() {
-                    let _ = video.send_text("ack").await;
-                }
-            }
+            let stage = status.borrow().stage;
+            status.send_replace(ConnectionStatus::failure(
+                &anyhow!("摄像头对端发送了不支持的视频格式，请使用 H.264"),
+                stage,
+            ));
         })
     }));
     let sdp = local_sdp(peer, peer.create_offer(None).await?).await?;
@@ -134,7 +122,7 @@ pub(super) async fn view(
     tokio::select! {
         _=async{media.await;std::future::pending::<()>().await}=>Ok(()),
         _=audio=>Ok(()),
-        result=decode=>result,
+
         result=monitor(backend,id,peer,Some(&io.network_frames))=>result,
         result=async {
             timeout(Duration::from_secs(25),wait_open(&video)).await.context("对方版本不支持摄像头，请升级")??;
@@ -200,12 +188,11 @@ pub async fn share(
         .context("对方版本不支持摄像头，请升级")?
         .context("摄像头通道不可用")?;
     wait_open(&video).await?;
-    let (acks, mut ack) = mpsc::channel(32);
+
     let stream_feedback = stream.as_ref().map(|s| s.feedback.clone());
     let qos = network.clone();
     let weak_video = Arc::downgrade(&video);
     video.on_message(Box::new(move |message| {
-        let acks = acks.clone();
         let feedback = stream_feedback.clone();
         let qos = qos.clone();
         let weak_video = weak_video.clone();
@@ -231,9 +218,6 @@ pub async fn share(
             {
                 return;
             }
-            if message.is_string && message.data.as_ref() == b"ack" {
-                let _ = acks.try_send(());
-            }
         })
     }));
     // Only this function, reached after explicit camera consent, starts capture.
@@ -253,27 +237,9 @@ pub async fn share(
     let upload = async {
         let started = Instant::now();
         let mut announced = None;
-        let mut pending = std::collections::VecDeque::<Instant>::new();
         let mut clock = crate::network::FrameClock::new();
         loop {
-            while ack.try_recv().is_ok() {
-                pending.pop_front();
-            }
-            if pending.len() >= network.policy().in_flight(true) {
-                timeout(Duration::from_secs(60), ack.recv())
-                    .await
-                    .context("摄像头画面确认超时")?
-                    .context("摄像头通道已关闭")?;
-                pending.pop_front();
-            }
-            if pending
-                .front()
-                .is_some_and(|t| t.elapsed() > Duration::from_secs(60))
-            {
-                bail!("摄像头画面确认超时");
-            }
-
-            let mut frame = timeout(Duration::from_secs(15), capture.frames.recv())
+            let frame = timeout(Duration::from_secs(15), capture.frames.recv())
                 .await
                 .context("摄像头采集超时")?
                 .context("摄像头采集已结束")?
@@ -285,7 +251,7 @@ pub async fn share(
                     || (!sender.feedback.confirmed.load(Ordering::Acquire)
                         && started.elapsed() > Duration::from_secs(5)))
             {
-                stream = None;
+                bail!("摄像头 H.264 视频传输失败或首帧确认超时");
             }
             let native = frame.mode.frame_rate().unwrap_or(30.0);
             let mode = video_rtp::EncodeMode {
@@ -317,12 +283,10 @@ pub async fn share(
                 clock.wait_rate(network.fps(true).min(native)).await;
                 continue;
             }
-            pending.push_back(Instant::now());
-            frame.jpeg = crate::media_clock::stamp_at(frame.jpeg, frame.source_us);
-            network.frame(true, frame.jpeg.len());
-            send_chunks(&video, &frame.jpeg, Some(&network)).await?;
-            let native = frame.mode.frame_rate().unwrap_or(30.0);
-            clock.wait_rate(network.fps(true).min(native)).await;
+            ensure!(
+                started.elapsed() < Duration::from_secs(5),
+                "摄像头 H.264 编码器未输出视频，请检查显卡驱动"
+            );
         }
         #[allow(unreachable_code)]
         Ok::<(), anyhow::Error>(())
@@ -349,130 +313,24 @@ pub async fn share(
 }
 
 #[cfg(test)]
-pub(super) async fn send_frame(
-    video: &Arc<RTCDataChannel>,
-    jpeg: &[u8],
-    ack: &mut mpsc::Receiver<()>,
-) -> Result<()> {
-    while ack.try_recv().is_ok() {}
-    send_chunks(video, jpeg, None).await?;
-    timeout(Duration::from_secs(60), ack.recv())
-        .await
-        .context("摄像头画面确认超时")?
-        .context("摄像头通道已关闭")?;
-    Ok(())
-}
-async fn send_chunks(
-    video: &Arc<RTCDataChannel>,
-    jpeg: &[u8],
-    network: Option<&crate::network::Scheduler>,
-) -> Result<()> {
-    ensure!(
-        !jpeg.is_empty() && jpeg.len() <= camera::MAX_FRAME,
-        "摄像头帧大小异常"
-    );
-    let began = Instant::now();
-    let count = jpeg.len().div_ceil(CHUNK);
-    for (index, piece) in jpeg.chunks(CHUNK).enumerate() {
-        while video.buffered_amount().await > 512 * 1024 {
-            ensure!(
-                began.elapsed() < Duration::from_secs(60),
-                "摄像头传输超时，带宽不足以传输当前原生画质"
-            );
-            ensure!(
-                video.ready_state() == RTCDataChannelState::Open,
-                "摄像头通道已断开"
-            );
-            sleep(Duration::from_millis(10)).await;
-        }
-        let [low, high] = (index as u16).to_le_bytes();
-        let mut packet = vec![0, u8::from(index + 1 == count), low, high];
-        packet.extend_from_slice(piece);
-        if let Some(network) = network {
-            network.pace(true, packet.len(), video).await?;
-        }
-        video.send(&packet.into()).await?;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn encrypted_camera_channel_transfers_native_size_without_input() -> Result<()> {
+    async fn camera_rejects_legacy_video_before_capture() -> Result<()> {
         let pair = test_signaling::Pair::new(true).await?;
-        let api = APIBuilder::new().build();
-        let host = api.new_peer_connection(RTCConfiguration::default()).await?;
-        let caller = api.new_peer_connection(RTCConfiguration::default()).await?;
+        let caller = APIBuilder::new()
+            .build()
+            .new_peer_connection(Default::default())
+            .await?;
         let (stop, _) = watch::channel(false);
-        let (mut viewer, io) = Viewer::new_camera(stop);
-        let sent = Arc::new(AtomicBool::new(false));
-        let completed = sent.clone();
-        let fake_camera = async {
-            let (tx, mut rx) = mpsc::channel(1);
-            host.on_data_channel(Box::new(move |channel| {
-                let tx = tx.clone();
-                Box::pin(async move {
-                    if channel.label() == CAMERA {
-                        let _ = tx.try_send(channel);
-                    }
-                })
-            }));
-            host.set_remote_description(RTCSessionDescription::offer(
-                wait_for_signal(&pair.host, &pair.id, false).await?,
-            )?)
-            .await?;
-            let sdp = local_sdp(&host, host.create_answer(None).await?).await?;
-            pair.host
-                .change(Request::Answer {
-                    id: pair.id.clone(),
-                    sdp,
-                })
-                .await?;
-            let video = rx.recv().await.context("missing camera channel")?;
-            wait_open(&video).await?;
-            let (tx, mut ack) = mpsc::channel(1);
-            video.on_message(Box::new(move |message| {
-                let tx = tx.clone();
-                Box::pin(async move {
-                    if message.is_string && message.data.as_ref() == b"ack" {
-                        let _ = tx.try_send(());
-                    }
-                })
-            }));
-            let mut jpeg = Vec::new();
-            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 100).encode(
-                &vec![120; 2560 * 1440 * 3],
-                2560,
-                1440,
-                image::ExtendedColorType::Rgb8,
-            )?;
-            send_frame(&video, &jpeg, &mut ack).await?;
-            completed.store(true, Ordering::Release);
-            std::future::pending::<Result<()>>().await
-        };
-        let result=timeout(Duration::from_secs(40),async{
-            tokio::select! {
-                result=fake_camera=>{result?;bail!("synthetic camera ended early")},
-                result=view(&pair.viewer,&pair.id,&caller,io)=>{result?;bail!("camera viewer ended early")},
-                result=async {
-                    let frame=viewer.frames.wait_for(Option::is_some).await?;
-                    ensure!(frame.as_ref().unwrap().image.size==[2560,1440],"camera was resized");
-                    ensure!(!frame.as_ref().unwrap().control,"camera granted input");drop(frame);
-                    while !sent.load(Ordering::Acquire){sleep(Duration::from_millis(10)).await;}
-                    Ok(())
-                }=>result,
-            }
-        }).await;
-        let _ = host.close().await;
-        let _ = caller.close().await;
-        pair.host
-            .change(Request::End {
-                id: pair.id.clone(),
-            })
-            .await?;
-        result?
+        let (_viewer, io) = Viewer::new_camera(stop);
+        let error = view(&pair.viewer, &pair.id, &caller, io)
+            .await
+            .expect_err("legacy camera must be rejected");
+        caller.close().await?;
+        ensure!(error.to_string().contains("H.264"));
+        Ok(())
     }
 }

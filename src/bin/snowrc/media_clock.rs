@@ -21,6 +21,7 @@ pub fn source_us() -> u64 {
 pub fn stamp(jpeg: Vec<u8>) -> Vec<u8> {
     stamp_at(jpeg, source_us())
 }
+#[cfg(test)]
 pub fn stamp_at(jpeg: Vec<u8>, pts: u64) -> Vec<u8> {
     if !jpeg.starts_with(&[255, 216]) {
         return jpeg;

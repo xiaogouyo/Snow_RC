@@ -449,7 +449,11 @@ async fn connect(backend: &Backend, target: String, unattended: bool) -> Result<
 async fn host(backend: &Backend, unattended: bool) -> Result<()> {
     println!("Ready to receive connections. Press Ctrl+C to stop.");
     loop {
-        let pending: Vec<Session> = backend.call(Request::Pending { ready: None }).await?;
+        let pending: Vec<Session> = backend
+            .call(Request::Pending {
+                ready: unattended.then_some(snow_rc::protocol::Receiver::Desktop),
+            })
+            .await?;
         for session in pending {
             let accept = if session.unattended {
                 unattended

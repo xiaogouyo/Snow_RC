@@ -78,6 +78,7 @@ pub enum Request {
 pub enum Receiver {
     Desktop,
     Camera,
+    Disabled,
 }
 
 #[derive(Serialize, Deserialize)]

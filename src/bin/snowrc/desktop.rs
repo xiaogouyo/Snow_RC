@@ -1787,6 +1787,15 @@ impl eframe::App for Desktop {
             match result {
                 Ok(enabled) => {
                     self.unattended = enabled;
+                    if !enabled && let Some(backend) = self.backend.clone() {
+                        self.runtime.spawn(async move {
+                            let _ = backend
+                                .change(Request::Pending {
+                                    ready: Some(snow_rc::protocol::Receiver::Disabled),
+                                })
+                                .await;
+                        });
+                    }
                     if enabled {
                         self.startup_issue = None;
                     }

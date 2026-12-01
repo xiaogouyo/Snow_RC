@@ -106,7 +106,11 @@ impl Viewer {
                         policy.label(),
                         fps
                     ));
-                    ui.small(if self.network_frames.h264.load(Ordering::Acquire) { "H.264 / SRTP" } else { "JPEG / SCTP" });
+                    ui.small(if self.network_frames.h264.load(Ordering::Acquire) { "H.264 / SRTP" } else { "等待 H.264 视频" });
+                    if !self.network_frames.h264.load(Ordering::Acquire)
+                        && let Some(reason)=self.network_frames.codec_reason.lock().unwrap_or_else(|e|e.into_inner()).as_ref() {
+                        ui.small(reason);
+                    }
                     if let Some(rtt)=*self.network_frames.rtt_ms.lock().unwrap_or_else(|e|e.into_inner()){ui.small(format!("ICE RTT {rtt:.1} ms"));}
                     if let Some(protocol)=self.network_frames.protocol.lock().unwrap_or_else(|e|e.into_inner()).as_ref(){ui.small(protocol.to_ascii_uppercase());}
                     let (p99,longest)=self.recorder.sink.presentation_intervals();
@@ -772,7 +776,7 @@ impl Viewer {
                     ui.small(if self.network_frames.h264.load(Ordering::Acquire) {
                         "H.264 · 原生分辨率"
                     } else {
-                        "JPEG 质量 100 · 原生分辨率"
+                        "等待 H.264 视频"
                     });
                 });
             });
@@ -793,7 +797,7 @@ impl Viewer {
                 }
             }
         });
-        ui.small("清晰模式保留所选分辨率，带宽不足时降低实际帧率。");
+        ui.small("清晰模式保留所选分辨率，通过 H.264 码率适配上传带宽。");
         if settings != before {
             self.settings.send_replace(settings);
         }

@@ -9,6 +9,9 @@ use webrtc::data_channel::data_channel_state::RTCDataChannelState;
 
 #[path = "snowrc_windows.rs"]
 mod windows;
+pub(crate) fn ordinary_desktop() -> bool {
+    windows::ordinary_desktop()
+}
 pub(super) fn interactive_camera_desktop() -> bool {
     !windows::system_mode() && windows::default_desktop()
 }
@@ -31,7 +34,9 @@ mod audio_transport;
 mod camera_transport;
 pub use audio_transport::{HostAudio, HostState, host_audio_pair};
 pub use camera_transport::share as share_camera;
+#[cfg(test)]
 const CHUNK: usize = 12 * 1024;
+#[cfg(test)]
 const MAX_JPEG: usize = 12 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,6 +44,7 @@ pub(super) struct DesktopSource {
     desktop_pixels: [u32; 2],
 }
 
+#[cfg(test)]
 impl DesktopSource {
     fn output_size(self, settings: DisplaySettings) -> [u32; 2] {
         let [width, height] = self.desktop_pixels.map(u64::from);
@@ -100,12 +106,14 @@ struct Picture {
 }
 
 #[derive(Default)]
+#[cfg(test)]
 struct Assembly {
     jpeg: Vec<u8>,
     next: u16,
     camera: bool,
 }
 
+#[cfg(test)]
 impl Assembly {
     fn push(&mut self, packet: &[u8]) -> Option<(Vec<u8>, bool)> {
         let [mode, final_chunk, low, high, payload @ ..] = packet else {
@@ -144,6 +152,7 @@ impl Assembly {
     }
 }
 
+#[cfg(test)]
 fn decode_picture(
     bytes: impl AsRef<[u8]>,
     control: bool,
@@ -753,7 +762,7 @@ impl Viewer {
                                 if self.camera {
                                     "请让对方选择摄像头并确认允许共享。"
                                 } else {
-                                    "请让对方在 SnowRC 中选择仅观看或允许键鼠。"
+                                    "临时协助需对方确认。免确认连接请确保两端登录同一账号、被控端已开启无人值守且后台服务在线。"
                                 }
                             }
                             ConnectionStage::AuthorizedHost => {
@@ -1079,8 +1088,10 @@ async fn monitor(
 
 // Keep SCTP callbacks available for chunks, control messages and ACKs while
 // the blocking decoder runs. One pending JPEG bounds memory and frame age.
+#[cfg(test)]
 type EncodedPicture = (Arc<Vec<u8>>, bool, Option<DisplaySettings>);
 
+#[cfg(test)]
 async fn decode_stream(
     mut latest: watch::Receiver<Option<EncodedPicture>>,
     frames: watch::Sender<Option<Picture>>,
@@ -1144,15 +1155,7 @@ pub async fn view(
     }
     let video = peer.create_data_channel(VIDEO, None).await?;
     let control = peer.create_data_channel(CONTROL, None).await?;
-    let assembly = Arc::new(std::sync::Mutex::new(Assembly::default()));
     let last_picture = Arc::new(std::sync::Mutex::new(Instant::now()));
-    let (latest, encoded) = watch::channel(None);
-    let decode = decode_stream(
-        encoded,
-        io.frames.clone(),
-        io.status.clone(),
-        last_picture.clone(),
-    );
     let tracks = video_rtp::subscribe(peer, backend.session(id).await?.h264).await?;
     let info = Arc::new(video_rtp::StreamInfo::default());
     let media = video_rtp::receive(
@@ -1171,12 +1174,13 @@ pub async fn view(
     let network_frames = io.network_frames.clone();
     let weak = Arc::downgrade(&video);
     let current_settings = io.settings.clone();
+    let protocol_status = io.status.clone();
 
     video.on_message(Box::new(move |message| {
         let info = info.clone();
         let heartbeat = heartbeat.clone();
-        let assembly = assembly.clone();
-        let latest = latest.clone();
+        let protocol_status = protocol_status.clone();
+
         let video = weak.clone();
         let capabilities = io.capabilities.clone();
         let source = io.source.clone();
@@ -1186,6 +1190,16 @@ pub async fn view(
         let network_frames = network_frames.clone();
         Box::pin(async move {
             if message.is_string {
+                if let Ok(text) = std::str::from_utf8(&message.data)
+                    && let Some(reason) = text.strip_prefix("snowrc-codec:")
+                    && reason.len() <= 384
+                {
+                    *network_frames
+                        .codec_reason
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = Some(reason.into());
+                    return;
+                }
                 if info.announce(&message.data) {
                     return;
                 }
@@ -1219,19 +1233,11 @@ pub async fn view(
                 }
                 return;
             }
-            let packet = assembly
-                .lock()
-                .ok()
-                .and_then(|mut state| state.push(&message.data));
-            if let Some((jpeg, control)) = packet {
-                let requested = *settings.borrow();
-                network_frames.h264.store(false, Ordering::Release);
-                network_frames.received(jpeg.len());
-                latest.send_replace(Some((Arc::new(jpeg), control, Some(requested))));
-                if let Some(video) = video.upgrade() {
-                    let _ = video.send_text("ack").await;
-                }
-            }
+            let stage = protocol_status.borrow().stage;
+            protocol_status.send_replace(ConnectionStatus::failure(
+                &anyhow!("对端发送了不支持的视频格式，请使用 H.264"),
+                stage,
+            ));
         })
     }));
     let sdp = local_sdp(peer, peer.create_offer(None).await?).await?;
@@ -1248,7 +1254,7 @@ pub async fn view(
         .send_replace(ConnectionStatus::phase(ConnectionStage::Picture));
     tokio::select! {
         _ = async {media.await;std::future::pending::<()>().await} => Ok(()),
-        result = decode => result,
+
         result = monitor(backend,id,peer,Some(&io.network_frames)) => result,
         result = async {
             wait_open(&video).await?;
@@ -1380,16 +1386,16 @@ pub async fn share(
             let mut held = windows::Input::default();
             let upload = async {
                 let mut pending=std::collections::VecDeque::<Instant>::new();
-                let mut governor=crate::network::Governor::new();
+
                 let mut clock=crate::network::FrameClock::new();
-                let mut desktop_unavailable: Option<Instant> = None;
+
                 let mut reported_source = None;
-                let mut capture=stream.as_ref().map(|_|video_rtp::DesktopCapture::new());
+                let capture=stream.as_ref().map(|_|video_rtp::DesktopCapture::new());
                 let media_started=Instant::now();
                 let mut last_idle=Instant::now();
                 let mut last_bootstrap=Instant::now();
                 loop {
-                    let cycle=Instant::now();
+
                     while ack.try_recv().is_ok(){pending.pop_front();}
                     if pending.len()>=network.policy().in_flight(false){timeout(Duration::from_secs(5),ack.recv()).await.context("屏幕画面确认超时")?.context("屏幕通道已关闭")?;pending.pop_front();}
                     if pending.front().is_some_and(|t|t.elapsed()>Duration::from_secs(5)){bail!("屏幕画面确认超时");}
@@ -1424,43 +1430,20 @@ pub async fn share(
                                     }
                                     clock.wait_rate(network.fps(false)).await;continue;
                                 }
-                                Err(_)=>{}
+                                Err(error)=>{
+                                    let reason=format!("snowrc-codec:H.264 采集或编码失败：{error:#}");
+                                    video.send_text(reason.chars().take(128).collect::<String>()).await?;
+                                }
                             }
                         }
-                        capture=None;stream=None;
+                        if sender.feedback.stop.load(Ordering::Acquire) {
+                            video.send_text("snowrc-codec:H.264 接收端解码或呈现失败").await?;
+                        } else if !ready && media_started.elapsed()>=Duration::from_secs(5) {
+                            video.send_text("snowrc-codec:H.264 首帧确认超时").await?;
+                        }
+
                     }
-                    let mut encode_policy=policy;encode_policy.smart_fps=false;encode_policy.desktop_fps=network.fps(false).ceil().clamp(1.0,120.0) as u8;
-                    let mut settings=governor.settings(requested,encode_policy);
-                    if requested.adaptive_detail(policy) { let cap=network.feedback(false).max_width;if settings.width>cap {settings.width=cap;settings.height=cap*9/16;} }
-                    let source_us=crate::media_clock::source_us();
-                    let (frame, source) = match tokio::task::spawn_blocking(move||windows::jpeg_with(settings)).await? {
-                        Ok(frame) => { desktop_unavailable=None; frame },
-                        Err(error) if windows::system_mode() => {
-                            let since=desktop_unavailable.get_or_insert_with(Instant::now);
-                            if since.elapsed()>Duration::from_secs(15){return Err(error.context("Windows 输入桌面持续不可用"));}
-                            sleep(Duration::from_millis(100)).await;
-                            continue;
-                        },
-                        Err(error) => return Err(error),
-                    };
-                    if reported_source != Some(source) {
-                        video.send_text(serde_json::to_string(&source)?).await?;
-                        reported_source = Some(source);
-                    }
-                    let frame=crate::media_clock::stamp_at(frame,source_us);
-                    network.frame(false,frame.len());
-                    governor.observe(requested,frame.len(),cycle.elapsed(),network.desktop_budget(encode_policy.desktop_fps),encode_policy);
-                    ensure!(frame.len() <= MAX_JPEG, "屏幕画面超过传输上限");
-                    pending.push_back(Instant::now());
-                    let count = frame.len().div_ceil(CHUNK);
-                    for (index, piece) in frame.chunks(CHUNK).enumerate() {
-                        let [low,high] = (index as u16).to_le_bytes();
-                        let mut packet = vec![u8::from(access == Access::Control),u8::from(index+1 == count),low,high];
-                        packet.extend_from_slice(piece);
-                        network.pace(false,packet.len(),&video).await?;
-                        video.send(&packet.into()).await?;
-                    }
-                    clock.wait_rate(network.fps(false)).await;
+                    bail!("H.264 视频不可用，请检查被控端显卡驱动及两端版本");
                 }
             };
             tokio::select! {

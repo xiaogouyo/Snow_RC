@@ -332,9 +332,7 @@ impl Drop for Sender {
 impl Sender {
     pub async fn accept_offer(peer: &RTCPeerConnection, offer: String) -> Result<Option<Self>> {
         if !offer.lines().any(|line| line.starts_with("m=video ")) {
-            peer.set_remote_description(RTCSessionDescription::offer(offer)?)
-                .await?;
-            return Ok(None);
+            bail!("对端未提供 H.264 视频轨，请升级两端客户端");
         }
         let track = Arc::new(TrackLocalStaticRTP::new(
             codec(),
@@ -640,6 +638,14 @@ pub(super) async fn subscribe(
     enabled: bool,
 ) -> Result<mpsc::Receiver<Arc<TrackRemote>>> {
     let (tx, rx) = mpsc::channel(1);
+    ensure!(
+        enabled,
+        "被控端未启用 H.264 视频，请升级客户端并检查后台服务版本"
+    );
+    ensure!(
+        tokio::task::spawn_blocking(|| Decoder::new().is_some()).await?,
+        "本机 H.264 解码器不可用，请检查显卡驱动"
+    );
     if enabled && tokio::task::spawn_blocking(|| Decoder::new().is_some()).await? {
         peer.add_transceiver_from_kind(
             RTPCodecType::Video,
@@ -678,6 +684,7 @@ pub(super) async fn receive(
     let (tx, mut rx) = mpsc::channel::<(Vec<u8>, u64, bool)>(2);
     let counts = stats.clone();
     let flags = info.clone();
+    let failed_status = status.clone();
     let last_output = clock.clone();
     let (painted, mut decoded) = watch::channel(false);
     let worker = tokio::task::spawn_blocking(move || -> Result<()> {
@@ -745,6 +752,11 @@ pub(super) async fn receive(
     };
     tokio::select! {_=worker=>{},_=packets=>{}}
     info.enabled.store(false, Ordering::Release);
+    let stage = failed_status.borrow().stage;
+    failed_status.send_replace(ConnectionStatus::failure(
+        &anyhow!("H.264 视频解码、呈现或数据接收中断，请检查显卡驱动和网络"),
+        stage,
+    ));
     let _ = video.send_text("snowrc-h264-fallback").await;
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -775,7 +787,14 @@ impl EncodeState {
         rgb: Option<&[u8]>,
     ) -> Result<Option<EncodedUnit>> {
         let mut idr = req.idr;
-        if self.current.as_ref().is_none_or(|v| v.0 != req.mode) {
+        // Focus and refresh feedback change the capture cadence frequently.
+        // Retain the reference chain when pixel dimensions are unchanged.
+        // Per-frame source timestamps carry the actual variable cadence.
+        if self
+            .current
+            .as_ref()
+            .is_none_or(|v| v.0.size != req.mode.size)
+        {
             self.current = None;
             let encoder = Encoder::new(req.mode.size, req.mode.fps, req.bitrate, rgb.is_some())?;
             self.current = Some((req.mode, encoder, req.bitrate));
@@ -811,9 +830,18 @@ impl DesktopCapture {
             tokio::sync::oneshot::Sender<Result<Option<EncodedUnit>>>,
         )>(1);
         tokio::task::spawn_blocking(move || {
+            let _desktop = match windows::DesktopGuard::attach() {
+                Ok(guard) => guard,
+                Err(error) => {
+                    while let Some((_, result)) = rx.blocking_recv() {
+                        let _ = result.send(Err(anyhow!("无法附加交互桌面：{error:#}")));
+                    }
+                    return;
+                }
+            };
             let mut state = EncodeState::default();
             while let Some((req, result)) = rx.blocking_recv() {
-                if !interactive_camera_desktop() {
+                if !windows::ordinary_desktop() {
                     let _ = result.send(Err(anyhow!("普通交互桌面已切换")));
                     break;
                 }
@@ -970,7 +998,10 @@ mod tests {
             rgb.fill(if n % 2 == 0 { 160 } else { 32 });
             if let Some(frame) = enc.frame(
                 EncodeRequest {
-                    mode,
+                    mode: EncodeMode {
+                        fps: if n % 2 == 0 { 30 } else { 60 },
+                        ..mode
+                    },
                     bitrate: 6_000_000,
                     idr: n == 0,
                 },
@@ -982,6 +1013,11 @@ mod tests {
                     shown += 1;
                 }
             }
+            assert_eq!(
+                enc.current.as_ref().unwrap().0.fps,
+                30,
+                "cadence change rebuilt encoder"
+            );
             std::thread::sleep(Duration::from_millis(16));
         }
         ensure!(shown >= 100, "only {shown} synthetic frames decoded");
@@ -1060,9 +1096,13 @@ mod loopback {
         result?
     }
     #[tokio::test]
-    async fn authenticated_h264_and_legacy_jpeg_reach_normal_viewers() -> Result<()> {
+    async fn h264_reaches_normal_viewers_and_legacy_video_is_rejected() -> Result<()> {
         transfer(true, false).await?;
         transfer(true, true).await?;
-        transfer(false, false).await
+        let error = transfer(false, false)
+            .await
+            .expect_err("legacy video must be rejected");
+        ensure!(error.to_string().contains("H.264"));
+        Ok(())
     }
 }

@@ -330,6 +330,7 @@ impl Scheduler {
         s.demand[usize::from(camera)] = Some(now);
         (Self::rate(&s, camera, now) * 8.0) as u32
     }
+    #[cfg(test)]
     pub fn desktop_budget(&self, fps: u8) -> f64 {
         let s = self.0.lock().unwrap_or_else(|e| e.into_inner());
         Self::rate(&s, false, Instant::now()) / f64::from(fps.max(1))
@@ -391,12 +392,14 @@ impl Drop for Lease {
     }
 }
 
+#[cfg(test)]
 pub struct Governor {
     requested: Option<crate::remote::DisplaySettings>,
     effective: crate::remote::DisplaySettings,
     last: Instant,
     good: u32,
 }
+#[cfg(test)]
 impl Governor {
     pub fn new() -> Self {
         Self {
@@ -411,7 +414,7 @@ impl Governor {
         requested: crate::remote::DisplaySettings,
         policy: Policy,
     ) -> crate::remote::DisplaySettings {
-        if self.requested != Some(requested) || !requested.adaptive_detail(policy) {
+        if self.requested != Some(requested) || !policy.adaptive_desktop {
             self.requested = Some(requested);
             self.good = 0;
             self.effective = requested;
@@ -426,7 +429,7 @@ impl Governor {
         budget: f64,
         policy: Policy,
     ) {
-        if !requested.adaptive_detail(policy) {
+        if !policy.adaptive_desktop {
             return;
         }
         let slow = bytes as f64 > budget * 0.9
@@ -439,7 +442,7 @@ impl Governor {
             self.last = Instant::now();
             if self.effective.quality > 30 {
                 self.effective.quality = self.effective.quality.saturating_sub(5).max(30);
-            } else if self.effective.width > 640 {
+            } else if requested.adaptive_detail(policy) && self.effective.width > 640 {
                 (self.effective.width, self.effective.height) = match self.effective.width {
                     1920 => (1600, 900),
                     1600 => (1280, 720),
@@ -473,6 +476,7 @@ pub struct Frames {
     pub(super) idle_at: Mutex<Option<Instant>>,
     pub(super) rtt_ms: Mutex<Option<f64>>,
     pub(super) protocol: Mutex<Option<String>>,
+    pub(super) codec_reason: Mutex<Option<String>>,
     arrivals: Mutex<VecDeque<(Instant, usize)>>,
     native_fps: Mutex<Option<f64>>,
     pub(super) relayed: Mutex<Option<bool>>,
@@ -932,6 +936,38 @@ mod tests {
                 Policy {
                     adaptive_desktop: false,
                     ..p
+                }
+            ),
+            requested
+        );
+    }
+    #[test]
+    fn clear_jpeg_reduces_byte_cost_without_changing_selected_resolution() {
+        let mut governor = Governor::new();
+        let requested = crate::remote::DisplaySettings::default();
+        let policy = Policy::default();
+        governor.settings(requested, policy);
+        for _ in 0..15 {
+            governor.last = Instant::now() - Duration::from_secs(1);
+            governor.observe(
+                requested,
+                200_000,
+                Duration::from_millis(10),
+                25_000.0,
+                policy,
+            );
+            assert_eq!(
+                [governor.effective.width, governor.effective.height],
+                [1920, 1080]
+            );
+        }
+        assert!(governor.settings(requested, policy).quality < requested.quality);
+        assert_eq!(
+            governor.settings(
+                requested,
+                Policy {
+                    adaptive_desktop: false,
+                    ..policy
                 }
             ),
             requested

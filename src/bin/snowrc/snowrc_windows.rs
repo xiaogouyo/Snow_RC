@@ -18,6 +18,14 @@ pub fn system_mode() -> bool {
 }
 
 pub fn default_desktop() -> bool {
+    input_desktop(system_mode())
+}
+
+pub(super) fn ordinary_desktop() -> bool {
+    input_desktop(false)
+}
+
+fn input_desktop(allow_secure: bool) -> bool {
     unsafe {
         let desktop = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS);
         if desktop.is_null() {
@@ -41,18 +49,18 @@ pub fn default_desktop() -> bool {
         );
         ok != 0
             && (name.eq_ignore_ascii_case("Default")
-                || (system_mode() && name.eq_ignore_ascii_case("Winlogon")))
+                || (allow_secure && name.eq_ignore_ascii_case("Winlogon")))
     }
 }
 
 /// A fresh capture/input worker attaches only for the native call, and restores
 /// its original desktop before returning to Tokio's shared blocking pool.
-struct DesktopGuard {
+pub(super) struct DesktopGuard {
     original: HDESK,
     input: HDESK,
 }
 impl DesktopGuard {
-    fn attach() -> Result<Self> {
+    pub(super) fn attach() -> Result<Self> {
         ensure!(default_desktop(), "Windows 输入桌面暂不可用");
         if !system_mode() {
             return Ok(Self {
@@ -92,6 +100,7 @@ impl Drop for DesktopGuard {
     }
 }
 
+#[cfg(test)]
 struct Capture {
     screen: HDC,
     memory: HDC,
@@ -99,6 +108,7 @@ struct Capture {
     original: HGDIOBJ,
 }
 
+#[cfg(test)]
 impl Drop for Capture {
     fn drop(&mut self) {
         unsafe {
@@ -119,8 +129,10 @@ impl Drop for Capture {
 }
 
 // Capture borrows a Tokio worker. Restore its previous coordinate system on every exit.
+#[cfg(test)]
 struct PhysicalPixels(DPI_AWARENESS_CONTEXT);
 
+#[cfg(test)]
 impl PhysicalPixels {
     fn enter() -> Result<Self> {
         let previous =
@@ -130,6 +142,7 @@ impl PhysicalPixels {
     }
 }
 
+#[cfg(test)]
 impl Drop for PhysicalPixels {
     fn drop(&mut self) {
         unsafe {
@@ -138,6 +151,7 @@ impl Drop for PhysicalPixels {
     }
 }
 
+#[cfg(test)]
 pub(super) fn jpeg_with(
     settings: super::DisplaySettings,
 ) -> Result<(Vec<u8>, super::DesktopSource)> {

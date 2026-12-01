@@ -600,6 +600,14 @@ async fn same_account_authorization_and_data_channel() -> Result<()> {
         StatusCode::OK,
     )
     .await?;
+    api.expect(
+        Some(&host),
+        Request::Pending {
+            ready: Some(snow_rc::protocol::Receiver::Desktop),
+        },
+        StatusCode::OK,
+    )
+    .await?;
     let approved: Session = serde_json::from_value(
         api.expect(
             Some(&caller),

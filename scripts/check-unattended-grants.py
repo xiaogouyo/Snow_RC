@@ -59,43 +59,35 @@ def check(server, folder, client_tests):
             assert rpc(c, "session", id=s["id"])["status"] == "approved"
             return s
 
-        rpc(h, "trust", device=controller["device"], enabled=True, camera=True)
         assert_attended(begin(False))
-        assert_attended(begin(True))
-        # The host's first desktop heartbeat can arrive after Begin. Only an
-        # opted-in, already granted request for that same medium can be claimed.
         late = begin(False)
-        assert not late["unattended"]
         rpc(h, "pending", ready="camera")
         assert not rpc(c, "session", id=late["id"])["unattended"]
         rpc(h, "pending", ready="desktop")
         assert rpc(c, "session", id=late["id"])["unattended"]
         end(late)
-        rpc(h, "trust", device=controller["device"], enabled=False)
-        rpc(h, "pending", ready="desktop")
-        rpc(h, "pending", ready="camera")
-        assert_attended(begin(False))
-        rpc(h, "trust", device=controller["device"], enabled=True)  # v0.0.35
-        end(approved(False))
-        assert_attended(begin(True))
-        assert rpc(h, "trust", device=controller["device"], enabled=True, camera=True)["camera"]
-        assert_attended(begin(True, other["token"]))
         desktop, camera = approved(False), approved(True)
-        rpc(h, "trust", device=controller["device"], enabled=True, camera=False)
-        assert rpc(c, "session", id=camera["id"])["status"] == "closed"
-        assert rpc(c, "session", id=desktop["id"])["status"] == "approved"
-        assert_attended(begin(True))
-        rpc(h, "trust", device=controller["device"], enabled=True, camera=True)
-        camera = approved(True)
-        rpc(h, "trust", device=controller["device"], enabled=False)
-        for s in (desktop, camera):
-            assert rpc(c, "session", id=s["id"])["status"] == "closed"
+        # Any other device of this account also qualifies without a trust row.
+        extra = begin(False, other["token"])
+        assert extra["unattended"]
+        end(extra)
+        with closing(sqlite3.connect(db)) as connection:
+            assert connection.execute("SELECT count(*) FROM trust").fetchone()[0] == 0
+        rpc(h, "pending", ready="disabled")
+        for session in (desktop, camera):
+            assert rpc(c, "session", id=session["id"])["status"] == "closed"
         assert_attended(begin(False))
         assert_attended(begin(True))
-        rpc(h, "trust", device=controller["device"], enabled=True, camera=True)
-        with closing(sqlite3.connect(db)) as connection:
-            # The explicit grant is stored for this pair of devices.
-            assert connection.execute("SELECT count(*) FROM camera_trust").fetchone()[0] == 1
+        rpc(h, "pending", ready="desktop")
+        with closing(sqlite3.connect(db)) as connection, connection:
+            connection.execute("INSERT INTO accounts VALUES (?,?)", ("other@example.test", digest))
+        foreign = rpc(None, "login", email="other@example.test", password=password, name="Foreign")
+        try:
+            begin(False, foreign["token"])
+        except HTTPError as failure:
+            assert failure.code == 403
+        else:
+            raise AssertionError("cross-account unattended request succeeded")
         visitor = rpc(None, "guest", guest=True, name="Visitor")
         try:
             rpc(visitor["token"], "begin", guest=True, target=host["device"],
@@ -103,9 +95,9 @@ def check(server, folder, client_tests):
         except HTTPError as failure:
             assert failure.code == 403
         else:
-            raise AssertionError("guest used a device grant")
-        print("PASS: legacy desktop grant, explicit camera grant, parallel media, "
-              "same-name device isolation, active-session revocation and guest isolation.")
+            raise AssertionError("guest used unattended access")
+        print("PASS: same-account desktop and camera without per-device grants, late readiness, "
+              "disable ends sessions, different-account and guest isolation.")
         if client_tests:
             pair = json.dumps(dict(address=address, host=host, viewer=controller))
             for name, flags in [

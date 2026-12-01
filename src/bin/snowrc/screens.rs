@@ -1309,17 +1309,14 @@ impl Desktop {
                 }));
             }
             for (y, label) in [
-                (
-                    831.0,
-                    "开启后，本机随 Windows 启动并接收已授权同账号设备的桌面连接，无需逐次确认。",
-                ),
+                (831.0, "开启后，同一账号下的设备可免确认连接本机。"),
                 (
                     855.0,
                     "关闭主界面、锁屏或注销后仍可连接本机。关闭开机自启会同时关闭本机无人值守。",
                 ),
                 (
                     879.0,
-                    "在「设置 → 访问授权」管理控制端。共享摄像头时本机窗口须可见，麦克风需单独确认。",
+                    "同账号设备自动获得无人值守访问权限。共享摄像头时本机窗口须可见，麦克风需单独确认。",
                 ),
             ] {
                 text(ui, o + egui::vec2(0.0, y), label, 12.0, MUTED, false);
@@ -2327,7 +2324,7 @@ impl Desktop {
         ui.add_space(6.0);
         ui.colored_label(
             MUTED,
-            "选择允许访问本机的同账号设备。授权在本机开启无人值守时生效。",
+            "开启本机无人值守后，同账号设备自动允许访问，无需逐台授权。",
         );
         ui.add_space(14.0);
         let backend = self.backend.clone();
@@ -2351,50 +2348,18 @@ impl Desktop {
             ui.colored_label(MUTED, "暂无其他同账号设备");
             return;
         }
-        let can_grant = self.actions.is_none() && !self.any_activity();
-        let mut revoke = None;
         for device in peers {
-            ui.push_id(&device.id, |ui| {
-                ui.separator();
-                ui.add_space(6.0);
-                ui.label(RichText::new(&device.name).strong().color(INK));
-                ui.label(RichText::new(&device.id).size(12.0).color(MUTED));
-                ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .add_enabled(can_grant, egui::Link::new("授权此设备"))
-                        .clicked()
-                    {
-                        self.trust = Some((device.id.clone(), device.name.clone()));
-                    }
-                    if ui
-                        .add_enabled(self.actions.is_none(), egui::Link::new("撤销授权"))
-                        .clicked()
-                    {
-                        revoke = Some(device.id.clone());
-                    }
-                });
-                ui.add_space(6.0);
+            ui.separator();
+            ui.label(RichText::new(&device.name).strong().color(INK));
+            ui.label(RichText::new(&device.id).size(12.0).color(MUTED));
+            ui.label(if self.unattended {
+                "同账号免确认访问已开启"
+            } else {
+                "请在通用设置开启本机无人值守"
             });
-        }
-        if let Some(device) = revoke {
-            let backend = backend.clone();
-            self.start(
-                async move {
-                    backend
-                        .change(Request::Trust {
-                            device,
-                            enabled: false,
-                            camera: false,
-                        })
-                        .await?;
-                    Ok("已撤销无人值守授权。".into())
-                },
-                "正在撤销…",
-            );
         }
     }
 }
-
 #[cfg(test)]
 mod device_page_tests {
     use super::*;
@@ -2546,17 +2511,12 @@ mod device_page_tests {
             "本机访问授权",
             "Notebook",
             "other-id",
-            "授权此设备",
-            "撤销授权",
+            "请在通用设置开启本机无人值守",
         ] {
             assert!(access.iter().any(|(s, _)| s == label), "missing {label}");
         }
         assert!(!access.iter().any(|(s, _)| s == "own-id"));
-        click_label(&mut desktop, &access, "授权此设备");
-        assert_eq!(
-            desktop.trust.take(),
-            Some(("other-id".into(), "Notebook".into()))
-        );
+        assert!(desktop.trust.is_none());
         desktop.guest = true;
         let guest = settings(&mut desktop, vec![]);
         assert!(guest.iter().any(|(s, _)| s == "登录账号以管理授权设备"));
@@ -2573,6 +2533,10 @@ mod paste_ui_tests {
         use egui::{Event, ImeEvent};
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let mut app = Desktop::new(runtime.handle().clone());
+        // Isolate input submission from startup auto-login using a saved profile.
+        if let Some(task) = app.auth.take() {
+            task.abort();
+        }
         for mode in [AccountForm::Login, AccountForm::Register] {
             app.account_form = Some(mode);
             for (field, suffix) in [("account_email", "@qq.com"), ("account_password", "密码")] {

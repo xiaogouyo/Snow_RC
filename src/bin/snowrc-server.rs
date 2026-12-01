@@ -416,7 +416,7 @@ impl Store {
                 Ok(Json(json!({"camera": enabled && camera})))
             }
             Request::Begin {
-                prefer_grant,
+                prefer_grant: _,
                 target,
                 unattended,
                 camera,
@@ -425,22 +425,13 @@ impl Store {
                     return Err(BAD);
                 }
                 self.same_account(&target, email, time)?;
-                if unattended
-                    && !self.db.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM trust WHERE target=? AND caller=?)",
-                        params![target, device],
-                        |row| row.get(0),
-                    )?
-                {
+                let ready: bool = self.db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM receiver_presence WHERE device=?1 AND camera=?2 AND seen>?3)",
+                    params![target, camera, time-10], |row| row.get(0))?;
+                if unattended && !ready {
                     return Err(DENIED);
                 }
-                // Only the authenticated target advertises readiness. Old desktop-only grants
-                // carry no camera permission, even if both devices use the same account.
-                let unattended = unattended || prefer_grant && self.db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM receiver_presence p JOIN trust t ON t.target=p.device
-                     WHERE p.device=?1 AND t.caller=?2 AND p.camera=?3 AND p.seen>?4
-                     AND (?3=0 OR EXISTS(SELECT 1 FROM camera_trust c WHERE c.target=t.target AND c.caller=t.caller)))",
-                    params![target, device, camera, time-10], |row| row.get::<_,bool>(0))?;
+                let unattended = ready;
                 if self.db.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE target=?1 AND caller=?2 AND status<2 AND expires>?3 AND COALESCE((SELECT camera FROM session_media WHERE session=sessions.id),0)=?4)", params![target,device,time,camera], |row| row.get(0))? { return Err(CONFLICT); }
                 self.db
                     .execute("DELETE FROM sessions WHERE expires<?", [time - 86400])?;
@@ -454,18 +445,28 @@ impl Store {
                     "INSERT INTO session_media VALUES (?,?)",
                     params![id, camera],
                 )?;
-                if prefer_grant && !unattended {
+                if !unattended {
                     // The authorized receiver may send its first heartbeat just
                     // after Begin, especially after a service/server restart.
-                    tx.execute("INSERT INTO grant_requests SELECT ?1 WHERE EXISTS
-                        (SELECT 1 FROM trust WHERE target=?2 AND caller=?3)
-                        AND (?4=0 OR EXISTS(SELECT 1 FROM camera_trust WHERE target=?2 AND caller=?3))",
-                        params![id,target,device,camera])?;
+                    // Retain the caller's preference while permission is pending.
+                    // Pending still verifies the authenticated target's readiness
+                    // and the current per-device grants before promotion.
+                    tx.execute("INSERT INTO grant_requests VALUES (?)", [&id])?;
                 }
                 tx.commit()?;
                 Ok(Json(json!(self.session(&id, device, time)?)))
             }
             Request::Pending { ready } => {
+                if matches!(ready, Some(snow_rc::protocol::Receiver::Disabled)) {
+                    if guest {
+                        return Err(DENIED);
+                    }
+                    let tx = self.db.unchecked_transaction()?;
+                    tx.execute("DELETE FROM receiver_presence WHERE device=?", [device])?;
+                    tx.execute("UPDATE sessions SET status=2,offer=NULL,answer=NULL WHERE target=? AND unattended=1 AND status<2", [device])?;
+                    tx.commit()?;
+                    return Ok(Json(json!([])));
+                }
                 if let Some(receiver) = ready {
                     if guest {
                         return Err(DENIED);
@@ -477,8 +478,7 @@ impl Store {
                     tx.execute("UPDATE sessions SET unattended=1 WHERE target=?1 AND status=0
                         AND expires>?2 AND unattended=0 AND id IN (SELECT session FROM grant_requests)
                         AND EXISTS(SELECT 1 FROM session_media WHERE session=sessions.id AND camera=?3)
-                        AND EXISTS(SELECT 1 FROM trust t WHERE t.target=?1 AND t.caller=sessions.caller)
-                        AND (?3=0 OR EXISTS(SELECT 1 FROM camera_trust c WHERE c.target=?1 AND c.caller=sessions.caller))",
+                        AND EXISTS(SELECT 1 FROM devices c JOIN devices h ON c.email=h.email WHERE c.id=sessions.caller AND h.id=?1 AND c.expires>?2 AND h.expires>?2)",
                         params![device,time,camera])?;
                     tx.commit()?;
                 }
@@ -1253,7 +1253,7 @@ mod camera_session_tests {
     }
 
     #[test]
-    fn unattended_desktop_requires_target_grant_and_revocation_ends_access() -> Result<()> {
+    fn same_account_unattended_needs_receiver_opt_in_and_disable_ends_access() -> Result<()> {
         let store = Store::new(
             Connection::open_in_memory()?,
             Config {
@@ -1283,6 +1283,32 @@ mod camera_session_tests {
             store.call(begin(), Some(&caller), false, ip).unwrap_err().0,
             StatusCode::FORBIDDEN
         );
+        let waiting: Session = serde_json::from_value(
+            store
+                .call(
+                    Request::Begin {
+                        prefer_grant: true,
+                        target: "host".into(),
+                        unattended: false,
+                        camera: false,
+                    },
+                    Some(&caller),
+                    false,
+                    ip,
+                )
+                .unwrap()
+                .0,
+        )?;
+        let ready = || Request::Pending {
+            ready: Some(snow_rc::protocol::Receiver::Desktop),
+        };
+        store.call(ready(), Some(&host), false, ip).unwrap();
+        assert!(
+            store
+                .session(&waiting.id, "host", now())
+                .unwrap()
+                .unattended
+        );
         let _ = store
             .call(
                 Request::Trust {
@@ -1295,6 +1321,65 @@ mod camera_session_tests {
                 ip,
             )
             .unwrap();
+        store.call(ready(), Some(&host), false, ip).unwrap();
+        assert!(
+            store
+                .session(&waiting.id, "host", now())
+                .unwrap()
+                .unattended,
+            "grant added after Begin must promote the existing request"
+        );
+        store
+            .call(Request::End { id: waiting.id }, Some(&caller), false, ip)
+            .unwrap();
+        store
+            .call(
+                Request::Pending {
+                    ready: Some(snow_rc::protocol::Receiver::Camera),
+                },
+                Some(&host),
+                false,
+                ip,
+            )
+            .unwrap();
+        let camera: Session = serde_json::from_value(
+            store
+                .call(
+                    Request::Begin {
+                        prefer_grant: true,
+                        target: "host".into(),
+                        unattended: false,
+                        camera: true,
+                    },
+                    Some(&caller),
+                    false,
+                    ip,
+                )
+                .unwrap()
+                .0,
+        )?;
+        assert!(
+            camera.unattended,
+            "same-account camera must not require per-device camera trust"
+        );
+        store
+            .call(Request::End { id: camera.id }, Some(&caller), false, ip)
+            .unwrap();
+        store
+            .db
+            .execute("INSERT INTO accounts VALUES ('other@example.test','!')", [])?;
+        let outsider = "z".repeat(64);
+        store.db.execute(
+            "INSERT INTO devices VALUES ('outsider','other@example.test','Outsider',?,?,?)",
+            params![token_hash(&outsider), now() + 3600, now()],
+        )?;
+        assert_eq!(
+            store
+                .call(begin(), Some(&outsider), false, ip)
+                .unwrap_err()
+                .0,
+            StatusCode::FORBIDDEN
+        );
         let session: Session =
             serde_json::from_value(store.call(begin(), Some(&caller), false, ip).unwrap().0)?;
         assert_eq!(
@@ -1331,10 +1416,8 @@ mod camera_session_tests {
         );
         let _ = store
             .call(
-                Request::Trust {
-                    device: "controller".into(),
-                    enabled: false,
-                    camera: false,
+                Request::Pending {
+                    ready: Some(snow_rc::protocol::Receiver::Disabled),
                 },
                 Some(&host),
                 false,
