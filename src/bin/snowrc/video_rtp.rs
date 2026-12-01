@@ -646,7 +646,7 @@ pub(super) async fn subscribe(
         tokio::task::spawn_blocking(|| Decoder::new().is_some()).await?,
         "本机 H.264 解码器不可用，请检查显卡驱动"
     );
-    if enabled && tokio::task::spawn_blocking(|| Decoder::new().is_some()).await? {
+    {
         peer.add_transceiver_from_kind(
             RTPCodecType::Video,
             Some(RTCRtpTransceiverInit {
@@ -753,10 +753,12 @@ pub(super) async fn receive(
     tokio::select! {_=worker=>{},_=packets=>{}}
     info.enabled.store(false, Ordering::Release);
     let stage = failed_status.borrow().stage;
-    failed_status.send_replace(ConnectionStatus::failure(
-        &anyhow!("H.264 视频解码、呈现或数据接收中断，请检查显卡驱动和网络"),
-        stage,
-    ));
+    if stage != ConnectionStage::Failed {
+        failed_status.send_replace(ConnectionStatus::failure(
+            &anyhow!("H.264 视频解码、呈现或数据接收中断，请检查显卡驱动和网络"),
+            stage,
+        ));
+    }
     let _ = video.send_text("snowrc-h264-fallback").await;
 }
 #[derive(Clone, Copy, PartialEq, Eq)]

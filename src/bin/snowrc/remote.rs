@@ -9,9 +9,7 @@ use webrtc::data_channel::data_channel_state::RTCDataChannelState;
 
 #[path = "snowrc_windows.rs"]
 mod windows;
-pub(crate) fn ordinary_desktop() -> bool {
-    windows::ordinary_desktop()
-}
+
 pub(super) fn interactive_camera_desktop() -> bool {
     !windows::system_mode() && windows::default_desktop()
 }
@@ -1199,6 +1197,13 @@ pub async fn view(
                         .codec_reason
                         .lock()
                         .unwrap_or_else(|e| e.into_inner()) = Some(reason.into());
+                    let stage = protocol_status.borrow().stage;
+                    if stage != ConnectionStage::Failed {
+                        protocol_status.send_replace(ConnectionStatus::failure(
+                            &anyhow!(reason.to_owned()),
+                            stage,
+                        ));
+                    }
                     return;
                 }
                 if info.announce(&message.data) {

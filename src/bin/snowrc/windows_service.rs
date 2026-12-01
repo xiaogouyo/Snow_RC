@@ -17,6 +17,8 @@ struct Owner {
     sid: String,
     #[serde(default)]
     bootstrap_version: u32,
+    #[serde(default)]
+    app_version: String,
 }
 const BOOTSTRAP_VERSION: u32 = 6;
 #[path = "system_host.rs"]
@@ -131,7 +133,10 @@ pub(super) fn initialized() -> bool {
             .ok()
             .and_then(|p| fs::read(p).ok())
             .and_then(|b| serde_json::from_slice::<Owner>(&b).ok())
-            .is_some_and(|o| o.bootstrap_version == BOOTSTRAP_VERSION)
+            .is_some_and(|o| service_version_matches(&o))
+}
+fn service_version_matches(owner: &Owner) -> bool {
+    owner.bootstrap_version == BOOTSTRAP_VERSION && owner.app_version == env!("CARGO_PKG_VERSION")
 }
 fn controls_available() -> bool {
     let Ok(sid) = owner() else { return false };
@@ -538,6 +543,7 @@ fn configure(sid: &str, install: bool) -> Result<()> {
         serde_json::to_vec(&Owner {
             sid: sid.into(),
             bootstrap_version: 0,
+            app_version: String::new(),
         })?,
     )?;
     // Retire the logon-only task; SCM now starts a console agent before logon.
@@ -617,6 +623,7 @@ fn configure(sid: &str, install: bool) -> Result<()> {
         serde_json::to_vec(&Owner {
             sid: sid.into(),
             bootstrap_version: BOOTSTRAP_VERSION,
+            app_version: env!("CARGO_PKG_VERSION").into(),
         })?,
     )?;
     Ok(())
@@ -675,6 +682,7 @@ fn privileged_setup(install: bool) -> Result<()> {
             serde_json::to_vec(&Owner {
                 sid,
                 bootstrap_version: BOOTSTRAP_VERSION,
+                app_version: env!("CARGO_PKG_VERSION").into(),
             })?,
         )?;
     } else if marker.exists() {
@@ -797,6 +805,19 @@ pub(crate) fn entry() -> Result<bool> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn old_service_metadata_requires_refresh_even_when_bootstrap_matches() {
+        let old: Owner = serde_json::from_value(serde_json::json!({
+            "sid":"S-1-5-21-test", "bootstrap_version":BOOTSTRAP_VERSION
+        }))
+        .unwrap();
+        assert!(!service_version_matches(&old));
+        let mut current = old;
+        current.app_version = env!("CARGO_PKG_VERSION").into();
+        assert!(service_version_matches(&current));
+        current.app_version = "0.0.38".into();
+        assert!(!service_version_matches(&current));
+    }
     use super::*;
     #[test]
     fn migration_observes_checkpoints_and_returns_the_terminal_state() {

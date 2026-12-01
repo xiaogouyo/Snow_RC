@@ -49,7 +49,10 @@ pub fn diagnose(error: &anyhow::Error, stage: Stage) -> Diagnostic {
         };
     }
     let value = format!("{error:#}").to_lowercase();
-    let code = if value.contains("h.264") || value.contains("硬编码") {
+    let code = if value.contains("普通交互桌面") || value.contains("无法附加交互桌面")
+    {
+        "RC-202"
+    } else if value.contains("h.264") || value.contains("硬编码") {
         if value.contains("首帧") || value.contains("超时") {
             "VID-104"
         } else if value.contains("对端") || value.contains("升级") || value.contains("未启用")
@@ -213,6 +216,11 @@ mod tests {
             ),
             ("cannot reach Snow_RC server", Stage::Requesting, "RC-301"),
             ("H.264 解码失败", Stage::Connected, "VID-103"),
+            (
+                "H.264 采集或编码失败：普通交互桌面已切换",
+                Stage::Picture,
+                "RC-202",
+            ),
             ("摄像头 H.264 首帧确认超时", Stage::Picture, "VID-104"),
             ("对端未提供 H.264 视频轨", Stage::Negotiating, "VID-101"),
             ("录像编码速度不足，已停止录像", Stage::Connected, "REC-101"),

@@ -338,7 +338,9 @@ async fn serve(
             // Re-fetch before deciding; trust revocation and expiry are checked on the server too.
             let current = backend.session(&session).await?;
             ensure!(permitted(&current,&backend.credentials.as_ref().context("设备未登录")?.device), "无人值守请求已失效");
-            backend.change(Request::Decide { id: session.clone(), accept: true, h264: remote::ordinary_desktop() }).await?;
+            // Capability describes this executable. Desktop availability is
+            // checked by the capture worker and reported as a capture failure.
+            backend.change(Request::Decide { id: session.clone(), accept: true, h264: true }).await?;
             peer = Some(backend.peer(&session).await?);
             remote::share(&backend,&session,peer.as_ref().unwrap(),Access::Control,Arc::new(crate::network::Scheduler::default())).await
         } => result,
