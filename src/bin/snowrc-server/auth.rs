@@ -21,7 +21,7 @@ struct Auth {
     http: reqwest::Client,
     origin: String,
     qq: Option<(String, String)>,
-    mail: Option<(String, String)>,
+    mail: Option<mail::Mailer>,
     trust_proxy: bool,
 }
 
@@ -131,7 +131,7 @@ pub(super) fn consume_code(
 }
 
 pub(super) fn init(store: Arc<Mutex<Store>>, trust_proxy: bool) -> Result<Router> {
-    let env = |key| std::env::var(key).ok().filter(|v| !v.is_empty());
+    let env = |key: &str| std::env::var(key).ok().filter(|v| !v.is_empty());
     let origin = env("SNOWRC_PUBLIC_ORIGIN").unwrap_or_else(|| "https://rc.snoweven.com".into());
     let url = reqwest::Url::parse(&origin)?;
     ensure!(
@@ -158,7 +158,7 @@ pub(super) fn init(store: Arc<Mutex<Store>>, trust_proxy: bool) -> Result<Router
             .redirect(reqwest::redirect::Policy::none())
             .build()?,
         qq: pair("SNOWRC_QQ_APP_ID", "SNOWRC_QQ_APP_KEY")?,
-        mail: pair("SNOWRC_MAIL_API_KEY", "SNOWRC_MAIL_FROM")?,
+        mail: mail::Mailer::configured(env)?,
         trust_proxy,
     };
     Ok(Router::new()
@@ -229,7 +229,7 @@ async fn send_code(
     headers: HeaderMap,
     Json(r): Json<CodeRequest>,
 ) -> Reply {
-    let (key, from) = a.mail.as_ref().ok_or(UNAVAILABLE)?;
+    let mailer = a.mail.as_ref().ok_or(UNAVAILABLE)?;
     let address = email(&r.email).ok_or(BAD)?;
     let context = if r.purpose == "qq_bind" {
         token_hash(&r.ticket)
@@ -276,9 +276,7 @@ async fn send_code(
             ],
         )?;
     }
-    // Resend-compatible HTTPS mail API; no plaintext SMTP or client-side mail secrets.
-    let delivered = a.http.post("https://api.resend.com/emails").bearer_auth(key).json(&json!({"from":from,"to":[address],"subject":"SnowRC 邮箱验证码","text":format!("你的 SnowRC 验证码为：{code}\n10 分钟内有效，请勿向他人透露。若非本人操作，请忽略此邮件。") })).send().await;
-    if !delivered.is_ok_and(|response| response.status().is_success()) {
+    if !mailer.send(&a.http, &address, &code).await {
         let store = a.store.lock().map_err(|_| INTERNAL)?;
         store.db.execute(
             "DELETE FROM email_codes WHERE email=? AND purpose=? AND context=? AND salt=?",

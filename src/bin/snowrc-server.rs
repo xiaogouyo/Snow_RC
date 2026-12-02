@@ -30,6 +30,8 @@ mod admin;
 mod auth;
 #[path = "snowrc-server/identity.rs"]
 mod identity;
+#[path = "snowrc-server/mail.rs"]
+mod mail;
 #[path = "snowrc-server/reconnect.rs"]
 mod reconnect;
 #[path = "snowrc-server/risk.rs"]

@@ -153,6 +153,7 @@ enum Page {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SettingsTab {
     General,
+    Account,
     Access,
     About,
 }

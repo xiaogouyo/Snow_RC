@@ -176,14 +176,16 @@ impl Desktop {
                 };
                 text(ui, o + egui::vec2(74.0, 84.0), &name, 16.0, INK, false);
                 if signed_in {
-                    text(
+                    if link(
                         ui,
-                        o + egui::vec2(74.0, 106.0),
+                        "sidebar_account",
+                        at(o, 74.0, 106.0, 72.0, 24.0),
                         "个人账号",
                         13.0,
-                        ACCENT,
-                        false,
-                    );
+                    ).clicked() {
+                        self.settings_tab = SettingsTab::Account;
+                        self.open_page(Page::Settings);
+                    }
                 } else if link(
                     ui,
                     "sidebar_login",
@@ -976,6 +978,7 @@ impl Desktop {
         let mut tab_x = 0.0;
         for (page, label, width) in [
             (SettingsTab::General, "通用", 50.0),
+            (SettingsTab::Account, "账号管理", 78.0),
             (SettingsTab::Access, "访问授权", 78.0),
             (SettingsTab::About, "关于", 50.0),
         ] {
@@ -1009,6 +1012,10 @@ impl Desktop {
             }
         }
         separator(ui, o, w, 143.0);
+        if self.settings_tab == SettingsTab::Account {
+            self.reference_account_settings(ui, o, w);
+            return;
+        }
         if self.settings_tab == SettingsTab::Access {
             ui.add_space(26.0);
             self.access_settings(ui);
@@ -1419,42 +1426,6 @@ impl Desktop {
             self.reference_about(ui, o, w, 1156.0);
         } else {
             self.reference_about(ui, o, w, 183.0);
-            if self.backend.is_some()
-                && button(
-                    ui,
-                    at(
-                        o,
-                        0.0,
-                        (self.settings_footer_y() - 65.0).max(365.0),
-                        126.0,
-                        36.0,
-                    ),
-                    !self.any_activity() && self.issuing.is_none(),
-                    if self.guest {
-                        "退出访客模式"
-                    } else {
-                        "退出登录"
-                    },
-                )
-                .clicked()
-            {
-                self.leave_account();
-            }
-        }
-        if self.settings_tab == SettingsTab::About
-            && self.backend.is_some()
-            && !self.guest
-            && link(
-                ui,
-                "bind_qq_email",
-                at(o, 145.0, self.settings_footer_y() - 57.0, 150.0, 24.0),
-                "绑定 QQ / 邮箱",
-                13.0,
-            )
-            .clicked()
-        {
-            self.account_form = Some(AccountForm::Login);
-            self.start_qq();
         }
         text(
             ui,
@@ -1471,6 +1442,93 @@ impl Desktop {
                 |ui| self.reference_developer(ui),
             );
             ui.expand_to_include_rect(at(o, 0.0, network_y, w, 310.0));
+        }
+    }
+
+    fn reference_account_settings(&mut self, ui: &mut egui::Ui, o: egui::Pos2, w: f32) {
+        let card = at(o, 0.0, 174.0, w, 300.0);
+        ui.expand_to_include_rect(card.expand(8.0));
+        ui.painter().rect_filled(card, 18.0, Color32::WHITE);
+        ui.painter().rect_stroke(
+            card,
+            18.0,
+            egui::Stroke::new(1.0_f32, FIELD_LINE),
+            egui::StrokeKind::Inside,
+        );
+        let p = card.min + egui::vec2(24.0, 24.0);
+        text(ui, p, "账号管理", 18.0, INK, true);
+        let signed_in = self.backend.is_some() && !self.guest;
+        let identity = if signed_in {
+            if self.email.starts_with("qq:") {
+                "QQ 用户"
+            } else {
+                &self.email
+            }
+        } else if self.guest {
+            "访客模式"
+        } else {
+            "尚未登录"
+        };
+        ui.put(
+            at(p, 0.0, 38.0, (w - 48.0).max(1.0), 48.0),
+            egui::Label::new(RichText::new(identity).size(16.0).color(INK)).wrap(),
+        );
+        if self.backend.is_none() {
+            text(
+                ui,
+                p + egui::vec2(0.0, 98.0),
+                "登录后即可管理同账号设备。",
+                13.0,
+                MUTED,
+                false,
+            );
+            if button(ui, at(p, 0.0, 190.0, 126.0, 40.0), true, "登录账号").clicked() {
+                self.open_login();
+            }
+            return;
+        }
+        if signed_in
+            && link(
+                ui,
+                "bind_qq_email",
+                at(p, 0.0, 96.0, 150.0, 24.0),
+                "绑定 QQ / 邮箱",
+                13.0,
+            )
+            .clicked()
+        {
+            self.account_form = Some(AccountForm::Login);
+            self.start_qq();
+        }
+        let blocked = if self.any_activity() {
+            Some("请先结束桌面和摄像头连接，再退出登录。")
+        } else if self.background_change.is_some() || self.startup_change.is_some() {
+            Some("正在保存后台设置，请稍后退出登录。")
+        } else if self.issuing.is_some() {
+            Some("正在更新协助验证码，请稍后退出登录。")
+        } else {
+            None
+        };
+        ui.put(
+            at(p, 0.0, 134.0, (w - 48.0).max(1.0), 48.0),
+            egui::Label::new(RichText::new(
+                blocked.unwrap_or("退出后将清除本机登录状态，并关闭本机无人值守。"),
+            ))
+            .wrap(),
+        );
+        if button(
+            ui,
+            at(p, 0.0, 214.0, 126.0, 40.0),
+            blocked.is_none(),
+            if self.guest {
+                "退出访客模式"
+            } else {
+                "退出登录"
+            },
+        )
+        .clicked()
+        {
+            self.leave_account();
         }
     }
 
@@ -2359,6 +2417,98 @@ impl Desktop {
 #[cfg(test)]
 mod device_page_tests {
     use super::*;
+
+    #[test]
+    fn personal_account_opens_settings_with_visible_sign_out() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let mut app = Desktop::new(runtime.handle().clone());
+        app.backend = Some(Arc::new(Backend {
+            http: Client::new(),
+            url: "http://localhost/".parse().unwrap(),
+            credentials: Some(Credentials {
+                device: "test-device".into(),
+                token: String::new(),
+            }),
+            diagnostics: PathBuf::new(),
+            access_code: None,
+        }));
+        app.guest = false;
+        app.email = "account@example.com".into();
+        app.page = Page::Assist;
+        let ctx = egui::Context::default();
+        configure_context(&ctx);
+        let frame = |app: &mut Desktop, events| {
+            labels(&ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1152.0, 768.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.reference_navigation(ctx);
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        if app.page == Page::Settings {
+                            app.reference_settings(ui);
+                        }
+                    });
+                },
+            ))
+        };
+        let rows = frame(&mut app, vec![]);
+        let pos = rows
+            .iter()
+            .find(|(label, _)| label == "个人账号")
+            .unwrap()
+            .1
+            + egui::vec2(8.0, 8.0);
+        for pressed in [true, false] {
+            frame(
+                &mut app,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        assert!(app.page == Page::Settings);
+        assert!(app.settings_tab == SettingsTab::Account);
+        let rows = frame(&mut app, vec![]);
+        for expected in [
+            "账号管理",
+            "account@example.com",
+            "退出登录",
+            "绑定 QQ / 邮箱",
+        ] {
+            assert!(
+                rows.iter()
+                    .any(|(label, pos)| label == expected && pos.y < 768.0),
+                "missing visible {expected}"
+            );
+        }
+        app.backend = None;
+        app.guest = false;
+        let rows = frame(&mut app, vec![]);
+        assert!(rows.iter().any(|(label, _)| label == "尚未登录"));
+        assert!(!rows.iter().any(|(label, _)| label == "退出登录"));
+        app.backend = Some(Arc::new(Backend {
+            http: Client::new(),
+            url: "http://localhost/".parse().unwrap(),
+            credentials: None,
+            diagnostics: PathBuf::new(),
+            access_code: None,
+        }));
+        app.guest = true;
+        let rows = frame(&mut app, vec![]);
+        assert!(rows.iter().any(|(label, _)| label == "退出访客模式"));
+    }
 
     fn labels(output: &egui::FullOutput) -> Vec<(String, egui::Pos2)> {
         output
