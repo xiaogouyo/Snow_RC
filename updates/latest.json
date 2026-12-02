@@ -1,10 +1,10 @@
 {
-  "schema": 1,
   "windows_x64": {
-    "sha256": "6ffe0ba645a01dba1afb9d8351ad4997595dbe76cbd719b4de89f90b1f42edb2",
-    "asset_id": 817077685,
-    "size": 23459840,
-    "url": "https://github.com/xiaogouyo/Snow_RC/releases/download/v0.0.43/SnowRC-v0.0.43-windows-x64.exe"
+    "sha256": "8a37a3296ee8d8d0b820d99951b601c37d4b07d7d6e51ce5420c11d72cbd1f84",
+    "url": "https://github.com/xiaogouyo/Snow_RC/releases/download/v0.0.44/SnowRC-v0.0.44-windows-x64.exe",
+    "asset_id": 822270547,
+    "size": 23700480
   },
-  "version": "v0.0.43"
+  "schema": 1,
+  "version": "v0.0.44"
 }
