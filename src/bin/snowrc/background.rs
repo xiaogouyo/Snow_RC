@@ -330,6 +330,7 @@ async fn serve(
     backend: Arc<Backend>,
     session: String,
     mut stop: watch::Receiver<bool>,
+    folder: PathBuf,
 ) -> Result<()> {
     crate::diagnostics::event("INFO", "unattended", Some(&session), "session_start", "");
     let mut peer = None;
@@ -343,7 +344,7 @@ async fn serve(
             // checked by the capture worker and reported as a capture failure.
             backend.change(Request::Decide { id: session.clone(), accept: true, h264: true }).await?;
             peer = Some(backend.peer(&session).await?);
-            remote::share(&backend,&session,peer.as_ref().unwrap(),Access::Control,Arc::new(crate::network::Scheduler::default())).await
+            remote::share(&backend,&session,peer.as_ref().unwrap(),if current.resume_control==Some(false) {Access::View}else{Access::Control},Arc::new(crate::network::Scheduler::default())).await
         } => result,
     };
     if let Err(error) = &result {
@@ -353,7 +354,13 @@ async fn serve(
     if let Some(peer) = peer {
         let _ = peer.close().await;
     }
-    let _ = backend.change(Request::End { id: session }).await;
+    let paused = folder.join(PAUSE).exists() || folder.join("system-agent.pause").exists();
+    let request = if *stop.borrow() && !paused {
+        Request::End { id: session }
+    } else {
+        Request::Suspend { id: session }
+    };
+    let _ = backend.change(request).await;
     result
 }
 
@@ -429,6 +436,7 @@ async fn run_host(folder: &Path, config: Config, system: bool) -> Result<()> {
                                 backend.clone(),
                                 session.id,
                                 stop.subscribe(),
+                                folder.to_owned(),
                             )));
                             message = "无人值守桌面连接中".into();
                         }
@@ -683,6 +691,7 @@ mod tests {
     #[test]
     fn only_unattended_desktop_for_this_device_can_be_auto_approved() {
         let mut session = Session {
+            resume_control: None,
             h264: false,
             invitation: false,
             id: "test".into(),

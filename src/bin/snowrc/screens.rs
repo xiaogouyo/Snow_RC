@@ -1584,23 +1584,17 @@ impl Desktop {
         }
         self.reference_update_panel(ui, o, w, y + 150.0);
         if self.prepared_update.is_some()
+            && self.update_install.is_none()
             && link(
                 ui,
                 "install_update",
                 at(o, w - 170.0, y + 165.0, 150.0, 24.0),
-                "立即重启并更新",
+                "重试安装并重启",
                 14.0,
             )
             .clicked()
         {
-            if self.any_activity() {
-                self.update_notice = "请先结束远程连接，再重启更新。".into();
-            } else if let Some(prepared) = &self.prepared_update {
-                match updater::install(prepared) {
-                    Ok(()) => self.quit(ui.ctx()),
-                    Err(error) => self.update_notice = format!("无法安装：{error}"),
-                }
-            }
+            self.start_update_install();
         }
     }
 
@@ -1689,7 +1683,9 @@ impl Desktop {
         text(
             ui,
             p,
-            if ready {
+            if self.update_install.is_some() {
+                "正在自动安装并重启"
+            } else if ready {
                 "更新已准备就绪"
             } else if scanning && active {
                 "正在选择合适的下载源"

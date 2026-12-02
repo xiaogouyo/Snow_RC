@@ -68,6 +68,16 @@ pub enum Request {
     End {
         id: String,
     },
+    AllowReconnect {
+        id: String,
+        control: bool,
+    },
+    Reconnect {
+        id: String,
+    },
+    Suspend {
+        id: String,
+    },
     Ice {
         id: String,
     },
@@ -114,6 +124,9 @@ pub enum Status {
 
 #[derive(Serialize, Deserialize)]
 pub struct Session {
+    /// Server-bound short-lived continuation of the exact prior permission.
+    #[serde(default)]
+    pub resume_control: Option<bool>,
     #[serde(default)]
     pub h264: bool,
     pub id: String,
@@ -147,6 +160,7 @@ mod tests {
     #[test]
     fn camera_receiver_requires_a_pending_grant_for_this_target() {
         let mut s = Session {
+            resume_control: None,
             h264: false,
             id: "session".into(),
             caller: "viewer".into(),

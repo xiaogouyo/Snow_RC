@@ -168,6 +168,15 @@ async fn share_inner(
     network: Arc<crate::network::Scheduler>,
 ) -> Result<()> {
     let _network_lease = network.register(true);
+    if let Err(error) = backend
+        .change(Request::AllowReconnect {
+            id: id.into(),
+            control: false,
+        })
+        .await
+    {
+        crate::diagnostics::error("reconnect_grant", Some(id), &error);
+    }
     ensure!(backend.session(id).await?.camera, "摄像头会话类型未授权");
     ensure!(
         windows::default_desktop(),

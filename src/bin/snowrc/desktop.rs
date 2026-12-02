@@ -27,6 +27,8 @@ mod tray;
 mod update_feed;
 #[path = "update_mirrors.rs"]
 mod update_mirrors;
+#[path = "update_resume.rs"]
+mod update_resume;
 #[path = "updater.rs"]
 pub(super) mod updater;
 #[path = "verification.rs"]
@@ -573,6 +575,8 @@ struct Desktop {
     update_download: Option<Inbox<updater::Prepared>>,
     update_progress: Arc<updater::Progress>,
     prepared_update: Option<updater::Prepared>,
+    update_install: Option<Inbox<()>>,
+    resume_outgoing: Vec<(String, bool)>,
     mirror_panel: bool,
     runtime: tokio::runtime::Handle,
     server: String,
@@ -749,6 +753,8 @@ impl Desktop {
             update_download: None,
             update_progress: Arc::new(updater::Progress::default()),
             prepared_update: None,
+            update_install: None,
+            resume_outgoing: Vec::new(),
             mirror_panel: false,
             runtime,
             draft: NetworkSettings {
@@ -813,6 +819,19 @@ impl Desktop {
             }));
         }
         desktop.load_verification();
+        if let Some(resume) = update_resume::take() {
+            desktop.server = resume.profile.origin.clone();
+            desktop.unattended = resume.unattended;
+            desktop.resume_outgoing = resume.sessions;
+            desktop.auth = Some(desktop.runtime.spawn(async move {
+                let backend = client(
+                    &resume.profile.origin,
+                    Some(resume.profile.credentials),
+                    resume.profile.access_code,
+                )?;
+                Ok(Some((resume.profile.email, Arc::new(backend))))
+            }));
+        }
         #[cfg(not(test))]
         if desktop.auth.is_none() {
             desktop.guest_action(GuestAction::Generate);
@@ -1110,7 +1129,7 @@ impl Desktop {
         let invitation = session.is_none()
             && (self.guest
                 || (target.len() == 20 && target.bytes().all(|b| b.is_ascii_hexdigit())));
-        let pending_recent = if session.is_none() && !invitation {
+        let pending_recent = if session.is_none() && !invitation && !target.starts_with("resume:") {
             Some(RecentDevice {
                 device: target.clone(),
                 name: self
@@ -1184,6 +1203,29 @@ impl Desktop {
             };
             tokio::pin!(indicator_closed);
             let hosting = session.is_some();
+            if !hosting {
+                return remote::reconnect_view(
+                    backend,
+                    if let Some(id) = target.strip_prefix("resume:") {
+                        Request::Reconnect { id: id.into() }
+                    } else if invitation {
+                        Request::JoinCode {
+                            code: target,
+                            camera,
+                        }
+                    } else {
+                        Request::Begin {
+                            prefer_grant: true,
+                            target,
+                            unattended: false,
+                            camera,
+                        }
+                    },
+                    viewer.context("控制窗口未初始化")?,
+                    stopped,
+                )
+                .await;
+            }
             let (id, preauthorized) = match session {
                 Some(id) => (id, false),
                 None => {
@@ -1299,7 +1341,12 @@ impl Desktop {
                     result
                 }
             };
-            let _ = backend.change(Request::End { id }).await;
+            let request = if *stopped.borrow() && !updater::is_updating() {
+                Request::End { id }
+            } else {
+                Request::Suspend { id }
+            };
+            let _ = backend.change(request).await;
             result
         };
         if camera {
@@ -1535,7 +1582,13 @@ impl Desktop {
             .pending
             .iter()
             .filter(|session| {
-                if session.unattended {
+                if session.resume_control.is_some() {
+                    if session.unattended && !session.camera {
+                        false
+                    } else {
+                        !session.camera || camera_ready
+                    }
+                } else if session.unattended {
                     camera_ready
                         && backend.credentials.as_ref().is_some_and(|credentials| {
                             session.pending_camera_grant_for(&credentials.device)
@@ -1552,6 +1605,25 @@ impl Desktop {
                 .iter()
                 .find(|device| device.id == session.caller)
                 .map_or(&session.caller, |device| &device.name);
+            if let Some(control) = session.resume_control {
+                if session.camera && self.camera_devices.get(self.camera_selected).is_none() {
+                    continue;
+                }
+                if session.camera {
+                    self.authorized_camera_peer = Some(compact(name, 40));
+                }
+                choice = Some((
+                    session.id.clone(),
+                    Some(if session.camera {
+                        Access::Camera
+                    } else if control {
+                        Access::Control
+                    } else {
+                        Access::View
+                    }),
+                ));
+                break;
+            }
             if session.unattended {
                 if self.camera_devices.get(self.camera_selected).is_some() {
                     self.authorized_camera_peer = Some(compact(name, 40));
@@ -1926,8 +1998,19 @@ impl eframe::App for Desktop {
                 Ok(prepared) => {
                     self.prepared_update = Some(prepared);
                     self.update_notice = "下载完成，SHA256 校验通过。".into();
+                    self.start_update_install();
                 }
                 Err(error) => self.update_notice = format!("{error}；可重新下载。"),
+            }
+        }
+        if let Some(result) = Self::collect(&self.runtime, &mut self.update_install) {
+            match result {
+                Ok(()) => self.quit(ctx),
+                Err(error) => {
+                    update_resume::clear();
+                    self.update_notice = format!("自动更新未完成：{error:#}；可重试安装。");
+                    self.message(self.update_notice.clone(), true);
+                }
             }
         }
         if let Some(result) = Self::collect(&self.runtime, &mut self.auth) {
@@ -1993,6 +2076,12 @@ impl eframe::App for Desktop {
                         },
                         false,
                     );
+                    if let Some(backend) = self.backend.clone() {
+                        for (id, camera) in std::mem::take(&mut self.resume_outgoing) {
+                            self.outgoing_camera = camera;
+                            self.connection(backend.clone(), None, format!("resume:{id}"), None);
+                        }
+                    }
                     if self.guest
                         && let Some(action) = self.guest_action.take()
                     {
@@ -2309,6 +2398,7 @@ impl eframe::App for Desktop {
             || self.camera_activity.is_some()
             || self.update_check.is_some()
             || self.update_download.is_some()
+            || self.update_install.is_some()
             || self.refresh.is_some()
             || self.camera_enumeration.is_some()
             || self.recording_picker.is_some()
@@ -2498,6 +2588,7 @@ mod developer_tests {
             Ok(Snapshot {
                 devices: vec![],
                 pending: vec![Session {
+                    resume_control: None,
                     h264: false,
                     id: "consumed-invitation".into(),
                     caller: "guest-peer".into(),

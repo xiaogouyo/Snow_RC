@@ -727,6 +727,13 @@ pub(super) async fn receive(
     camera: bool,
     clock: Arc<std::sync::Mutex<Instant>>,
 ) {
+    struct EnableGuard(Arc<StreamInfo>);
+    impl Drop for EnableGuard {
+        fn drop(&mut self) {
+            self.0.enabled.store(false, Ordering::Release);
+        }
+    }
+    let _enabled_guard = EnableGuard(info.clone());
     let track = match timeout(Duration::from_secs(8), tracks.recv()).await {
         Ok(Some(track)) => track,
         _ => {

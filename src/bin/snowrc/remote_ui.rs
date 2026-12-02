@@ -180,6 +180,12 @@ impl Viewer {
         self.recording_with_audio = false;
     }
     pub(super) fn tick_recording(&mut self) {
+        if self.status.borrow().stage == ConnectionStage::Reconnecting {
+            self.release();
+            self.control = false;
+            self.stop_recording();
+            return;
+        }
         if self.closed || self.stop_requested() || !self.is_active() {
             self.stop_recording();
             return;

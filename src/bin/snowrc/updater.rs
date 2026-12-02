@@ -6,6 +6,10 @@ use uuid::Uuid;
 
 const MAX_BINARY: u64 = 128 * 1024 * 1024;
 const REPO_DOWNLOAD: &str = "https://github.com/xiaogouyo/Snow_RC/releases/download/";
+static UPDATING: AtomicBool = AtomicBool::new(false);
+pub(crate) fn is_updating() -> bool {
+    UPDATING.load(Ordering::Acquire)
+}
 
 #[derive(Clone, Deserialize)]
 pub struct Asset {
@@ -32,7 +36,7 @@ pub struct Progress {
     pub scan: update_mirrors::Shared,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Prepared {
     pub(super) staged: PathBuf,
     target: PathBuf,
@@ -302,6 +306,17 @@ fn verify_binary(bytes: &[u8], size: u64, expected: &str) -> Result<()> {
 }
 
 pub fn install(prepared: &Prepared) -> Result<()> {
+    let result = install_inner(prepared);
+    if let Err(error) = &result {
+        let paused = UPDATING.swap(false, Ordering::AcqRel);
+        crate::diagnostics::error("update_install", None, error);
+        if paused {
+            let _ = background::resume();
+        }
+    }
+    result
+}
+fn install_inner(prepared: &Prepared) -> Result<()> {
     use std::os::windows::process::CommandExt;
     ensure!(
         file_hash(&prepared.staged)? == prepared.hash,
@@ -316,6 +331,7 @@ pub fn install(prepared: &Prepared) -> Result<()> {
     fs::copy(std::env::current_exe()?, &helper)?;
     let manifest = folder.join("install.json");
     fs::write(&manifest, serde_json::to_vec(prepared)?)?;
+    UPDATING.store(true, Ordering::Release);
     background::pause()?;
     let launched = std::process::Command::new(helper)
         .arg("--snowrc-apply-update")

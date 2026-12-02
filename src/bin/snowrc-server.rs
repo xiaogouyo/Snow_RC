@@ -30,6 +30,8 @@ mod admin;
 mod auth;
 #[path = "snowrc-server/identity.rs"]
 mod identity;
+#[path = "snowrc-server/reconnect.rs"]
+mod reconnect;
 #[path = "snowrc-server/risk.rs"]
 mod risk;
 
@@ -85,6 +87,7 @@ fn token_hash(token: &str) -> Vec<u8> {
 
 fn read_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
     Ok(Session {
+        resume_control: row.get(10)?,
         h264: row.get(9)?,
         id: row.get(0)?,
         caller: row.get(1)?,
@@ -128,6 +131,7 @@ impl Store {
         auth::schema(&db)?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS invitation_sessions(session TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE);")?;
         identity::schema(&db)?;
+        reconnect::schema(&db)?;
         Ok(Self { db, config })
     }
 
@@ -255,7 +259,8 @@ impl Store {
             CASE WHEN expires>? AND status=1 THEN offer END, CASE WHEN expires>? AND status=1 THEN answer END,
             COALESCE((SELECT camera FROM session_media WHERE session=sessions.id),0),
             EXISTS(SELECT 1 FROM invitation_sessions WHERE session=sessions.id),
-            EXISTS(SELECT 1 FROM h264_sessions WHERE session=sessions.id)
+            EXISTS(SELECT 1 FROM h264_sessions WHERE session=sessions.id),
+            (SELECT control FROM session_reconnect WHERE session=sessions.id AND resumed=1 AND expires>?1)
             FROM sessions WHERE id=? AND (caller=? OR target=?)", params![time,time,time,id,device,device], read_session)
             .optional()?.ok_or(DENIED)
     }
@@ -275,6 +280,11 @@ impl Store {
     fn authorized(&self, request: Request, device: &str, email: &str, time: i64) -> Reply {
         let guest = email.starts_with(GUEST_PREFIX);
         match request {
+            Request::AllowReconnect { id, control } => {
+                self.allow_reconnect(&id, device, control, time)
+            }
+            Request::Reconnect { id } => self.reconnect(&id, device, time),
+            Request::Suspend { id } => self.suspend(&id, device, time),
             Request::IssueCode if !guest => Err(DENIED),
             Request::IssueCode | Request::CreateInvitation { .. } => {
                 let mut code = Uuid::new_v4().simple().to_string()[..20].to_uppercase();
@@ -463,6 +473,7 @@ impl Store {
                     }
                     let tx = self.db.unchecked_transaction()?;
                     tx.execute("DELETE FROM receiver_presence WHERE device=?", [device])?;
+                    tx.execute("DELETE FROM session_reconnect WHERE session IN (SELECT id FROM sessions WHERE target=?)",[device])?;
                     tx.execute("UPDATE sessions SET status=2,offer=NULL,answer=NULL WHERE target=? AND unattended=1 AND status<2", [device])?;
                     tx.commit()?;
                     return Ok(Json(json!([])));
@@ -482,7 +493,7 @@ impl Store {
                         params![device,time,camera])?;
                     tx.commit()?;
                 }
-                let mut statement = self.db.prepare("SELECT id,caller,target,unattended,status,NULL,NULL,COALESCE((SELECT camera FROM session_media WHERE session=sessions.id),0),EXISTS(SELECT 1 FROM invitation_sessions WHERE session=sessions.id),0 FROM sessions WHERE target=? AND status=0 AND expires>? ORDER BY expires LIMIT 20")?;
+                let mut statement = self.db.prepare("SELECT id,caller,target,unattended,status,NULL,NULL,COALESCE((SELECT camera FROM session_media WHERE session=sessions.id),0),EXISTS(SELECT 1 FROM invitation_sessions WHERE session=sessions.id),0,(SELECT control FROM session_reconnect WHERE session=sessions.id AND resumed=1 AND expires>?2) FROM sessions WHERE target=?1 AND status=0 AND expires>?2 ORDER BY expires LIMIT 20")?;
                 let sessions = statement
                     .query_map(params![device, time], read_session)?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -495,6 +506,9 @@ impl Store {
                 }
                 if session.status != Status::Pending {
                     return Err(CONFLICT);
+                }
+                if !accept {
+                    self.revoke_reconnect(&id)?;
                 }
                 let tx = self.db.unchecked_transaction()?;
                 if accept && h264 {
@@ -517,6 +531,7 @@ impl Store {
                     && session.answer.is_some()
                 {
                     self.db.execute("UPDATE sessions SET expires=? WHERE id=? AND status=1 AND expires>? AND expires<?",params![time+180,id,time,time+120])?;
+                    self.db.execute("UPDATE session_reconnect SET expires=?1 WHERE session=?2 AND successor IS NULL", params![time+20,id])?;
                 }
                 Ok(Json(json!(session)))
             }
@@ -524,6 +539,7 @@ impl Store {
             Request::Answer { id, sdp } => self.signal(id, sdp, device, time, false),
             Request::End { id } => {
                 self.session(&id, device, time)?;
+                self.revoke_reconnect(&id)?;
                 self.db.execute(
                     "UPDATE sessions SET status=2,offer=NULL,answer=NULL WHERE id=?",
                     [&id],

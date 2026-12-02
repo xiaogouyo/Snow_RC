@@ -30,8 +30,11 @@ const CAMERA: &str = "snowrc-camera-v1";
 mod audio_transport;
 #[path = "camera_transport.rs"]
 mod camera_transport;
+#[path = "reconnect.rs"]
+mod reconnect;
 pub use audio_transport::{HostAudio, HostState, host_audio_pair};
 pub use camera_transport::share as share_camera;
+pub(super) use reconnect::view as reconnect_view;
 #[cfg(test)]
 const CHUNK: usize = 12 * 1024;
 #[cfg(test)]
@@ -186,6 +189,7 @@ fn decode_picture(
 }
 
 pub struct Viewer {
+    session_id: Arc<std::sync::Mutex<Option<String>>>,
     presentation_queue: std::collections::VecDeque<Picture>,
     #[cfg(test)]
     paint_commits: Vec<crate::recording::Frame>,
@@ -231,18 +235,21 @@ pub struct Viewer {
     keyboard: bool,
 }
 
+#[derive(Clone)]
 pub struct ViewerIo {
+    session_id: Arc<std::sync::Mutex<Option<String>>>,
     feedback: watch::Receiver<crate::network::Feedback>,
     network: watch::Receiver<crate::network::Policy>,
     network_supported: watch::Sender<bool>,
     network_frames: Arc<crate::network::Frames>,
     recording: crate::recording::Sink,
     audio_desired: watch::Receiver<Option<String>>,
+    audio_cancel: watch::Sender<Option<String>>,
     audio_state: watch::Sender<audio_transport::AudioState>,
     camera: bool,
     status: watch::Sender<ConnectionStatus>,
     frames: watch::Sender<Option<Picture>>,
-    input: mpsc::Receiver<Event>,
+    input: Arc<tokio::sync::Mutex<mpsc::Receiver<Event>>>,
     move_input: watch::Receiver<Option<Event>>,
     settings: watch::Receiver<DisplaySettings>,
     capabilities: watch::Sender<bool>,
@@ -277,8 +284,10 @@ impl Viewer {
         let (capabilities, capabilities_rx) = watch::channel(false);
         let (source, source_rx) = watch::channel(None);
         let (status, _) = watch::channel(ConnectionStatus::phase(ConnectionStage::Requesting));
+        let session_id = Arc::new(std::sync::Mutex::new(None));
         (
             Self {
+                session_id: session_id.clone(),
                 presentation_queue: std::collections::VecDeque::new(),
                 #[cfg(test)]
                 paint_commits: Vec::new(),
@@ -294,7 +303,7 @@ impl Viewer {
                 recorder,
                 recording_directory: crate::recording::default_directory(),
                 recording_notice: String::new(),
-                audio_desired,
+                audio_desired: audio_desired.clone(),
                 audio_state: audio_status,
                 recording_with_audio: false,
                 waiting_audio: false,
@@ -324,17 +333,19 @@ impl Viewer {
                 keyboard: true,
             },
             ViewerIo {
+                session_id,
                 feedback: feedback_rx,
                 network: network_rx,
                 network_supported: supported,
                 network_frames,
                 recording,
                 audio_desired: audio_requested,
+                audio_cancel: audio_desired.clone(),
                 audio_state,
                 camera: false,
                 status,
                 frames,
-                input: input_rx,
+                input: Arc::new(tokio::sync::Mutex::new(input_rx)),
                 move_input: move_rx,
                 settings: settings_rx,
                 capabilities,
@@ -378,6 +389,15 @@ impl Viewer {
 
     pub fn status_sender(&self) -> watch::Sender<ConnectionStatus> {
         self.status.clone()
+    }
+    pub(crate) fn resumable_session(&self) -> Option<String> {
+        if self.closed || self.stop_requested() || !self.is_active() {
+            return None;
+        }
+        self.session_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
     pub fn is_closed(&self) -> bool {
         self.closed
@@ -1291,6 +1311,8 @@ async fn view_inner(
 
         result = monitor(backend,id,peer,Some(&io.network_frames)) => result,
         result = async {
+            let mut input = io.input.lock().await;
+            while input.try_recv().is_ok() {}
             wait_open(&video).await?;
             wait_open(&control).await?;
             *last_picture.lock().unwrap_or_else(|e|e.into_inner())=Instant::now();
@@ -1313,7 +1335,7 @@ async fn view_inner(
                         if settings.valid(){video.send_text(serde_json::to_string(&settings)?).await?;}
                         continue;
                     },
-                    event = io.input.recv() => event,
+                    event = input.recv() => event,
                     _ = interval.tick() => {
                         if Instant::now() >= feedback_due {
                             let feedback=*io.feedback.borrow();
@@ -1360,6 +1382,15 @@ async fn share_inner(
     crate::diagnostics::event("INFO", "desktop_host", Some(id), "starting", "H.264/SRTP");
     let _network_lease = network.register(false);
     ensure!(access != Access::Camera, "摄像头必须使用独立通道");
+    if let Err(error) = backend
+        .change(Request::AllowReconnect {
+            id: id.into(),
+            control: access == Access::Control,
+        })
+        .await
+    {
+        crate::diagnostics::error("reconnect_grant", Some(id), &error);
+    }
     ensure!(
         windows::default_desktop() || windows::system_mode(),
         "Windows 桌面已锁定或不可用"

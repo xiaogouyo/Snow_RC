@@ -86,6 +86,7 @@ impl Pair {
         }
         let id = "media-test".to_owned();
         let state = Arc::new(std::sync::Mutex::new(Session {
+            resume_control: None,
             h264,
             invitation: false,
             id: id.clone(),
