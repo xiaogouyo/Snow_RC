@@ -5,6 +5,8 @@ pub(super) struct Resume {
     pub profile: SavedDevice,
     pub unattended: bool,
     pub sessions: Vec<(String, bool)>,
+    #[serde(default)]
+    pub view_only_sessions: Vec<String>,
     expires: u64,
     executable: PathBuf,
 }
@@ -46,6 +48,13 @@ pub(super) fn save(app: &Desktop) -> Result<()> {
             },
         },
         unattended: app.unattended,
+        view_only_sessions: app
+            .viewer
+            .as_ref()
+            .filter(|viewer| viewer.is_view_only())
+            .and_then(|viewer| viewer.resumable_session())
+            .into_iter()
+            .collect(),
         sessions: [(&app.viewer, false), (&app.camera_viewer, true)]
             .into_iter()
             .filter_map(|(viewer, camera)| {
@@ -88,6 +97,7 @@ mod tests {
             },
             unattended: false,
             sessions: vec![("approved-session".into(), false)],
+            view_only_sessions: vec!["approved-session".into()],
             expires: 120,
             executable: PathBuf::from("C:/SnowRC/SnowRC.exe"),
         };
@@ -104,6 +114,7 @@ mod tests {
         );
         let restored: Resume = serde_json::from_slice(&dpapi(&sealed, false).unwrap()).unwrap();
         assert!(restored.valid(100, &state.executable));
+        assert_eq!(restored.view_only_sessions, state.view_only_sessions);
     }
 }
 

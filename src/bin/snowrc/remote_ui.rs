@@ -520,7 +520,10 @@ impl Viewer {
                         ACCENT,
                     );
                     if ui
-                        .selectable_label(self.keyboard, "键鼠")
+                        .add_enabled(
+                            !self.view_only,
+                            egui::Button::new(if self.view_only { "观看" } else { "键鼠" }).selected(self.keyboard),
+                        )
                         .on_hover_text("允许 / 暂停发送键鼠输入")
                         .clicked()
                     {
@@ -610,12 +613,18 @@ impl Viewer {
                     }
                     ui.small(if self.focused {
                         "正在控制 · Shift + Esc 释放键鼠"
+                    } else if self.view_only {
+                        "桌面观看 · 不发送键鼠输入"
                     } else if !self.keyboard {
                         "键鼠已暂停"
                     } else if self.control {
                         "点击画面控制 · Shift + Esc 释放键鼠"
                     } else {
-                        "仅观看 / 等待共享画面"
+                        if self.texture.is_some() {
+                            "仅观看 · 未获键鼠授权"
+                        } else {
+                            "等待共享画面"
+                        }
                     });
                 });
             });

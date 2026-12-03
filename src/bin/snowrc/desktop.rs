@@ -577,7 +577,7 @@ struct Desktop {
     update_progress: Arc<updater::Progress>,
     prepared_update: Option<updater::Prepared>,
     update_install: Option<Inbox<()>>,
-    resume_outgoing: Vec<(String, bool)>,
+    resume_outgoing: Vec<(String, bool, bool)>,
     mirror_panel: bool,
     runtime: tokio::runtime::Handle,
     server: String,
@@ -823,7 +823,14 @@ impl Desktop {
         if let Some(resume) = update_resume::take() {
             desktop.server = resume.profile.origin.clone();
             desktop.unattended = resume.unattended;
-            desktop.resume_outgoing = resume.sessions;
+            desktop.resume_outgoing = resume
+                .sessions
+                .into_iter()
+                .map(|(id, camera)| {
+                    let view_only = resume.view_only_sessions.contains(&id);
+                    (id, camera, view_only)
+                })
+                .collect();
             desktop.auth = Some(desktop.runtime.spawn(async move {
                 let backend = client(
                     &resume.profile.origin,
@@ -1106,6 +1113,17 @@ impl Desktop {
         target: String,
         access: Option<Access>,
     ) {
+        self.connection_mode(backend, session, target, access, false);
+    }
+
+    fn connection_mode(
+        &mut self,
+        backend: Arc<Backend>,
+        session: Option<String>,
+        target: String,
+        access: Option<Access>,
+        view_only: bool,
+    ) {
         let camera = access == Some(Access::Camera) || (session.is_none() && self.outgoing_camera);
         if self.kind_busy(camera) {
             self.message(
@@ -1155,6 +1173,7 @@ impl Desktop {
         let viewer = if session.is_none() {
             let (mut viewer, io) =
                 remote::Viewer::with_network(stop.clone(), camera, self.network_policy.clone());
+            viewer.set_view_only(view_only);
             viewer.set_title(
                 self.snapshot
                     .devices
@@ -2078,9 +2097,15 @@ impl eframe::App for Desktop {
                         false,
                     );
                     if let Some(backend) = self.backend.clone() {
-                        for (id, camera) in std::mem::take(&mut self.resume_outgoing) {
+                        for (id, camera, view_only) in std::mem::take(&mut self.resume_outgoing) {
                             self.outgoing_camera = camera;
-                            self.connection(backend.clone(), None, format!("resume:{id}"), None);
+                            self.connection_mode(
+                                backend.clone(),
+                                None,
+                                format!("resume:{id}"),
+                                None,
+                                view_only,
+                            );
                         }
                     }
                     if self.guest

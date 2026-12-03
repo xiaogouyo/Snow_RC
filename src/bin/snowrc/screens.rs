@@ -2357,16 +2357,20 @@ impl Desktop {
         ui.add_space(6.0);
         let mut connect = None;
         ui.horizontal_wrapped(|ui| {
-            for (camera, label) in [(false, "远程桌面"), (true, "摄像头")] {
+            for (camera, view_only, label) in [
+                (false, false, "桌面控制"),
+                (false, true, "桌面观看"),
+                (true, true, "摄像头"),
+            ] {
                 let enabled = online && !self.kind_busy(camera);
                 if action(ui, enabled, label, egui::vec2(88.0, 32.0)).clicked() && enabled {
-                    connect = Some(camera);
+                    connect = Some((camera, view_only));
                 }
             }
         });
-        if let Some(camera) = connect {
+        if let Some((camera, view_only)) = connect {
             self.outgoing_camera = camera;
-            self.connection(backend.clone(), None, id, None);
+            self.connection_mode(backend.clone(), None, id, None, view_only);
         }
         if !online {
             ui.colored_label(MUTED, "设备离线，上线后可连接。");
@@ -2590,7 +2594,8 @@ mod device_page_tests {
         for label in [
             "设备详情",
             "other-id",
-            "远程桌面",
+            "桌面控制",
+            "桌面观看",
             "摄像头",
             "设备离线，上线后可连接。",
         ] {

@@ -220,6 +220,7 @@ pub struct Viewer {
     pending_presentation: Option<crate::recording::Frame>,
     control: bool,
     focused: bool,
+    view_only: bool,
     dragging: bool,
     last_modifiers: egui::Modifiers,
     last_frame: Instant,
@@ -265,6 +266,21 @@ impl Drop for Viewer {
 }
 
 impl Viewer {
+    pub(super) fn set_view_only(&mut self, view_only: bool) {
+        self.release();
+        self.view_only = view_only;
+        self.control = false;
+        self.keyboard = !view_only;
+    }
+
+    fn accepts_control(&self, granted: bool) -> bool {
+        granted && !self.camera && !self.view_only
+    }
+
+    pub(super) fn is_view_only(&self) -> bool {
+        self.view_only
+    }
+
     pub fn prepare_shutdown(&mut self) {
         self.stop_recording();
     }
@@ -318,6 +334,7 @@ impl Viewer {
                 pending_presentation: None,
                 control: false,
                 focused: false,
+                view_only: false,
                 dragging: false,
                 last_modifiers: egui::Modifiers::NONE,
                 last_frame: Instant::now(),
@@ -670,7 +687,7 @@ impl Viewer {
                     ui.ctx().request_repaint();
                     return;
                 }
-                self.control = frame.control;
+                self.control = self.accepts_control(frame.control);
                 self.pending_presentation = frame.recording.clone();
                 self.last_frame = Instant::now();
                 if frame.recording.as_ref().and_then(|f| f.gpu()).is_some() {
@@ -1746,6 +1763,22 @@ mod test_signaling;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn desktop_viewing_never_enables_control_even_when_host_grants_it() {
+        let (stop, _) = watch::channel(false);
+        let (mut viewer, _) = Viewer::new(stop);
+        assert!(viewer.accepts_control(true));
+        assert!(!viewer.accepts_control(false));
+        viewer.set_view_only(true);
+        assert!(!viewer.accepts_control(true));
+        assert!(!viewer.keyboard);
+        viewer.set_view_only(false);
+        assert!(viewer.accepts_control(true));
+        assert!(!viewer.accepts_control(false));
+        viewer.camera = true;
+        assert!(!viewer.accepts_control(true));
+    }
+
     #[test]
     fn session_ending_before_first_picture_keeps_a_video_failure() {
         let (stop, _) = watch::channel(false);
