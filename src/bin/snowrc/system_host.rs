@@ -14,6 +14,8 @@ use windows_sys::Win32::{
 const LIMIT: usize = 60 * 1024;
 const GRANT: &str = "system-grant.dpapi";
 const STATE: &str = "system-state.json";
+#[path = "input_agent.rs"]
+pub(crate) mod input_agent;
 
 pub(super) fn revoke_on_uninstall(folder: &Path) -> Result<()> {
     match fs::remove_file(folder.join(GRANT)) {
@@ -71,6 +73,7 @@ pub(crate) enum Request {
     Resume,
     Pause,
     Disable,
+    InputAgent { nonce: String },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -206,6 +209,19 @@ fn verify_server(pipe: HANDLE, sid: &str) -> Result<()> {
 }
 
 pub(crate) fn request(request: Request) -> Result<()> {
+    let error: Option<String> = serde_json::from_slice(&exchange(request)?)?;
+    if let Some(error) = error { bail!("{error}"); }
+    Ok(())
+}
+
+fn request_input(nonce: String) -> Result<u32> {
+    start_input_service()?;
+    let reply: (Option<String>, u32) = serde_json::from_slice(&exchange(Request::InputAgent { nonce })?)?;
+    ensure!(reply.0.is_none() && reply.1 != 0, "服务输入代理启动失败");
+    Ok(reply.1)
+}
+
+fn exchange(request: Request) -> Result<Vec<u8>> {
     let sid = owner()?;
     let bytes = serde_json::to_vec(&request)?;
     ensure!(bytes.len() <= LIMIT, "无人值守配置过大");
@@ -269,11 +285,7 @@ pub(crate) fn request(request: Request) -> Result<()> {
         } != 0
             && read > 0
         {
-            let error: Option<String> = serde_json::from_slice(&response[..read as usize])?;
-            if let Some(error) = error {
-                bail!("{error}");
-            }
-            return Ok(());
+            return Ok(response[..read as usize].to_vec());
         }
         ensure!(Instant::now() < deadline, "后台设置未得到系统服务确认");
         std::thread::sleep(Duration::from_millis(50));
@@ -384,6 +396,9 @@ impl Drop for Agent {
 }
 impl Agent {
     fn start(sid: &str, session: u32) -> Result<Self> {
+        Self::launch(sid, session, "--snowrc-system-agent")
+    }
+    fn launch(sid: &str, session: u32, arguments: &str) -> Result<Self> {
         ensure!(
             is_system() && session != 0 && session != u32::MAX,
             "系统会话不可用"
@@ -423,7 +438,7 @@ impl Agent {
             );
             let executable = worker(sid)?;
             let executable = wide(executable.to_str().context("服务程序路径无效")?);
-            let mut command = wide("SnowRCService.exe --snowrc-system-agent");
+            let mut command = wide(&format!("SnowRCService.exe {arguments}"));
             let mut desktop = wide("winsta0\\default");
             let mut startup: STARTUPINFOW = zeroed();
             startup.cb = size_of::<STARTUPINFOW>() as u32;
@@ -491,6 +506,7 @@ pub(crate) struct Supervisor {
     paused: bool,
     agent: Option<Agent>,
     retry: Instant,
+    inputs: Vec<Agent>,
 }
 impl Supervisor {
     pub(crate) fn new(sid: &str) -> Result<Self> {
@@ -527,10 +543,25 @@ impl Supervisor {
             paused: false,
             agent: None,
             retry: Instant::now(),
+            inputs: Vec::new(),
         })
     }
     fn apply(&mut self, request: Request) -> Result<()> {
         match request {
+            Request::InputAgent { nonce } => {
+                ensure!(uuid::Uuid::parse_str(&nonce).is_ok(), "输入代理标识无效");
+                self.inputs.retain(|agent| unsafe { WaitForSingleObject(agent.process.0, 0) } == WAIT_TIMEOUT);
+                ensure!(self.inputs.len() < 4, "输入代理数量已达上限");
+                let mut pid = 0;
+                let mut session = 0;
+                ensure!(unsafe { GetNamedPipeClientProcessId(self.pipe.0, &mut pid) } != 0
+                    && unsafe { ProcessIdToSessionId(pid, &mut session) } != 0
+                    && session != 0 && session != u32::MAX, "无法验证输入代理请求会话");
+                // The service chooses the executable, owner and actual caller's
+                // session. IPC supplies no command, path or session override.
+                self.inputs.push(Agent::launch(&self.sid, session,
+                    &format!("--snowrc-input-agent {nonce} {pid}"))?);
+            }
             Request::Enable {
                 generation,
                 profile,
@@ -601,14 +632,15 @@ impl Supervisor {
                         null_mut(),
                     );
                     if ok != 0 && read > 0 {
+                        let input = serde_json::from_slice::<Request>(&buffer[..read as usize]).is_ok_and(|r| matches!(r, Request::InputAgent { .. }));
                         let result = serde_json::from_slice::<Request>(&buffer[..read as usize])
                             .map_err(anyhow::Error::from)
                             .and_then(|request| self.apply(request));
-                        self.reply = Some(serde_json::to_vec(
-                            &result
-                                .err()
-                                .map(|_| "系统无人值守设置未应用，请检查服务状态。"),
-                        )?);
+                        let error = result.err().map(|_| "系统服务设置未应用，请检查服务状态。");
+                        self.reply = Some(if input {
+                            let pid = if error.is_none() { self.inputs.last().map_or(0, |agent| GetProcessId(agent.process.0)) } else { 0 };
+                            serde_json::to_vec(&(error, pid))?
+                        } else { serde_json::to_vec(&error)? });
                     } else if GetLastError() == ERROR_MORE_DATA
                         || GetLastError() == ERROR_BROKEN_PIPE
                     {
@@ -654,6 +686,7 @@ impl Supervisor {
             }
         }
         let session = unsafe { WTSGetActiveConsoleSessionId() };
+        self.inputs.retain(|agent| unsafe { WaitForSingleObject(agent.process.0, 0) } == WAIT_TIMEOUT);
         if self.agent.as_ref().is_some_and(|a| {
             a.session != session || unsafe { WaitForSingleObject(a.process.0, 0) } != WAIT_TIMEOUT
         }) {
@@ -700,6 +733,9 @@ impl Drop for Supervisor {
 /// Only a protected executable with a real SYSTEM token can enable secure-
 /// desktop access. A command-line flag in a normal user process grants nothing.
 pub(crate) fn agent_entry(runtime: &tokio::runtime::Runtime) -> Result<bool> {
+    if input_agent::entry(runtime)? {
+        return Ok(true);
+    }
     if std::env::args().nth(1).as_deref() != Some("--snowrc-system-agent") {
         return Ok(false);
     }

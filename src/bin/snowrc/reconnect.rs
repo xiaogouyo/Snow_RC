@@ -69,6 +69,7 @@ pub(crate) async fn view(
     loop {
         *io.session_id.lock().unwrap_or_else(|e| e.into_inner()) = Some(session.id.clone());
         io.frames.send_replace(None);
+        io.input_warning.send_replace(None);
         io.audio_cancel.send_replace(None);
         io.network_frames.h264.store(false, Ordering::Release);
         io.capabilities.send_replace(false);

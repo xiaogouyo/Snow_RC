@@ -97,11 +97,11 @@ internal sealed class SetupWindow {
     private void SetBusy() {
         busy=true;ready.Visibility=Visibility.Collapsed;progressPanel.Visibility=Visibility.Visible;progress.IsIndeterminate=true;
         action.IsEnabled=false;browse.IsEnabled=false;path.IsEnabled=false;desktop.IsEnabled=false;launch.IsEnabled=false;
-        actionText.Text="正在安装…";title.Text="正在安装 SnowRC";status.Text="仅安装到当前用户，不需要管理员权限。";
+        actionText.Text="正在安装…";title.Text="正在安装 SnowRC";status.Text="安装期间需要一次管理员授权，以注册远控后台服务。";
     }
     private void SetComplete() {
         busy=false;complete=true;ready.Visibility=Visibility.Collapsed;progressPanel.Visibility=Visibility.Visible;
-        title.Text="安装完成";detail.Text="已完成文件校验与快捷方式登记。";progress.IsIndeterminate=false;progress.Value=100;
+        title.Text="安装完成";detail.Text="已完成文件校验、快捷方式登记与后台服务初始化。";progress.IsIndeterminate=false;progress.Value=100;
         action.IsEnabled=true;actionText.Text="完成安装";launch.IsEnabled=true;
         ((StackPanel)Window.FindName("PrivacyLinks")).Visibility=Visibility.Visible;
         status.Text="无人值守设备请在 SnowRC 设置中授权。";
@@ -123,6 +123,16 @@ internal sealed class SetupWindow {
                         if(total>0){progress.Value=written*100.0/total;detail.Text=stage+String.Format(" {0:0.0} / {1:0.0} MB",written/1048576.0,total/1048576.0);}
                     }));
                 });
+                Window.Dispatcher.Invoke(new Action(delegate { detail.Text="正在注册远控后台服务，请允许管理员授权…";progress.IsIndeterminate=true; }));
+                // Capture the actual installing user's SID before UAC. The
+                // elevated helper must not infer an alternate admin's identity.
+                string sid=System.Security.Principal.WindowsIdentity.GetCurrent().User.Value;
+                using(Process service=Process.Start(new ProcessStartInfo(Path.Combine(installed,"SnowRC.exe"),
+                    "--snowrc-service-setup install "+sid) {UseShellExecute=true,Verb="runas",WindowStyle=ProcessWindowStyle.Hidden,WorkingDirectory=installed})) {
+                    if(service==null)throw new IOException("无法启动后台服务初始化，程序文件已安装，请重试完成服务注册。");
+                    service.WaitForExit();
+                    if(service.ExitCode!=0)throw new IOException("程序文件已安装，但后台服务初始化失败，请重试安装或在设置中修复服务。");
+                }
             });
             SetComplete();
         }catch(Exception error) {

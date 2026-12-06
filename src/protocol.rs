@@ -57,6 +57,10 @@ pub enum Request {
     Session {
         id: String,
     },
+    /// Host-only check used by the privileged input agent. Never grants access.
+    InputPermission {
+        id: String,
+    },
     Offer {
         id: String,
         sdp: String,

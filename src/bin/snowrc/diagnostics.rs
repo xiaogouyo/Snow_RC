@@ -24,10 +24,11 @@ pub(crate) fn initialize() {
     let role = match std::env::args().nth(1).as_deref() {
         Some("--snowrc-windows-service") => "service",
         Some("--snowrc-system-agent") => "agent",
+        Some("--snowrc-input-agent") => "input-agent",
         Some("--snowrc-service-setup") => "setup",
         _ => "application",
     };
-    let root = if matches!(role, "service" | "agent") {
+    let root = if matches!(role, "service" | "agent" | "input-agent") {
         std::env::current_exe()
             .ok()
             .and_then(|p| p.parent().map(|p| p.join("logs")))

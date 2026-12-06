@@ -20,6 +20,7 @@ pub fn guest_operation(request: &Request) -> bool {
             | Request::Pending { ready: None }
             | Request::Decide { .. }
             | Request::Session { .. }
+            | Request::InputPermission { .. }
             | Request::Offer { .. }
             | Request::Answer { .. }
             | Request::End { .. }

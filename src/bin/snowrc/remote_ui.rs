@@ -522,7 +522,8 @@ impl Viewer {
                     if ui
                         .add_enabled(
                             !self.view_only,
-                            egui::Button::new(if self.view_only { "观看" } else { "键鼠" }).selected(self.keyboard),
+                            egui::Button::new(if self.view_only { "观看" } else { "键鼠" })
+                                .selected(self.keyboard),
                         )
                         .on_hover_text("允许 / 暂停发送键鼠输入")
                         .clicked()
@@ -611,7 +612,9 @@ impl Viewer {
                             texture.size()[1]
                         ));
                     }
-                    ui.small(if self.focused {
+                    ui.small(if self.input_warning.borrow().is_some() {
+                        "RC-207 · 被控端拒绝输入，画面保持连接"
+                    } else if self.focused {
                         "正在控制 · Shift + Esc 释放键鼠"
                     } else if self.view_only {
                         "桌面观看 · 不发送键鼠输入"

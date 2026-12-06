@@ -17,15 +17,46 @@ pub fn system_mode() -> bool {
     super::super::desktop::windows_service::system_host::secure_desktop_allowed()
 }
 
+thread_local! {
+    static INPUT_SESSION: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+pub(crate) fn set_input_session(id: &str) {
+    INPUT_SESSION.with(|session| *session.borrow_mut() = Some(id.into()));
+    super::super::diagnostics::event("INFO", "input", Some(id), "worker_context", &input_context());
+}
+
 pub fn default_desktop() -> bool {
     input_desktop(system_mode())
 }
 
-pub(super) fn ordinary_desktop() -> bool {
-    input_desktop(false)
+pub(super) fn capture_desktop() -> Option<String> {
+    if system_mode() && !active_session() { return None; }
+    unsafe {
+        let desktop = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS);
+        if desktop.is_null() { return None; }
+        let name = desktop_name(desktop);
+        CloseDesktop(desktop);
+        (name.eq_ignore_ascii_case("Default") || (system_mode() && name.eq_ignore_ascii_case("Winlogon"))).then_some(name)
+    }
+}
+
+fn active_session() -> bool {
+    use windows_sys::Win32::System::{RemoteDesktop::*, Threading::GetCurrentProcessId};
+    unsafe {
+        let mut session = 0;
+        if ProcessIdToSessionId(GetCurrentProcessId(), &mut session) == 0 || session == 0 { return false; }
+        let mut data = null_mut();
+        let mut length = 0;
+        if WTSQuerySessionInformationW(null_mut(), session, WTSConnectState, &mut data, &mut length) == 0 { return false; }
+        let active = length as usize >= size_of::<WTS_CONNECTSTATE_CLASS>()
+            && *(data.cast::<WTS_CONNECTSTATE_CLASS>()) == WTSActive;
+        WTSFreeMemory(data.cast());
+        active
+    }
 }
 
 fn input_desktop(allow_secure: bool) -> bool {
+    if allow_secure && !active_session() { return false; }
     unsafe {
         let desktop = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS);
         if desktop.is_null() {
@@ -258,6 +289,7 @@ pub enum Event {
 pub struct Input {
     keys: HashSet<u16>,
     buttons: HashSet<u8>,
+    desktop: String,
 }
 
 /// Windows desktop attachment and held keys must stay on one native thread.
@@ -269,7 +301,23 @@ pub struct InputWorker {
     pub failure: tokio::sync::watch::Receiver<Option<String>>,
 }
 impl InputWorker {
+    pub(crate) fn for_session(_backend: &super::Backend, id: &str) -> Result<Self> {
+        let id = id.to_owned();
+        Self::spawn(move || {
+            set_input_session(&id);
+            let mut input = Input::default();
+            move |event| input.apply(event)
+        })
+    }
     pub fn new() -> Result<Self> {
+        Self::spawn(|| {
+            let mut input = Input::default();
+            move |event| input.apply(event)
+        })
+    }
+    fn spawn<F: FnMut(Event) -> Result<()> + 'static>(
+        make: impl FnOnce() -> F + Send + 'static,
+    ) -> Result<Self> {
         let (sender, receiver) = std::sync::mpsc::sync_channel(96);
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let cancelled = stop.clone();
@@ -277,14 +325,19 @@ impl InputWorker {
         let thread = std::thread::Builder::new()
             .name("snowrc-input".into())
             .spawn(move || {
-                let mut input = Input::default();
+                let mut apply = make();
                 while !cancelled.load(std::sync::atomic::Ordering::Acquire) {
                     match receiver.recv_timeout(std::time::Duration::from_millis(50)) {
                         Ok(event) => {
-                            if let Err(error) = input.apply(event) {
-                                failure.send_replace(Some(error.to_string()));
-                                break;
-                            }
+                            let error = apply(event).err().map(|error| error.to_string());
+                            failure.send_if_modified(|previous| {
+                                if *previous == error {
+                                    false
+                                } else {
+                                    *previous = error;
+                                    true
+                                }
+                            });
                         }
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
                         Err(_) => break,
@@ -320,6 +373,37 @@ impl Drop for InputWorker {
 #[cfg(test)]
 mod input_worker_tests {
     use super::*;
+    #[test]
+    fn denied_input_does_not_kill_worker_and_next_input_can_recover() {
+        let (processed, done) = std::sync::mpsc::channel();
+        let mut worker = InputWorker::spawn(move || {
+            let mut first = true;
+            move |_| {
+                if first {
+                    first = false;
+                    anyhow::bail!("Windows denied test input");
+                }
+                processed.send(()).unwrap();
+                Ok(())
+            }
+        })
+        .unwrap();
+        worker.send(Event::Release).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while worker.failure.borrow().is_none() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        worker.send(Event::Release).unwrap();
+        done.recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        while worker.failure.borrow().is_some() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(!worker.thread.as_ref().unwrap().is_finished());
+        worker.failure.borrow_and_update();
+    }
     #[test]
     fn input_worker_owns_a_native_thread_and_joins_on_disconnect() {
         let worker = InputWorker::new().unwrap();
@@ -381,11 +465,55 @@ fn report_input_failure(message: &str) {
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     if last.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(5)) {
         *last = Some(std::time::Instant::now());
-        super::super::diagnostics::event("ERROR", "input", None, "injection_failed", message);
+        INPUT_SESSION.with(|session| super::super::diagnostics::event("ERROR", "input", session.borrow().as_deref(), "injection_failed", message));
+    }
+}
+
+fn desktop_name(desktop: HDESK) -> String {
+    let mut data = [0u16; 128];
+    let mut count = 0;
+    if unsafe { GetUserObjectInformationW(desktop, UOI_NAME, data.as_mut_ptr().cast(), size_of_val(&data) as u32, &mut count) } == 0 {
+        return "unavailable".into();
+    }
+    String::from_utf16_lossy(&data[..data.iter().position(|v| *v == 0).unwrap_or(data.len())])
+}
+
+fn integrity(process: windows_sys::Win32::Foundation::HANDLE) -> Option<u32> {
+    use windows_sys::Win32::{Foundation::CloseHandle, Security::*, System::Threading::OpenProcessToken};
+    unsafe {
+        let mut token = null_mut();
+        if OpenProcessToken(process, TOKEN_QUERY, &mut token) == 0 { return None; }
+        let mut data = [0usize; 128];
+        let mut size = 0;
+        let ok = GetTokenInformation(token, TokenIntegrityLevel, data.as_mut_ptr().cast(), size_of_val(&data) as u32, &mut size);
+        let result = if ok != 0 {
+            let sid = (*(data.as_ptr().cast::<TOKEN_MANDATORY_LABEL>())).Label.Sid;
+            let count = *GetSidSubAuthorityCount(sid);
+            if count > 0 { Some(*GetSidSubAuthority(sid, u32::from(count - 1))) } else { None }
+        } else { None };
+        CloseHandle(token);
+        result
+    }
+}
+
+fn input_context() -> String {
+    use windows_sys::Win32::{Foundation::CloseHandle, System::{RemoteDesktop::ProcessIdToSessionId, Threading::*}, UI::WindowsAndMessaging::*};
+    unsafe {
+        let mut session = u32::MAX;
+        ProcessIdToSessionId(GetCurrentProcessId(), &mut session);
+        let mut target = 0;
+        GetWindowThreadProcessId(GetForegroundWindow(), &mut target);
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, target);
+        let target_integrity = if process.is_null() { None } else { let level = integrity(process); CloseHandle(process); level };
+        let desktop = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS);
+        let name = if desktop.is_null() { "unavailable".into() } else { let name = desktop_name(desktop); CloseDesktop(desktop); name };
+        format!("pid={} session_id={session} integrity={:?} foreground_pid={target} foreground_integrity={target_integrity:?} input_desktop={name} thread_desktop={} system_agent={}",
+            GetCurrentProcessId(), integrity(GetCurrentProcess()), desktop_name(GetThreadDesktop(GetCurrentThreadId())), system_mode())
     }
 }
 
 fn send(inputs: &[INPUT]) -> bool {
+    unsafe { windows_sys::Win32::Foundation::SetLastError(0); }
     let sent = unsafe {
         SendInput(
             inputs.len() as u32,
@@ -393,12 +521,13 @@ fn send(inputs: &[INPUT]) -> bool {
             size_of::<INPUT>() as i32,
         )
     };
+    let os_error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
     if sent != inputs.len() as u32 {
         // Do not record input contents. UIPI can block SendInput without an OS error.
         report_input_failure(&format!(
-            "sent={sent} expected={} os_error={}; check host elevation and input desktop",
+            "sent={sent} expected={} os_error={os_error}; {}; cause=undetermined (UIPI is not reported by SendInput)",
             inputs.len(),
-            std::io::Error::last_os_error()
+            input_context()
         ));
         false
     } else {
@@ -411,10 +540,18 @@ impl Input {
         let _desktop = match DesktopGuard::attach() {
             Ok(desktop) => desktop,
             Err(error) => {
-                report_input_failure(&format!("input desktop: {error}"));
+                self.desktop.clear();
+                report_input_failure(&format!("input desktop: {error}; {}", input_context()));
                 return Err(error);
             }
         };
+        let desktop = unsafe { desktop_name(GetThreadDesktop(windows_sys::Win32::System::Threading::GetCurrentThreadId())) };
+        if self.desktop != desktop {
+            // Do not carry a held modifier/button across desktop boundaries.
+            self.release();
+            INPUT_SESSION.with(|session| super::super::diagnostics::event("INFO", "input", session.borrow().as_deref(), "desktop_changed", &format!("from={} to={desktop}; {}", self.desktop, input_context())));
+            self.desktop = desktop;
+        }
         let move_to = |x: u16, y: u16| {
             mouse(
                 MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE,

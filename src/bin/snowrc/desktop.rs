@@ -601,6 +601,7 @@ struct Desktop {
     settings_tab: SettingsTab,
     recent: Vec<RecentDevice>,
     pending_recent: Option<RecentDevice>,
+    incoming_takeover: Option<(Arc<Backend>, String, Access)>,
     notice_since: Instant,
     fixed_verification: Option<String>,
     verification_draft: String,
@@ -782,6 +783,7 @@ impl Desktop {
             settings_tab: SettingsTab::General,
             recent: load_recent(),
             pending_recent: None,
+            incoming_takeover: None,
             notice_since: Instant::now(),
             fixed_verification: None,
             verification_draft: String::new(),
@@ -888,6 +890,7 @@ impl Desktop {
         self.changing_verification = None;
         self.verification_draft.clear();
         self.backend = None;
+        self.incoming_takeover = None;
         self.snapshot = Snapshot::default();
         self.receive = false;
         self.unattended = false;
@@ -1617,7 +1620,7 @@ impl Desktop {
                     self.receive
                 }
             })
-            .filter(|session| !busy[usize::from(session.camera)])
+            .filter(|session| !session.camera || !busy[1])
         {
             let name = self
                 .snapshot
@@ -1724,7 +1727,15 @@ impl Desktop {
         if let Some((id, accept)) = choice {
             self.snapshot.pending.retain(|session| session.id != id);
             if let Some(access) = accept {
-                self.connection(backend.clone(), Some(id), String::new(), Some(access));
+                if access != Access::Camera && self.kind_busy(false) {
+                    if let Some(stop) = &self.stop {
+                        stop.send_replace(true);
+                    }
+                    self.incoming_takeover = Some((backend.clone(), id, access));
+                    self.message("正在结束旧桌面会话，随后接入新控制端。", false);
+                } else {
+                    self.connection(backend.clone(), Some(id), String::new(), Some(access));
+                }
             } else {
                 let backend = backend.clone();
                 self.start(
@@ -2250,6 +2261,11 @@ impl eframe::App for Desktop {
                 }
                 Err(error) => self.message(error.to_string(), true),
             }
+        }
+        if !self.kind_busy(false)
+            && let Some((backend, id, access)) = self.incoming_takeover.take()
+        {
+            self.connection(backend, Some(id), String::new(), Some(access));
         }
         if let Some(result) = Self::collect(&self.runtime, &mut self.refresh) {
             match result {

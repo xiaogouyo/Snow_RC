@@ -20,7 +20,7 @@ struct Owner {
     #[serde(default)]
     app_version: String,
 }
-const BOOTSTRAP_VERSION: u32 = 6;
+const BOOTSTRAP_VERSION: u32 = 7;
 #[path = "system_host.rs"]
 pub(crate) mod system_host;
 const ENABLE_BOOT: u32 = 128;
@@ -105,7 +105,7 @@ fn owner_sddl(sid: &str) -> Result<String> {
         "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;CCLCRPWPLOCRRC;;;{sid})"
     ))
 }
-pub(super) fn installed() -> bool {
+pub(crate) fn installed() -> bool {
     let Ok(sid) = owner() else { return false };
     unsafe {
         let manager = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
@@ -162,9 +162,28 @@ pub(super) fn initialize() -> Result<()> {
     let sid = owner()?;
     wait_until_stable(|| query_status(&sid), std::thread::sleep, Instant::now)?;
     if initialized() {
-        return Ok(());
+        return start_input_service();
     }
     privileged_setup(true)
+}
+
+/// Demand-start the installed broker without changing the user's boot or
+/// unattended preferences. The owner's SCM ACL grants START, not CONFIG.
+pub(crate) fn start_input_service() -> Result<()> {
+    let sid = owner()?;
+    unsafe {
+        let manager = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
+        ensure!(!manager.is_null(), "无法连接服务管理器");
+        let service = OpenServiceW(manager, wide(&identity(&sid)).as_ptr(), SERVICE_START | SERVICE_QUERY_STATUS);
+        CloseServiceHandle(manager);
+        ensure!(!service.is_null(), "远控后台服务未安装，请修复服务");
+        let started = StartServiceW(service, 0, std::ptr::null());
+        let error = GetLastError();
+        CloseServiceHandle(service);
+        ensure!(started != 0 || error == ERROR_SERVICE_ALREADY_RUNNING,
+            "无法启动远控后台服务（Windows 错误 {error}）");
+    }
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -629,7 +648,60 @@ fn configure(sid: &str, install: bool) -> Result<()> {
     Ok(())
 }
 
-/// The UAC helper receives an immutable SID, never passwords, tokens, or shell code.
+/// Elevate only the interactive desktop entry; service and update helpers keep their own entry paths.
+pub(crate) fn elevate_desktop() -> Result<bool> {
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
+    };
+    unsafe {
+        let mut token = std::ptr::null_mut();
+        ensure!(
+            OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) != 0,
+            "无法检查管理员权限"
+        );
+        let mut elevation: TOKEN_ELEVATION = std::mem::zeroed();
+        let mut length = 0;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            (&mut elevation as *mut TOKEN_ELEVATION).cast(),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut length,
+        );
+        CloseHandle(token);
+        ensure!(ok != 0, "无法读取管理员权限状态");
+        if elevation.TokenIsElevated != 0 {
+            return Ok(false);
+        }
+        let exe = std::env::current_exe()?;
+        let exe = wide(exe.to_str().context("程序路径无效")?);
+        let mut info: SHELLEXECUTEINFOW = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+        // Keep these buffers alive throughout ShellExecuteExW.
+        let verb = wide("runas");
+        let args = wide("desktop");
+        info.lpVerb = verb.as_ptr();
+        info.lpFile = exe.as_ptr();
+        info.lpParameters = args.as_ptr();
+        info.nShow = 1;
+        if ShellExecuteExW(&mut info) == 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() == Some(ERROR_CANCELLED as i32) {
+                crate::diagnostics::event(
+                    "WARN",
+                    "startup",
+                    None,
+                    "elevation_cancelled",
+                    "Running without administrator privileges; elevated target windows may reject input",
+                );
+                return Ok(false);
+            }
+            return Err(error).context("无法请求管理员运行");
+        }
+        Ok(true)
+    }
+}
+
 fn privileged_setup(install: bool) -> Result<()> {
     let sid = owner()?;
     let exe = std::env::current_exe()?;

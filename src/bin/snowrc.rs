@@ -550,11 +550,17 @@ fn run() -> Result<()> {
     }
     #[cfg(all(windows, feature = "desktop"))]
     if std::env::args_os().len() == 1 {
+        if !desktop::windows_service::installed() && desktop::windows_service::elevate_desktop()? {
+            return Ok(());
+        }
         return desktop::run(runtime.handle().clone());
     }
     let args = Args::parse();
     #[cfg(all(windows, feature = "desktop"))]
     if matches!(args.command, Command::Desktop) {
+        if !desktop::windows_service::installed() && desktop::windows_service::elevate_desktop()? {
+            return Ok(());
+        }
         return desktop::run(runtime.handle().clone());
     }
     runtime.block_on(cli(args))

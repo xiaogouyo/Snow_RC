@@ -1,5 +1,38 @@
 use super::*;
 
+pub(super) fn supersede_desktop(
+    db: &Connection,
+    target: &str,
+    keep: &str,
+    approved: bool,
+) -> Result<(), Failure> {
+    let mut statement = db.prepare("SELECT id FROM sessions WHERE target=?1 AND id<>?2 AND status<2 AND (?3 OR status=0) AND COALESCE((SELECT camera FROM session_media WHERE session=sessions.id),0)=0")?;
+    let old = statement
+        .query_map(params![target, keep, approved], |row| {
+            row.get::<_, String>(0)
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for id in old {
+        let root: Option<String> = db
+            .query_row(
+                "SELECT root FROM session_reconnect WHERE session=?",
+                [&id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(root) = root {
+            db.execute("UPDATE sessions SET status=2,offer=NULL,answer=NULL WHERE id IN (SELECT session FROM session_reconnect WHERE root=?)", [&root])?;
+            db.execute("DELETE FROM session_updates WHERE root=?", [&root])?;
+            db.execute("DELETE FROM session_reconnect WHERE root=?", [&root])?;
+        }
+        db.execute(
+            "UPDATE sessions SET status=2,offer=NULL,answer=NULL WHERE id=?",
+            [&id],
+        )?;
+    }
+    Ok(())
+}
+
 pub(super) fn schema(db: &Connection) -> rusqlite::Result<()> {
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS session_reconnect(
@@ -12,6 +45,16 @@ pub(super) fn schema(db: &Connection) -> rusqlite::Result<()> {
 }
 
 impl Store {
+    pub(super) fn input_permission(&self, id: &str, device: &str, time: i64) -> Reply {
+        let session = self.session(id, device, time)?;
+        let allowed = session.target == device
+            && session.status == Status::Approved && !session.camera
+            && session.resume_control != Some(false)
+            && self.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM session_reconnect WHERE session=?1 AND control=1 AND expires>?2 AND successor IS NULL)",
+                params![id, time], |row| row.get::<_, bool>(0))?;
+        Ok(Json(json!(allowed)))
+    }
     pub(super) fn prepare_update(&self, device: &str, time: i64) -> Reply {
         let tx = self.db.unchecked_transaction()?;
         tx.execute("DELETE FROM session_updates WHERE expires<=?", [time])?;
@@ -135,6 +178,43 @@ impl Store {
 mod tests {
     use super::*;
     #[test]
+    fn desktop_takeover_preserves_camera_and_revokes_old_reconnect() {
+        let store = fixture(false);
+        let _ = store
+            .allow_reconnect("original", "host", true, 100)
+            .unwrap();
+        store
+            .db
+            .execute(
+                "INSERT INTO sessions VALUES ('camera','caller','host',0,1,1000,NULL,NULL)",
+                [],
+            )
+            .unwrap();
+        store
+            .db
+            .execute("INSERT INTO session_media VALUES ('camera',1)", [])
+            .unwrap();
+        let tx = store.db.unchecked_transaction().unwrap();
+        supersede_desktop(&tx, "host", "new-request", false).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(
+            store.session("original", "host", 101).unwrap().status,
+            Status::Approved
+        );
+        let tx = store.db.unchecked_transaction().unwrap();
+        supersede_desktop(&tx, "host", "new-request", true).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(
+            store.session("original", "host", 102).unwrap().status,
+            Status::Closed
+        );
+        assert_eq!(
+            store.session("camera", "host", 102).unwrap().status,
+            Status::Approved
+        );
+        assert!(store.reconnect("original", "caller", 102).is_err());
+    }
+    #[test]
     fn update_wait_is_host_scoped_and_manual_end_revokes_it() {
         let store = fixture(false);
         let _ = store
@@ -195,6 +275,34 @@ mod tests {
             .execute("INSERT INTO session_media VALUES ('original',?)", [camera])
             .unwrap();
         store
+    }
+    #[test]
+    fn privileged_input_permission_is_host_only_live_and_revocable() {
+        let store = fixture(false);
+        assert_eq!(store.input_permission("original", "host", 100).unwrap().0, json!(false));
+        let _ = store.allow_reconnect("original", "host", true, 100).unwrap();
+        assert_eq!(store.input_permission("original", "host", 101).unwrap().0, json!(true));
+        assert_eq!(store.input_permission("original", "caller", 101).unwrap().0, json!(false));
+        assert!(store.input_permission("original", "other", 101).is_err());
+        assert_eq!(store.input_permission("original", "host", 120).unwrap().0, json!(false));
+        store.revoke_reconnect("original").unwrap();
+        assert_eq!(store.input_permission("original", "host", 102).unwrap().0, json!(false));
+    }
+    #[test]
+    fn viewing_camera_pending_and_closed_sessions_never_gain_input() {
+        let store = fixture(false);
+        let _ = store.allow_reconnect("original", "host", false, 100).unwrap();
+        let _ = store.allow_reconnect("original", "host", true, 101).unwrap();
+        assert_eq!(store.input_permission("original", "host", 102).unwrap().0, json!(false));
+        let camera = fixture(true);
+        let _ = camera.allow_reconnect("original", "host", false, 100).unwrap();
+        assert_eq!(camera.input_permission("original", "host", 101).unwrap().0, json!(false));
+        let store = fixture(false);
+        let _ = store.allow_reconnect("original", "host", true, 100).unwrap();
+        for status in [0, 2] {
+            store.db.execute("UPDATE sessions SET status=? WHERE id='original'", [status]).unwrap();
+            assert_eq!(store.input_permission("original", "host", 101).unwrap().0, json!(false));
+        }
     }
     #[test]
     fn continuation_is_host_issued_scoped_idempotent_and_expires() {

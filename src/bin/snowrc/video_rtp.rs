@@ -914,22 +914,44 @@ impl DesktopCapture {
             tokio::sync::oneshot::Sender<Result<Option<EncodedUnit>>>,
         )>(1);
         tokio::task::spawn_blocking(move || {
-            let _desktop = match windows::DesktopGuard::attach() {
-                Ok(guard) => guard,
-                Err(error) => {
-                    while let Some((_, result)) = rx.blocking_recv() {
-                        let _ = result.send(Err(anyhow!("无法附加交互桌面：{error:#}")));
-                    }
-                    return;
-                }
-            };
+            let mut desktop = None::<(String, windows::DesktopGuard)>;
             let mut state = EncodeState::default();
+            let mut recovery = None::<Instant>;
             while let Some((req, result)) = rx.blocking_recv() {
-                if !windows::ordinary_desktop() {
-                    let _ = result.send(Err(anyhow!("普通交互桌面已切换")));
-                    break;
+                let Some(name) = windows::capture_desktop() else {
+                    state = EncodeState::default();
+                    desktop.take();
+                    recovery = None;
+                    let _ = result.send(Ok(None));
+                    continue;
+                };
+                if desktop.as_ref().is_none_or(|(previous, _)| *previous != name) {
+                    // Destroy desktop-bound DXGI/MF resources before detaching.
+                    // The first frame from the new encoder is an IDR frame.
+                    state = EncodeState::default();
+                    desktop.take();
+                    match windows::DesktopGuard::attach() {
+                        Ok(guard) => {
+                            crate::diagnostics::event("INFO", "desktop_capture", None, "desktop_changed", &name);
+                            desktop = Some((name, guard));
+                        }
+                        Err(_) => { let _ = result.send(Ok(None)); continue; }
+                    }
                 }
-                let _ = result.send(state.frame(req, crate::media_clock::source_us(), None));
+                let frame = state.frame(req, crate::media_clock::source_us(), None);
+                let switched = windows::capture_desktop().as_ref() != desktop.as_ref().map(|(name, _)| name);
+                let transient = frame.as_ref().err().is_some_and(|error| capture_transition_error(&format!("{error:#}")));
+                let retry = frame.is_err() && (switched || (transient && recovery.get_or_insert_with(Instant::now).elapsed() < Duration::from_secs(5)));
+                if retry {
+                    crate::diagnostics::event("WARN", "desktop_capture", None, "desktop_recovery", "reset DXGI/MF after desktop transition");
+                    state = EncodeState::default();
+                    desktop.take();
+                    std::thread::sleep(Duration::from_millis(100));
+                    let _ = result.send(Ok(None));
+                } else {
+                    if frame.is_ok() { recovery = None; }
+                    let _ = result.send(frame);
+                }
             }
         });
         Self { jobs }
@@ -942,6 +964,11 @@ impl DesktopCapture {
             .map_err(|_| anyhow!("采集线程已停止"))?;
         rx.await?
     }
+}
+fn capture_transition_error(message: &str) -> bool {
+    // DXGI ACCESS_LOST / NOT_CURRENTLY_AVAILABLE and desktop access denied.
+    // Encoder/driver failures outside this narrow set remain visible errors.
+    ["887A0026", "887A0022", "80070005"].iter().any(|code| message.to_ascii_uppercase().contains(code))
 }
 impl Sender {
     pub fn request(

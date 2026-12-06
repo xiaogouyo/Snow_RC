@@ -361,11 +361,14 @@ impl Store {
                     params![time, device, target, camera],
                     |row| row.get(0),
                 )?;
-                if busy {
+                if busy && camera {
                     return Err(CONFLICT);
                 }
                 tx.execute("DELETE FROM assistance_codes WHERE device=?", [&target])?;
                 let id = Uuid::new_v4().to_string();
+                if !camera {
+                    reconnect::supersede_desktop(&tx, &target, &id, false)?;
+                }
                 tx.execute(
                     "INSERT INTO sessions VALUES (?,?,?,0,0,?,NULL,NULL)",
                     params![id, device, target, time + 90],
@@ -446,11 +449,14 @@ impl Store {
                     return Err(DENIED);
                 }
                 let unattended = ready;
-                if self.db.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE target=?1 AND caller=?2 AND status<2 AND expires>?3 AND COALESCE((SELECT camera FROM session_media WHERE session=sessions.id),0)=?4)", params![target,device,time,camera], |row| row.get(0))? { return Err(CONFLICT); }
+                if camera && self.db.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE target=?1 AND caller=?2 AND status<2 AND expires>?3 AND COALESCE((SELECT camera FROM session_media WHERE session=sessions.id),0)=?4)", params![target,device,time,camera], |row| row.get(0))? { return Err(CONFLICT); }
                 self.db
                     .execute("DELETE FROM sessions WHERE expires<?", [time - 86400])?;
                 let id = Uuid::new_v4().to_string();
                 let tx = self.db.unchecked_transaction()?;
+                if !camera {
+                    reconnect::supersede_desktop(&tx, &target, &id, unattended)?;
+                }
                 tx.execute(
                     "INSERT INTO sessions VALUES (?,?,?,?,0,?,NULL,NULL)",
                     params![id, device, target, unattended, time + 90],
@@ -515,6 +521,9 @@ impl Store {
                     self.revoke_reconnect(&id)?;
                 }
                 let tx = self.db.unchecked_transaction()?;
+                if accept && !session.camera {
+                    reconnect::supersede_desktop(&tx, &session.target, &id, true)?;
+                }
                 if accept && h264 {
                     tx.execute("INSERT INTO h264_sessions(session) VALUES (?)", [&id])?;
                 }
@@ -524,6 +533,9 @@ impl Store {
                 )?;
                 tx.commit()?;
                 Ok(Json(json!(self.session(&id, device, time)?)))
+            }
+            Request::InputPermission { id } => {
+                self.input_permission(&id, device, time)
             }
             Request::Session { id } => {
                 let session = self.session(&id, device, time)?;
@@ -1029,22 +1041,33 @@ mod camera_session_tests {
         )?;
         assert!(!desktop.camera && camera.camera);
         let third = issue()?;
+        let replacement: Session = serde_json::from_value(
+            store
+                .call(
+                    Request::JoinCode {
+                        code: third.code.clone(),
+                        camera: false,
+                    },
+                    Some(&caller.token),
+                    true,
+                    ip,
+                )
+                .unwrap()
+                .0,
+        )?;
+        assert_eq!(
+            store
+                .session(&desktop.id, &host.device, now())
+                .unwrap()
+                .status,
+            Status::Closed
+        );
+        assert!(!replacement.camera);
+        let fourth = issue()?;
         assert!(matches!(
             store.call(
                 Request::JoinCode {
-                    code: third.code.clone(),
-                    camera: false
-                },
-                Some(&caller.token),
-                true,
-                ip
-            ),
-            Err(Failure(code,_)) if code==StatusCode::CONFLICT
-        ));
-        assert!(matches!(
-            store.call(
-                Request::JoinCode {
-                    code: third.code,
+                    code: fourth.code,
                     camera: true
                 },
                 Some(&stranger.token),
@@ -1231,9 +1254,27 @@ mod camera_session_tests {
                 .0,
         )?;
         assert!(!desktop.camera && desktop.status == Status::Pending);
-        assert!(
-            matches!(store.call(Request::Begin {prefer_grant: false,target:"host".into(),unattended:false,camera:false},Some(&caller),false,ip),Err(Failure(code,_)) if code==StatusCode::CONFLICT)
+        let replacement: Session = serde_json::from_value(
+            store
+                .call(
+                    Request::Begin {
+                        prefer_grant: false,
+                        target: "host".into(),
+                        unattended: false,
+                        camera: false,
+                    },
+                    Some(&caller),
+                    false,
+                    ip,
+                )
+                .unwrap()
+                .0,
+        )?;
+        assert_eq!(
+            store.session(&desktop.id, "caller", now()).unwrap().status,
+            Status::Closed
         );
+        let desktop = replacement;
         let _ = store
             .call(
                 Request::Decide {

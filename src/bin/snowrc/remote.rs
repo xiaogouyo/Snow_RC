@@ -8,7 +8,7 @@ use std::{
 use webrtc::data_channel::data_channel_state::RTCDataChannelState;
 
 #[path = "snowrc_windows.rs"]
-mod windows;
+pub(crate) mod windows;
 
 pub(super) fn interactive_camera_desktop() -> bool {
     !windows::system_mode() && windows::default_desktop()
@@ -234,10 +234,12 @@ pub struct Viewer {
     show_stats: bool,
     title: String,
     keyboard: bool,
+    input_warning: watch::Receiver<Option<String>>,
 }
 
 #[derive(Clone)]
 pub struct ViewerIo {
+    input_warning: watch::Sender<Option<String>>,
     session_id: Arc<std::sync::Mutex<Option<String>>>,
     feedback: watch::Receiver<crate::network::Feedback>,
     network: watch::Receiver<crate::network::Policy>,
@@ -300,9 +302,11 @@ impl Viewer {
         let (capabilities, capabilities_rx) = watch::channel(false);
         let (source, source_rx) = watch::channel(None);
         let (status, _) = watch::channel(ConnectionStatus::phase(ConnectionStage::Requesting));
+        let (input_warning, input_warning_rx) = watch::channel(None);
         let session_id = Arc::new(std::sync::Mutex::new(None));
         (
             Self {
+                input_warning: input_warning_rx,
                 session_id: session_id.clone(),
                 presentation_queue: std::collections::VecDeque::new(),
                 #[cfg(test)]
@@ -350,6 +354,7 @@ impl Viewer {
                 keyboard: true,
             },
             ViewerIo {
+                input_warning,
                 session_id,
                 feedback: feedback_rx,
                 network: network_rx,
@@ -1156,6 +1161,22 @@ async fn monitor(
     }
 }
 
+fn input_notice(data: &[u8], warning: &watch::Sender<Option<String>>) -> bool {
+    if data == b"snowrc-input-ok" {
+        warning.send_replace(None);
+        return true;
+    }
+    if let Ok(text) = std::str::from_utf8(data)
+        && let Some(reason) = text.strip_prefix("snowrc-input-error:")
+        && reason.len() <= 384
+    {
+        crate::diagnostics::event("ERROR", "input", None, "RC-207", reason);
+        warning.send_replace(Some(reason.to_owned()));
+        return true;
+    }
+    false
+}
+
 fn transient_signaling_error(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
         cause.downcast_ref::<reqwest::Error>().is_some_and(|error| {
@@ -1284,6 +1305,7 @@ async fn view_inner(
         let info = info.clone();
         let heartbeat = heartbeat.clone();
         let protocol_status = protocol_status.clone();
+        let input_warning = io.input_warning.clone();
 
         let video = weak.clone();
         let capabilities = io.capabilities.clone();
@@ -1294,15 +1316,7 @@ async fn view_inner(
         let network_frames = network_frames.clone();
         Box::pin(async move {
             if message.is_string {
-                if let Ok(text) = std::str::from_utf8(&message.data)
-                    && let Some(reason) = text.strip_prefix("snowrc-input-error:")
-                    && reason.len() <= 384
-                {
-                    let stage = protocol_status.borrow().stage;
-                    protocol_status.send_replace(ConnectionStatus::failure(
-                        &anyhow!(reason.to_owned()),
-                        stage,
-                    ));
+                if input_notice(&message.data, &input_warning) {
                     return;
                 }
                 if let Ok(text) = std::str::from_utf8(&message.data)
@@ -1437,7 +1451,12 @@ pub async fn share(
     access: Access,
     network: Arc<crate::network::Scheduler>,
 ) -> Result<()> {
-    let result = share_inner(backend, id, peer, access, network).await;
+    let result = if !windows::system_mode() && super::desktop::windows_service::installed() && access != Access::Camera {
+        // Delegate capture as well as input, so UAC/lock transitions cannot
+        // strand capture in the unelevated UI's old desktop.
+        backend.change(Request::AllowReconnect { id: id.into(), control: access == Access::Control }).await?;
+        super::desktop::windows_service::system_host::input_agent::share(backend, id, access == Access::Control).await
+    } else { share_inner(backend, id, peer, access, network).await };
     if let Err(error) = &result {
         crate::diagnostics::error("desktop_host", Some(id), error);
     }
@@ -1463,6 +1482,10 @@ async fn share_inner(
         .await
     {
         crate::diagnostics::error("reconnect_grant", Some(id), &error);
+    }
+    if access == Access::Control && windows::system_mode() {
+        let permitted: bool = backend.call(Request::InputPermission { id: id.into() }).await?;
+        ensure!(permitted, "此会话未授权桌面控制，系统输入代理未启动");
     }
     ensure!(
         windows::default_desktop() || windows::system_mode(),
@@ -1537,7 +1560,10 @@ async fn share_inner(
                 })
             }));
             video.send_text("snowrc-display-v2").await?;
-            let mut held = windows::InputWorker::new()?;
+            // Viewing never creates a privileged input agent.
+            let mut held = if access == Access::Control {
+                Some(windows::InputWorker::for_session(backend, id)?)
+            } else { None };
             let mut first_input = true;
             let upload = async {
                 let mut pending=std::collections::VecDeque::<Instant>::new();
@@ -1623,17 +1649,26 @@ async fn share_inner(
                                     first_input = false;
                                     crate::diagnostics::event("INFO", "input", Some(id), "first_received", "control channel");
                                 }
-                                ensure!((windows::default_desktop() || windows::system_mode()) && !overrun.load(Ordering::Relaxed), "本机桌面不可用或键鼠队列已满");
-                                held.send(event)?;
+                                if !overrun.load(Ordering::Relaxed) && let Some(worker) = &held {
+                                    if let Err(error) = worker.send(event) {
+                                        crate::diagnostics::error("input_queue", Some(id), &error);
+                                        video.send_text("snowrc-input-error:键鼠队列繁忙，画面保持连接").await?;
+                                    }
+                                }
                             },
-                            changed = held.failure.changed() => {
+                            changed = async {
+                                match &mut held {
+                                    Some(worker) => worker.failure.changed().await,
+                                    None => std::future::pending().await,
+                                }
+                            } => {
                                 changed.context("输入线程已关闭")?;
-                                let reason = held.failure.borrow().clone().unwrap_or_else(|| "输入线程已停止".into());
-                                video.send_text(format!("snowrc-input-error:{reason}")).await?;
-                                bail!(reason);
+                                let error = held.as_ref().and_then(|worker| worker.failure.borrow().clone());
+                                let notice = error.map_or_else(|| "snowrc-input-ok".to_owned(), |reason| format!("snowrc-input-error:{reason}"));
+                                video.send_text(notice).await?;
                             },
                             _ = check.tick() => {
-                                ensure!((windows::default_desktop() || windows::system_mode()) && !overrun.load(Ordering::Relaxed), "本机桌面不可用或键鼠队列已满");
+                                overrun.store(false, Ordering::Relaxed);
                                 ensure!(control.ready_state() == RTCDataChannelState::Open && video.ready_state() == RTCDataChannelState::Open, "远程桌面已断开");
                             }
                         }
@@ -1830,6 +1865,23 @@ mod test_signaling;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn input_denial_and_recovery_keep_video_connected() {
+        let (stop, _) = watch::channel(false);
+        let (viewer, io) = Viewer::new(stop);
+        viewer
+            .status
+            .send_replace(ConnectionStatus::phase(ConnectionStage::Connected));
+        assert!(input_notice(
+            b"snowrc-input-error:Windows denied input",
+            &io.input_warning
+        ));
+        assert!(viewer.input_warning.borrow().is_some());
+        assert_eq!(viewer.status.borrow().stage, ConnectionStage::Connected);
+        assert!(input_notice(b"snowrc-input-ok", &io.input_warning));
+        assert!(viewer.input_warning.borrow().is_none());
+        assert!(!input_notice(b"unrecognized", &io.input_warning));
+    }
     #[tokio::test]
     async fn signaling_retries_service_errors_but_never_authorization_denials() {
         use axum::{Router, http::StatusCode, routing::post};
