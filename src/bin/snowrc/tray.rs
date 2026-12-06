@@ -411,7 +411,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires an interactive Windows Explorer notification area"]
-    fn explorer_icon_closes_to_tray_in_both_modes_and_explicit_quit_removes_it() {
+    fn attended_close_hides_but_unattended_close_exits_and_quit_removes_icon() {
         let root = unsafe {
             CreateWindowExW(
                 WS_EX_TOOLWINDOW,
@@ -465,6 +465,12 @@ mod tests {
                 ShowWindow(root, SW_SHOWNOACTIVATE);
             }
             let out = ctx.run(close_event(), |ctx| desktop.tick_tray(ctx));
+            if unattended {
+                assert!(!out.viewport_output[&egui::ViewportId::ROOT]
+                    .commands.contains(&egui::ViewportCommand::CancelClose));
+                assert!(!desktop.tray.as_ref().unwrap().hidden());
+                continue;
+            }
             assert!(
                 out.viewport_output[&egui::ViewportId::ROOT]
                     .commands

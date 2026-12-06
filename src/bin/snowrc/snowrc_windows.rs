@@ -91,6 +91,13 @@ pub(super) struct DesktopGuard {
     original: HDESK,
     input: HDESK,
 }
+// Include mapped generic write rights, not only WRITEOBJECTS: opening a
+// desktop can succeed while SendInput is still denied with Win32 error 5.
+const INPUT_DESKTOP_ACCESS: u32 = DESKTOP_READOBJECTS
+    | DESKTOP_WRITEOBJECTS
+    | DESKTOP_CREATEWINDOW
+    | DESKTOP_SWITCHDESKTOP
+    | windows_sys::Win32::Foundation::GENERIC_WRITE;
 impl DesktopGuard {
     pub(super) fn attach() -> Result<Self> {
         ensure!(default_desktop(), "Windows 输入桌面暂不可用");
@@ -107,15 +114,13 @@ impl DesktopGuard {
             let input = OpenInputDesktop(
                 0,
                 0,
-                DESKTOP_READOBJECTS
-                    | DESKTOP_WRITEOBJECTS
-                    | DESKTOP_CREATEWINDOW
-                    | DESKTOP_SWITCHDESKTOP,
+                INPUT_DESKTOP_ACCESS,
             );
-            ensure!(!input.is_null(), "无法打开系统输入桌面");
+            ensure!(!input.is_null(), "无法打开系统输入桌面：{}", std::io::Error::last_os_error());
             if SetThreadDesktop(input) == 0 {
+                let error = std::io::Error::last_os_error();
                 CloseDesktop(input);
-                anyhow::bail!("系统输入桌面正在切换");
+                anyhow::bail!("无法绑定系统输入桌面：{error}");
             }
             Ok(Self { original, input })
         }
@@ -381,6 +386,34 @@ impl Drop for InputWorker {
 mod input_worker_tests {
     use super::*;
     #[test]
+    #[ignore = "requires an interactive desktop; sends only zero relative mouse motion"]
+    fn native_desktop_write_access_accepts_zero_motion_input() {
+        std::thread::spawn(|| unsafe {
+            use windows_sys::Win32::{Foundation::{SetLastError, GetLastError}, System::Threading::GetCurrentThreadId};
+            let original = GetThreadDesktop(GetCurrentThreadId());
+            let limited = DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS | DESKTOP_CREATEWINDOW | DESKTOP_SWITCHDESKTOP;
+            for (label, rights) in [("previous", limited), ("generic-write", INPUT_DESKTOP_ACCESS)] {
+                let input = OpenInputDesktop(0, 0, rights);
+                assert!(!input.is_null(), "{label}: {}", std::io::Error::last_os_error());
+                if SetThreadDesktop(input)==0 {
+                    let error = std::io::Error::last_os_error();
+                    CloseDesktop(input);
+                    panic!("{label}: {error}");
+                }
+                let guard = DesktopGuard { original, input };
+                // No clicks, keys, focus changes or absolute cursor movement.
+                let event = mouse(MOUSEEVENTF_MOVE, 0, 0, 0);
+                SetLastError(0);
+                let sent = SendInput(1, &event, size_of::<INPUT>() as i32);
+                let error = GetLastError();
+                eprintln!("{label}: sent={sent} expected=1 os_error={error}; {}", input_context());
+                drop(guard);
+                if label=="generic-write" { assert_eq!(sent, 1, "native input denied: os_error={error}"); }
+            }
+        }).join().unwrap();
+    }
+
+    #[test]
     fn denied_input_does_not_kill_worker_and_next_input_can_recover() {
         let (processed, done) = std::sync::mpsc::channel();
         let mut worker = InputWorker::spawn(move || {
@@ -517,8 +550,18 @@ fn input_context() -> String {
         let target_integrity = if process.is_null() { None } else { let level = integrity(process); CloseHandle(process); level };
         let desktop = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS);
         let name = if desktop.is_null() { "unavailable".into() } else { let name = desktop_name(desktop); CloseDesktop(desktop); name };
-        format!("pid={} session_id={session} integrity={:?} foreground_pid={target} foreground_integrity={target_integrity:?} input_desktop={name} thread_desktop={} system_agent={}",
-            GetCurrentProcessId(), integrity(GetCurrentProcess()), desktop_name(GetThreadDesktop(GetCurrentThreadId())), system_mode())
+        let thread_desktop = GetThreadDesktop(GetCurrentThreadId());
+        let mut receiving_input = 0i32;
+        let mut length = 0;
+        let input_object = GetUserObjectInformationW(thread_desktop, UOI_IO,
+            (&mut receiving_input as *mut i32).cast(), size_of::<i32>() as u32, &mut length);
+        let mut station = [0u16; 128];
+        let station_ok = GetUserObjectInformationW(GetProcessWindowStation(), UOI_NAME,
+            station.as_mut_ptr().cast(), size_of_val(&station) as u32, &mut length);
+        let station = if station_ok!=0 { String::from_utf16_lossy(&station[..station.iter().position(|v| *v==0).unwrap_or(station.len())]) } else { "unavailable".into() };
+        let active = (input_object != 0).then_some(receiving_input != 0);
+        format!("pid={} session_id={session} integrity={:?} foreground_pid={target} foreground_integrity={target_integrity:?} window_station={station} input_desktop={name} thread_desktop={} thread_is_input={active:?} system_agent={}",
+            GetCurrentProcessId(), integrity(GetCurrentProcess()), desktop_name(thread_desktop), system_mode())
     }
 }
 

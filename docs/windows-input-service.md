@@ -5,7 +5,7 @@
 ## 安装与进程
 
 - 安装器完成文件校验后请求一次 UAC，以固定参数调用服务安装入口。安装用户 SID 在提权之前取得；使用另一管理员账号授权时仍注册给原安装用户。
-- 服务程序位于受保护的 Program Files 目录，以 LocalSystem 运行。bootstrap 版本为 7，旧服务需要刷新。
+- 服务程序位于受保护的 Program Files 目录，以 LocalSystem 运行。bootstrap 版本为 8，旧服务需要刷新。
 - 已安装服务时主界面无需整体提权。服务停止但未禁用时可由所属用户按需启动，不修改开机自启或无人值守选择。便携模式保留启动时请求提权。
 - 有人值守桌面共享由服务启动临时桌面代理，Windows Session ID 取自管道实际客户端进程，不能通过请求指定。无人值守继续由服务监督系统会话代理；两者共用 `remote::share_inner`、采集线程与原生输入线程。
 - 临时代理同时承担桌面采集，避免前台普通权限进程在 UAC 或锁屏时无法采集新桌面。摄像头路径不转交给此代理。
@@ -29,6 +29,12 @@
 - 临时代理使用服务目录下的 `logs`，纳入既有日志限额、关键错误保留与 ZIP 导出。
 
 ## 本地验证与发布依赖
+
+2026-12-06 RC-207 修复验证：原桌面访问掩码缺少 `GENERIC_WRITE`。同一个普通用户进程、WinSta0/Default 输入桌面上的零位移原生输入对比中，原掩码返回 `sent=0 / error=5`，补齐权限后返回 `sent=1 / error=0`。测试不点击、不发送按键、不改变焦点。生产 SYSTEM 路径与测试共用 `INPUT_DESKTOP_ACCESS` 常量；不修改桌面 ACL，也不绕过会话授权。
+
+新增诊断包括窗口站名称及线程桌面 `UOI_IO` 状态；仅比较桌面名称不足以确认线程绑定正确。打开或绑定桌面失败时保留即时 Windows 错误码。升级需要替换被控端服务程序，单独更新控制端不会修复旧服务的桌面访问掩码。真实远端鼠标、键盘、锁屏与 UAC 场景尚需新服务双端验收。
+
+实现参考：[RustDesk 输入桌面访问掩码](https://github.com/rustdesk/rustdesk/blob/master/src/platform/windows.cc)、[Microsoft 桌面访问权限](https://learn.microsoft.com/en-us/windows/win32/winstation/desktop-security-and-access-rights)。
 
 - 服务端：25 项通过，1 项已有的可视预览导出测试跳过。
 - 客户端相关回归：16 项通过，涵盖代理授权边界、管道关闭、服务 ACL、服务版本迁移、键鼠队列、观看权限和输入故障恢复。

@@ -58,7 +58,9 @@ impl Desktop {
         }
         let hide = || self.tray.as_ref().is_some_and(tray::Tray::hide);
         if self.unattended {
-            return !hide();
+            // The SCM host owns unattended desktop connections. Closing the
+            // management UI must exit it instead of leaving a hidden UI process.
+            return true;
         }
         if self.close_prompt.is_some() {
             return false;
@@ -142,6 +144,19 @@ mod tests {
         fs::remove_file(dir.join("close-behavior.json"))?;
         fs::remove_dir(dir)?;
         Ok(())
+    }
+
+    #[test]
+    fn unattended_close_exits_management_ui_without_a_prompt() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let mut app = Desktop::new(runtime.handle().clone());
+        app.unattended = true;
+        for (behavior, _) in CloseBehavior::OPTIONS {
+            app.close_behavior = behavior;
+            assert!(app.allow_main_close());
+            assert!(app.close_prompt.is_none());
+            assert!(app.unattended);
+        }
     }
 
     #[test]

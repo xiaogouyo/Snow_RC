@@ -270,6 +270,8 @@ mod tests {
                 email: "owner@example.test".into(),
                 password: "wrong".into(),
                 name: "test".into(),
+                installation: None,
+                previous: None,
             }))
             .unwrap_err();
         assert_eq!(error.to_string(), "邮箱或密码不正确，请重新输入。");

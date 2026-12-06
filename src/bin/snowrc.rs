@@ -648,6 +648,8 @@ async fn cli(args: Args) -> Result<()> {
                     email,
                     password,
                     name,
+                    installation: None,
+                    previous: None,
                 })
                 .await?;
             println!("Device ID: {}", credentials.device);

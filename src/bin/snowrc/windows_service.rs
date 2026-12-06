@@ -20,7 +20,7 @@ struct Owner {
     #[serde(default)]
     app_version: String,
 }
-const BOOTSTRAP_VERSION: u32 = 7;
+const BOOTSTRAP_VERSION: u32 = 8;
 #[path = "system_host.rs"]
 pub(crate) mod system_host;
 const ENABLE_BOOT: u32 = 128;
@@ -890,6 +890,9 @@ mod tests {
         let mut current = old;
         current.app_version = env!("CARGO_PKG_VERSION").into();
         assert!(service_version_matches(&current));
+        current.bootstrap_version = BOOTSTRAP_VERSION - 1;
+        assert!(!service_version_matches(&current), "an older desktop input implementation must be refreshed");
+        current.bootstrap_version = BOOTSTRAP_VERSION;
         current.app_version = "0.0.38".into();
         assert!(!service_version_matches(&current));
     }

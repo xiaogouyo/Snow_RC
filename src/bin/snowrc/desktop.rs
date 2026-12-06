@@ -442,6 +442,52 @@ fn pasted_assistance(value: &str) -> Option<(String, String)> {
     Some((identifier, verification.unwrap_or_default()))
 }
 
+// Not a bearer credential: this identifier can only be used after account login.
+fn device_registration(origin: &str) -> Result<(String, Option<Credentials>)> {
+    let folder = data_folder()?;
+    device_registration_at(&folder, origin)
+}
+
+fn device_registration_at(folder: &std::path::Path, origin: &str) -> Result<(String, Option<Credentials>)> {
+    fs::create_dir_all(folder)?;
+    let path = folder.join("installation-id.dpapi");
+    if !path.exists() {
+        use std::io::Write;
+        let bytes = dpapi(uuid::Uuid::new_v4().simple().to_string().as_bytes(), true)?;
+        match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut file) => { file.write_all(&bytes)?; file.sync_all()?; }
+            Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let installation = String::from_utf8(dpapi(&fs::read(path)?, false)?)?;
+    ensure!(installation.len()==32 && installation.bytes().all(|b| b.is_ascii_hexdigit()), "安装标识损坏，请联系支持");
+    let previous = fs::read(folder.join("desktop-device.dpapi")).ok()
+        .and_then(|b| dpapi(&b, false).ok())
+        .and_then(|b| serde_json::from_slice::<SavedDevice>(&b).ok())
+        .filter(|saved| saved.origin==origin).map(|saved| saved.credentials);
+    Ok((installation, previous))
+}
+
+#[cfg(test)]
+mod registration_tests {
+    use super::*;
+    #[test]
+    fn installation_survives_sign_out_without_retaining_login_credentials() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("snowrc-install-id-{}", uuid::Uuid::new_v4()));
+        let (first, previous) = device_registration_at(&root, "https://example.test")?;
+        assert!(previous.is_none());
+        assert!(!String::from_utf8_lossy(&fs::read(root.join("installation-id.dpapi"))?).contains(&first));
+        let (next, previous) = device_registration_at(&root, "https://other.test")?;
+        assert_eq!(first, next);
+        assert!(previous.is_none());
+        assert!(!root.join("desktop-device.dpapi").exists());
+        fs::remove_file(root.join("installation-id.dpapi"))?;
+        fs::remove_dir(root)?;
+        Ok(())
+    }
+}
+
 fn data_folder() -> Result<PathBuf> {
     Ok(
         PathBuf::from(std::env::var_os("LOCALAPPDATA").context("无法定位本机应用目录")?)
@@ -845,6 +891,10 @@ impl Desktop {
                     .call::<Vec<Device>>(Request::Devices)
                     .await
                     .context("无法恢复设备登录，请重新登录")?;
+                // Bind the existing signed-in device before sign-out removes
+                // credentials, so the first re-login also preserves its ID.
+                let (installation, _) = device_registration(&saved.origin)?;
+                let _ = backend.change(Request::BindInstallation { installation }).await;
                 Ok(Some((saved.email, Arc::new(backend))))
             }));
         }
@@ -994,11 +1044,14 @@ impl Desktop {
                 .await?;
                 Ok(None)
             } else {
+                let (installation, previous) = device_registration(&server)?;
                 let reply: Value = backend
                     .call(Request::Login {
                         email: email.clone(),
                         password,
                         name,
+                        installation: Some(installation),
+                        previous,
                     })
                     .await?;
                 if reply["must_change_password"].as_bool() == Some(true) {

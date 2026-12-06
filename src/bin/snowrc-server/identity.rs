@@ -9,7 +9,8 @@ pub(super) struct Security {
 }
 pub(super) fn schema(db: &Connection) -> Result<()> {
     db.execute_batch("CREATE TABLE IF NOT EXISTS account_security(email TEXT PRIMARY KEY REFERENCES accounts(email),web_admin INTEGER NOT NULL DEFAULT 0 CHECK(web_admin IN (0,1)),must_change INTEGER NOT NULL DEFAULT 0 CHECK(must_change IN (0,1)),revision INTEGER NOT NULL DEFAULT 0);
-CREATE TABLE IF NOT EXISTS password_challenges(digest BLOB PRIMARY KEY,email TEXT NOT NULL REFERENCES accounts(email),expires INTEGER NOT NULL,revision INTEGER NOT NULL);")?;
+CREATE TABLE IF NOT EXISTS password_challenges(digest BLOB PRIMARY KEY,email TEXT NOT NULL REFERENCES accounts(email),expires INTEGER NOT NULL,revision INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS device_installations(email TEXT NOT NULL REFERENCES accounts(email),installation BLOB NOT NULL,device TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,PRIMARY KEY(email,installation));")?;
     Ok(())
 }
 pub(super) fn security(db: &Connection, email: &str) -> Result<Security, Failure> {
@@ -101,6 +102,10 @@ pub(super) async fn login_job<T: Send + 'static>(
 }
 
 pub(super) fn device_login(store: &Mutex<Store>, email: &str, password: &str, name: &str) -> Reply {
+    device_login_reuse(store, email, password, name, None, None)
+}
+
+pub(super) fn device_login_reuse(store: &Mutex<Store>, email: &str, password: &str, name: &str, installation: Option<&str>, previous: Option<&Credentials>) -> Reply {
     let email = email.trim().to_ascii_lowercase();
     let name = name.trim();
     if email.starts_with(GUEST_PREFIX) {
@@ -120,11 +125,30 @@ pub(super) fn device_login(store: &Mutex<Store>, email: &str, password: &str, na
     if security.must_change {
         return Ok(Json(challenge(&store.db, &email, security.revision)?));
     }
-    let device = Uuid::new_v4().to_string();
+    let tx = store.db.unchecked_transaction()?;
+    let credentials = issue_device(&tx, &email, name, installation, previous)?;
+    tx.commit()?;
+    Ok(Json(json!(credentials)))
+}
+
+// Called only after password / QQ identity verification. The installation ID
+// alone is never an authentication credential. Always rotate the bearer token.
+pub(super) fn issue_device(db: &Connection, email: &str, name: &str, installation: Option<&str>, previous: Option<&Credentials>) -> Result<Credentials, Failure> {
+    if installation.is_some_and(|v| v.len()!=32 || !v.bytes().all(|b| b.is_ascii_hexdigit())) { return Err(BAD); }
+    let tx = db;
+    let known: Option<String> = if let Some(key) = installation {
+        tx.query_row("SELECT d.id FROM device_installations i JOIN devices d ON d.id=i.device WHERE i.email=?1 AND i.installation=?2 AND d.email=?1", params![email,token_hash(key)], |r| r.get(0)).optional()?
+    } else { None };
+    let migrated: Option<String> = if known.is_none() && installation.is_some() {
+        if let Some(old) = previous.filter(|c| c.token.len()==64) {
+            tx.query_row("SELECT id FROM devices WHERE id=? AND email=? AND token=?", params![old.device,email,token_hash(&old.token)], |r| r.get(0)).optional()?
+        } else { None }
+    } else { None };
+    let device = known.or(migrated).unwrap_or_else(|| Uuid::new_v4().to_string());
     let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
     let time = now();
-    store.db.execute(
-        "INSERT INTO devices VALUES (?,?,?,?,?,?)",
+    tx.execute(
+        "INSERT INTO devices VALUES (?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,token=excluded.token,expires=excluded.expires,seen=excluded.seen",
         params![
             device,
             email,
@@ -134,7 +158,10 @@ pub(super) fn device_login(store: &Mutex<Store>, email: &str, password: &str, na
             time
         ],
     )?;
-    Ok(Json(json!(Credentials { device, token })))
+    if let Some(key) = installation {
+        tx.execute("INSERT INTO device_installations VALUES (?,?,?) ON CONFLICT(email,installation) DO UPDATE SET device=excluded.device",params![email,token_hash(key),device])?;
+    }
+    Ok(Credentials { device, token })
 }
 fn hash(password: &str) -> Result<String, Failure> {
     Ok(Argon2::default()
@@ -278,6 +305,38 @@ mod tests {
         assert!(verify(db, email, next).unwrap().web_admin);
         Ok(())
     }
+    #[test]
+    fn installation_reuses_identity_but_never_merges_names_or_accounts() -> Result<()> {
+        let store = Store::new(Connection::open_in_memory()?, Config { stun: None, turn: None })?;
+        let db = &store.db;
+        db.execute("INSERT INTO accounts VALUES ('one@test','!'),('two@test','!')", [])?;
+        let a = "a".repeat(32);
+        let b = "b".repeat(32);
+        let legacy = issue_device(db, "one@test", "same-name", None, None).unwrap();
+        let migrated = issue_device(db, "one@test", "same-name", Some(&a), Some(&legacy)).unwrap();
+        assert_eq!(legacy.device, migrated.device);
+        assert_ne!(legacy.token, migrated.token);
+        db.execute("UPDATE devices SET expires=0 WHERE id=?", [&migrated.device])?;
+        let again = issue_device(db, "one@test", "renamed", Some(&a), None).unwrap();
+        assert_eq!(migrated.device, again.device);
+        assert_ne!(migrated.token, again.token);
+        let another_pc = issue_device(db, "one@test", "renamed", Some(&b), Some(&legacy)).unwrap();
+        assert_ne!(again.device, another_pc.device, "stale bearer proof must not migrate an old identity");
+        let another_account = issue_device(db, "two@test", "renamed", Some(&a), Some(&again)).unwrap();
+        assert_ne!(again.device, another_account.device);
+        assert_eq!(db.query_row("SELECT COUNT(*) FROM devices", [], |r| r.get::<_, i64>(0))?, 3);
+        assert!(issue_device(db, "one@test", "x", Some("invalid"), None).is_err());
+        let key = "c".repeat(32);
+        let ip = "127.0.0.1".parse()?;
+        assert!(store.call(Request::BindInstallation { installation: key.clone() }, None, false, ip).is_err());
+        let _ = store.call(Request::BindInstallation { installation: key.clone() }, Some(&again.token), false, ip).unwrap();
+        let restored = issue_device(&store.db, "one@test", "renamed", Some(&key), None).unwrap();
+        assert_eq!(again.device, restored.device);
+        let store = Mutex::new(store);
+        assert!(device_login_reuse(&store, "one@test", "wrong-password", "x", Some(&a), Some(&again)).is_err());
+        Ok(())
+    }
+
     #[test]
     fn bootstrap_is_idempotent_and_change_ticket_cannot_be_remote_credentials() -> Result<()> {
         let store = Store::new(

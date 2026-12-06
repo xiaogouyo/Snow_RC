@@ -15,8 +15,13 @@ pub(super) struct Jobs {
 pub(super) async fn post(
     origin: &str,
     path: &str,
-    body: serde_json::Value,
+    mut body: serde_json::Value,
 ) -> Result<serde_json::Value> {
+    if matches!(path, "/v1/auth/qq/poll" | "/v1/auth/qq/bind" | "/v1/auth/qq/skip") {
+        let (installation, previous) = device_registration(origin)?;
+        body["installation"] = serde_json::json!(installation);
+        body["previous"] = serde_json::json!(previous);
+    }
     let backend = client(origin, None, None)?;
     let url = backend.url.join(path)?;
     let response = backend

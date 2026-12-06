@@ -28,8 +28,13 @@ pub enum Request {
         email: String,
         password: String,
         name: String,
+        #[serde(default)]
+        installation: Option<String>,
+        #[serde(default)]
+        previous: Option<Credentials>,
     },
     Devices,
+    BindInstallation { installation: String },
     Trust {
         device: String,
         enabled: bool,

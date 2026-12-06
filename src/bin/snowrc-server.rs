@@ -395,6 +395,11 @@ impl Store {
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 Ok(Json(json!(devices)))
             }
+            Request::BindInstallation { installation } => {
+                if guest || installation.len()!=32 || !installation.bytes().all(|b| b.is_ascii_hexdigit()) { return Err(BAD); }
+                self.db.execute("INSERT INTO device_installations VALUES (?,?,?) ON CONFLICT(email,installation) DO NOTHING", params![email,token_hash(&installation),device])?;
+                Ok(Json(json!({})))
+            }
             Request::Trust {
                 device: caller,
                 enabled,
@@ -725,11 +730,13 @@ async fn handle(
         email,
         password,
         name,
+        installation,
+        previous,
     } = request
     {
         return identity::login_job(move || {
             let _permit = permit;
-            identity::device_login(&state.store, &email, &password, &name)
+            identity::device_login_reuse(&state.store, &email, &password, &name, installation.as_deref(), previous.as_ref())
         })
         .await;
     }

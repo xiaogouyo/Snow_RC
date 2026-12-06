@@ -480,27 +480,14 @@ fn flow(db: &Connection, ticket: &str) -> Result<(Option<String>, String), Failu
     .ok_or(LOGIN)
 }
 
-fn device(db: &Connection, address: &str, name: &str) -> Result<Credentials, Failure> {
+fn device(db: &Connection, address: &str, name: &str, installation: Option<&str>, previous: Option<&Credentials>) -> Result<Credentials, Failure> {
     if identity::security(db, address)?.must_change {
         return Err(Failure(
             StatusCode::PRECONDITION_REQUIRED,
             "首次登录必须修改密码",
         ));
     }
-    let device = Uuid::new_v4().to_string();
-    let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-    db.execute(
-        "INSERT INTO devices VALUES (?,?,?,?,?,?)",
-        params![
-            device,
-            address,
-            name,
-            token_hash(&token),
-            now() + 30 * 86400,
-            now()
-        ],
-    )?;
-    Ok(Credentials { device, token })
+    identity::issue_device(db, address, name, installation, previous)
 }
 
 #[derive(Deserialize)]
@@ -528,6 +515,10 @@ async fn change_password(
 #[derive(Deserialize)]
 struct Ticket {
     ticket: String,
+    #[serde(default)]
+    installation: Option<String>,
+    #[serde(default)]
+    previous: Option<Credentials>,
 }
 
 async fn poll(
@@ -562,7 +553,7 @@ async fn poll(
         return Ok(Json(json!({"status":"bind_required"})));
     };
     let tx = store.db.unchecked_transaction()?;
-    let credentials = device(&tx, &address, &name)?;
+    let credentials = device(&tx, &address, &name, r.installation.as_deref(), r.previous.as_ref())?;
     tx.execute(
         "UPDATE qq_flows SET claimed=1 WHERE ticket=?",
         [token_hash(&r.ticket)],
@@ -576,6 +567,10 @@ async fn poll(
 #[derive(Deserialize)]
 struct Bind {
     ticket: String,
+    #[serde(default)]
+    installation: Option<String>,
+    #[serde(default)]
+    previous: Option<Credentials>,
     email: String,
     code: String,
     password: String,
@@ -662,6 +657,7 @@ async fn bind(
             "UPDATE devices SET email=? WHERE email=?",
             params![address, old],
         )?;
+        tx.execute("DELETE FROM device_installations WHERE email=?", [&old])?;
         tx.execute("DELETE FROM accounts WHERE email=?", [old])?;
     } else {
         tx.execute(
@@ -671,7 +667,7 @@ async fn bind(
         .map_err(|_| CONFLICT)?;
     }
     consume_code(&tx, &address, "qq_bind", &token_hash(&r.ticket))?;
-    let credentials = device(&tx, &address, &name)?;
+    let credentials = device(&tx, &address, &name, r.installation.as_deref(), r.previous.as_ref())?;
     tx.execute(
         "UPDATE qq_flows SET claimed=1 WHERE ticket=?",
         [token_hash(&r.ticket)],
@@ -720,7 +716,7 @@ async fn skip(
         )?;
         address
     };
-    let credentials = device(&tx, &address, &name)?;
+    let credentials = device(&tx, &address, &name, r.installation.as_deref(), r.previous.as_ref())?;
     tx.execute(
         "UPDATE qq_flows SET claimed=1 WHERE ticket=?",
         [token_hash(&r.ticket)],
@@ -768,7 +764,7 @@ mod tests {
             State(a.clone()),
             ConnectInfo(peer),
             HeaderMap::new(),
-            Json(Ticket {
+            Json(Ticket { installation: None, previous: None,
                 ticket: first.clone(),
             }),
         )
@@ -782,7 +778,7 @@ mod tests {
                 State(a.clone()),
                 ConnectInfo(peer),
                 HeaderMap::new(),
-                Json(Ticket { ticket: first })
+                Json(Ticket { installation: None, previous: None, ticket: first })
             )
             .await
             .is_err()
@@ -806,7 +802,7 @@ mod tests {
             State(a),
             ConnectInfo(peer),
             HeaderMap::new(),
-            Json(Bind {
+            Json(Bind { installation: None, previous: None,
                 ticket: second,
                 email: "2@qq.com".into(),
                 code: "123456".into(),
@@ -921,7 +917,7 @@ mod tests {
             trust_proxy: false,
         };
         let peer = "127.0.0.1:1234".parse::<SocketAddr>().unwrap();
-        let request = |code: &str, password: &str| Bind {
+        let request = |code: &str, password: &str| Bind { installation: None, previous: None,
             ticket: ticket.clone(),
             email: "1@qq.com".into(),
             code: code.into(),
@@ -974,7 +970,7 @@ mod tests {
                 State(a),
                 ConnectInfo(peer),
                 HeaderMap::new(),
-                Json(Ticket { ticket })
+                Json(Ticket { installation: None, previous: None, ticket })
             )
             .await
             .is_err()
@@ -1063,7 +1059,7 @@ mod tests {
                 State(a),
                 ConnectInfo(peer),
                 HeaderMap::new(),
-                Json(Ticket {
+                Json(Ticket { installation: None, previous: None,
                     ticket: ticket.into()
                 })
             )
