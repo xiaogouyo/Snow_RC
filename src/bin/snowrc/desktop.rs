@@ -116,7 +116,7 @@ fn newer_release(releases: Vec<GithubRelease>, current: (u32, u32, u32)) -> Opti
 
 const DEFAULT_SERVER: &str = "https://rc.snoweven.com";
 const DEVELOPER_NETWORK_FILE: &str = "developer-network.dpapi";
-const DEVELOPER_TAPS: u8 = 10;
+const DEVELOPER_TAPS: u8 = 8;
 const DEVELOPER_TAP_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Default)]
@@ -2835,14 +2835,14 @@ mod developer_tests {
     }
 
     #[test]
-    fn developer_settings_unlock_on_tenth_consecutive_tap() {
+    fn developer_settings_unlock_on_eighth_consecutive_tap() {
         let mut lock = DeveloperUnlock::default();
         let start = Instant::now();
-        for step in 0..9 {
+        for step in 0..7 {
             assert!(!lock.tap(start + Duration::from_millis(step * 100)));
         }
         assert!(!lock.unlocked);
-        assert!(lock.tap(start + Duration::from_millis(900)));
+        assert!(lock.tap(start + Duration::from_millis(700)));
         assert!(lock.unlocked);
         assert!(!lock.tap(start + Duration::from_secs(5)));
     }
@@ -2851,7 +2851,7 @@ mod developer_tests {
     fn developer_tap_sequence_resets_after_pause() {
         let mut lock = DeveloperUnlock::default();
         let start = Instant::now();
-        for _ in 0..9 {
+        for _ in 0..7 {
             assert!(!lock.tap(start));
         }
         assert!(!lock.tap(start + DEVELOPER_TAP_TIMEOUT));

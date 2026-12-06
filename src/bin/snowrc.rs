@@ -148,6 +148,13 @@ impl Backend {
                     _ => "登录服务暂不可用，请稍后重试。",
                 });
             }
+            if matches!(request, Request::Session { .. })
+                && (status.is_server_error() || status.as_u16() == 429)
+            {
+                response
+                    .error_for_status_ref()
+                    .context("Snow_RC session service temporarily unavailable")?;
+            }
             let payload = response.json::<Value>().await.unwrap_or_default();
             let detail = payload["error"].as_str().unwrap_or_default();
             if status == reqwest::StatusCode::FORBIDDEN {

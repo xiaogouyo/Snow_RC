@@ -260,6 +260,83 @@ pub struct Input {
     buttons: HashSet<u8>,
 }
 
+/// Windows desktop attachment and held keys must stay on one native thread.
+/// Tokio tasks may move between workers after every await.
+pub struct InputWorker {
+    sender: Option<std::sync::mpsc::SyncSender<Event>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub failure: tokio::sync::watch::Receiver<Option<String>>,
+}
+impl InputWorker {
+    pub fn new() -> Result<Self> {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(96);
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancelled = stop.clone();
+        let (failure, errors) = tokio::sync::watch::channel(None);
+        let thread = std::thread::Builder::new()
+            .name("snowrc-input".into())
+            .spawn(move || {
+                let mut input = Input::default();
+                while !cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                    match receiver.recv_timeout(std::time::Duration::from_millis(50)) {
+                        Ok(event) => {
+                            if let Err(error) = input.apply(event) {
+                                failure.send_replace(Some(error.to_string()));
+                                break;
+                            }
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(_) => break,
+                    }
+                }
+                // Input's Drop releases held keys on this same thread.
+            })?;
+        Ok(Self {
+            sender: Some(sender),
+            thread: Some(thread),
+            stop,
+            failure: errors,
+        })
+    }
+    pub fn send(&self, event: Event) -> Result<()> {
+        self.sender
+            .as_ref()
+            .context("输入线程已关闭")?
+            .try_send(event)
+            .map_err(|_| anyhow::anyhow!("输入队列已满或输入线程已停止"))
+    }
+}
+impl Drop for InputWorker {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        self.sender.take();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod input_worker_tests {
+    use super::*;
+    #[test]
+    fn input_worker_owns_a_native_thread_and_joins_on_disconnect() {
+        let worker = InputWorker::new().unwrap();
+        assert_ne!(
+            worker.thread.as_ref().unwrap().thread().id(),
+            std::thread::current().id()
+        );
+        let errors = worker.failure.clone();
+        drop(worker);
+        assert!(
+            errors.has_changed().is_err(),
+            "worker must finish even with no incoming events"
+        );
+        assert!(errors.borrow().is_none());
+    }
+}
+
 const BUTTONS: [(u32, u32); 3] = [
     (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
     (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
@@ -299,20 +376,44 @@ fn key(code: u16, pressed: bool) -> INPUT {
     }
 }
 
+fn report_input_failure(message: &str) {
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(5)) {
+        *last = Some(std::time::Instant::now());
+        super::super::diagnostics::event("ERROR", "input", None, "injection_failed", message);
+    }
+}
+
 fn send(inputs: &[INPUT]) -> bool {
-    unsafe {
+    let sent = unsafe {
         SendInput(
             inputs.len() as u32,
             inputs.as_ptr(),
             size_of::<INPUT>() as i32,
-        ) == inputs.len() as u32
+        )
+    };
+    if sent != inputs.len() as u32 {
+        // Do not record input contents. UIPI can block SendInput without an OS error.
+        report_input_failure(&format!(
+            "sent={sent} expected={} os_error={}; check host elevation and input desktop",
+            inputs.len(),
+            std::io::Error::last_os_error()
+        ));
+        false
+    } else {
+        true
     }
 }
 
 impl Input {
-    pub fn apply(&mut self, event: Event) {
-        let Ok(_desktop) = DesktopGuard::attach() else {
-            return;
+    pub fn apply(&mut self, event: Event) -> Result<()> {
+        let _desktop = match DesktopGuard::attach() {
+            Ok(desktop) => desktop,
+            Err(error) => {
+                report_input_failure(&format!("input desktop: {error}"));
+                return Err(error);
+            }
         };
         let move_to = |x: u16, y: u16| {
             mouse(
@@ -324,14 +425,21 @@ impl Input {
         };
         match event {
             Event::Move(x, y) => {
-                send(&[move_to(x, y)]);
+                ensure!(
+                    send(&[move_to(x, y)]),
+                    "Windows 拒绝鼠标输入，请检查被控端运行权限与输入桌面"
+                );
             }
             Event::Button(x, y, button, down) if usize::from(button) < BUTTONS.len() => {
                 let (press, release) = BUTTONS[usize::from(button)];
-                if send(&[
-                    move_to(x, y),
-                    mouse(if down { press } else { release }, 0, 0, 0),
-                ]) {
+                ensure!(
+                    send(&[
+                        move_to(x, y),
+                        mouse(if down { press } else { release }, 0, 0, 0),
+                    ]),
+                    "Windows 拒绝鼠标按钮输入，请检查被控端运行权限与输入桌面"
+                );
+                {
                     if down {
                         self.buttons.insert(button);
                     } else {
@@ -340,15 +448,23 @@ impl Input {
                 }
             }
             Event::Wheel(delta) => {
-                send(&[mouse(
-                    MOUSEEVENTF_WHEEL,
-                    0,
-                    0,
-                    i32::from(delta.clamp(-480, 480)) as u32,
-                )]);
+                ensure!(
+                    send(&[mouse(
+                        MOUSEEVENTF_WHEEL,
+                        0,
+                        0,
+                        i32::from(delta.clamp(-480, 480)) as u32,
+                    )]),
+                    "Windows 拒绝滚轮输入，请检查被控端运行权限与输入桌面"
+                );
             }
-            Event::Key(code, down) if matches!(code, 0x08 | 0x09 | 0x0d | 0x10..=0x12 | 0x1b | 0x20..=0x28 | 0x2d | 0x2e | 0x30..=0x39 | 0x41..=0x5a | 0x70..=0x7b | 0xba..=0xc0 | 0xdb..=0xde) => {
-                if send(&[key(code, down)]) {
+            Event::Key(code, down) if matches!(code, 0x08 | 0x09 | 0x0d | 0x10..=0x12 | 0x1b | 0x20..=0x28 | 0x2d | 0x2e | 0x30..=0x39 | 0x41..=0x5a | 0x70..=0x7b | 0xba..=0xc0 | 0xdb..=0xde) =>
+            {
+                ensure!(
+                    send(&[key(code, down)]),
+                    "Windows 拒绝键盘输入，请检查被控端运行权限与输入桌面"
+                );
+                {
                     if down {
                         self.keys.insert(code);
                     } else {
@@ -359,6 +475,7 @@ impl Input {
             Event::Release => self.release(),
             _ => {}
         }
+        Ok(())
     }
 
     fn release(&mut self) {

@@ -9,6 +9,8 @@ use std::{
 
 const LIMIT: u64 = 2 * 1024 * 1024;
 const BACKUPS: usize = 3;
+const TOTAL_LIMIT: u64 = 32 * 1024 * 1024;
+const CRITICAL_COUNT: usize = 256;
 static LOGGER: OnceLock<Mutex<(PathBuf, &'static str)>> = OnceLock::new();
 
 pub(crate) fn folder() -> PathBuf {
@@ -34,22 +36,6 @@ pub(crate) fn initialize() {
         folder()
     };
     let _ = LOGGER.set(Mutex::new((root.clone(), role)));
-    // Expire only old diagnostic files; never inspect profile or credential files.
-    if let Ok(entries) = fs::read_dir(&root) {
-        for entry in entries.flatten() {
-            if entry.file_name().to_string_lossy().starts_with("snowrc-")
-                && entry.path().extension().is_some_and(|v| v == "log")
-                && entry
-                    .metadata()
-                    .ok()
-                    .and_then(|m| m.modified().ok())
-                    .and_then(|t| t.elapsed().ok())
-                    .is_some_and(|age| age.as_secs() > 14 * 86400)
-            {
-                let _ = fs::remove_file(entry.path());
-            }
-        }
-    }
     event("INFO", "process", None, "started", "");
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -153,7 +139,168 @@ fn write_record(
         .open(path)?;
     serde_json::to_writer(&mut file, record)?;
     file.write_all(b"\n")?;
-    file.flush()
+    file.flush()?;
+    if record["level"] == "ERROR" {
+        preserve_error(root, record)?;
+    }
+    prune(root, TOTAL_LIMIT)
+}
+
+fn prune(root: &Path, budget: u64) -> std::io::Result<()> {
+    let mut files: Vec<_> = fs::read_dir(root)?
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if !name.starts_with("snowrc-") || !name.ends_with(".log") {
+                return None;
+            }
+            let metadata = entry.metadata().ok()?;
+            if !entry.file_type().ok()?.is_file() {
+                return None;
+            }
+            Some((metadata.modified().ok(), metadata.len(), entry.path()))
+        })
+        .collect();
+    files.sort_by_key(|f| f.0);
+    let mut total: u64 = files.iter().map(|f| f.1).sum();
+    for (_, size, path) in files {
+        if total <= budget {
+            break;
+        }
+        if let Ok(text) = fs::read_to_string(&path) {
+            for line in text.lines() {
+                if let Ok(record) = serde_json::from_str::<serde_json::Value>(line) {
+                    if record["level"] == "ERROR" {
+                        preserve_error(root, &record)?;
+                    }
+                }
+            }
+        }
+        if fs::remove_file(path).is_ok() {
+            total = total.saturating_sub(size);
+        }
+    }
+    Ok(())
+}
+
+fn preserve_error(root: &Path, record: &serde_json::Value) -> std::io::Result<()> {
+    // A shared OS file lock serializes UI/service processes writing this directory.
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(root.join("snowrc-critical.lock"))?;
+    lock.lock()?;
+    let path = root.join("snowrc-critical.json");
+    let mut summary: serde_json::Value = fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_else(|| serde_json::json!({"errors":[],"additional_distinct_errors":0}));
+    let entries = summary["errors"]
+        .as_array_mut()
+        .ok_or_else(|| std::io::Error::other("Invalid critical log"))?;
+    let key = |a: &serde_json::Value| {
+        (
+            a["component"].clone(),
+            a["event"].clone(),
+            a["details"].clone(),
+        )
+    };
+    if let Some(existing) = entries.iter_mut().find(|e| key(&e["first"]) == key(record)) {
+        existing["count"] = existing["count"]
+            .as_u64()
+            .unwrap_or(1)
+            .saturating_add(1)
+            .into();
+        existing["last_seen"] = record["timestamp_unix_ms"].clone();
+    } else if entries.len() < CRITICAL_COUNT {
+        entries.push(
+            serde_json::json!({"first":record,"count":1,"last_seen":record["timestamp_unix_ms"]}),
+        );
+    } else {
+        summary["additional_distinct_errors"] = summary["additional_distinct_errors"]
+            .as_u64()
+            .unwrap_or(0)
+            .saturating_add(1)
+            .into();
+    }
+    // At most 256 redacted records (16 KiB each), separate from rotating logs.
+    let bytes = serde_json::to_vec(&summary)?;
+    let temporary = root.join("snowrc-critical.tmp");
+    fs::write(&temporary, bytes)?;
+    fs::rename(temporary, path)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(crate) fn export_zip(service: Option<&Path>) -> anyhow::Result<PathBuf> {
+    use anyhow::{Context, ensure};
+    use std::os::windows::process::CommandExt;
+    let exports = folder()
+        .parent()
+        .context("无法定位日志目录")?
+        .join("log-exports");
+    fs::create_dir_all(&exports)?;
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    let stage = exports.join(format!("snapshot-{stamp}-{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&stage)?;
+    let archive = exports.join(format!("SnowRC-logs-{stamp}-{}.zip", uuid::Uuid::new_v4()));
+    let result = (|| -> anyhow::Result<()> {
+        let mut unavailable = Vec::new();
+        for (label, root) in [
+            ("client", Some(folder())),
+            ("service", service.map(Path::to_path_buf)),
+        ] {
+            let Some(root) = root else {
+                unavailable.push(format!("{label}: unavailable"));
+                continue;
+            };
+            let dest = stage.join(label);
+            fs::create_dir(&dest)?;
+            match fs::read_dir(&root) {
+                Ok(entries) => {
+                    for entry in entries.flatten() {
+                        let name = entry.file_name();
+                        let name = name.to_string_lossy();
+                        if name.starts_with("snowrc-")
+                            && (name.ends_with(".log") || name == "snowrc-critical.json")
+                            && entry.file_type()?.is_file()
+                        {
+                            if let Err(error) = fs::copy(entry.path(), dest.join(name.as_ref())) {
+                                unavailable.push(format!("{label}/{name}: {error}"));
+                            }
+                        }
+                    }
+                }
+                Err(error) => unavailable.push(format!("{label}: {error}")),
+            }
+        }
+        fs::write(
+            stage.join("manifest.json"),
+            serde_json::to_vec_pretty(
+                &serde_json::json!({"version":env!("CARGO_PKG_VERSION"),"exported_unix":stamp,"unavailable":unavailable,"retention":"32 MiB ordinary per directory; first 256 distinct errors retained with occurrence counts"}),
+            )?,
+        )?;
+        let powershell = PathBuf::from(std::env::var_os("SystemRoot").context("无法定位 Windows")?)
+            .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+        let status = std::process::Command::new(powershell).creation_flags(0x08000000)
+            .args(["-NoProfile", "-NonInteractive", "-Command", "Compress-Archive -LiteralPath $env:SNOWRC_LOG_STAGE -DestinationPath $env:SNOWRC_LOG_ZIP -ErrorAction Stop"])
+            .env("SNOWRC_LOG_STAGE", &stage).env("SNOWRC_LOG_ZIP", &archive).status()?;
+        ensure!(
+            status.success() && archive.metadata()?.len() > 0,
+            "日志压缩失败"
+        );
+        Ok(())
+    })();
+    let _ = fs::remove_dir_all(&stage);
+    result?;
+    let _ = std::process::Command::new("explorer.exe")
+        .arg("/select,")
+        .arg(&archive)
+        .spawn();
+    Ok(archive)
 }
 
 pub(crate) fn event(
@@ -192,6 +339,29 @@ pub(crate) fn error(component: &str, session: Option<&str>, error: &anyhow::Erro
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "exports current user logs on explicit request"]
+    fn export_current_logs_zip() {
+        let archive = export_zip(None).unwrap();
+        assert!(fs::read(&archive).unwrap().starts_with(b"PK"));
+        println!("{}", archive.display());
+    }
+    #[test]
+    fn pruning_keeps_critical_errors_and_deduplicates_repeats() {
+        let root = std::env::temp_dir().join(format!("snowrc-retention-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let error = serde_json::json!({"level":"ERROR","component":"input","event":"failed","details":"Windows input denied","timestamp_unix_ms":1});
+        fs::write(root.join("snowrc-old-1.log"), format!("{}\n", error)).unwrap();
+        prune(&root, 0).unwrap();
+        preserve_error(&root, &error).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.join("snowrc-critical.json")).unwrap()).unwrap();
+        assert_eq!(saved["errors"].as_array().unwrap().len(), 1);
+        assert_eq!(saved["errors"][0]["count"], 2);
+        assert!(!root.join("snowrc-old-1.log").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn rotation_keeps_complete_records_and_bounded_backups() {
         let root = std::env::temp_dir().join(format!("snowrc-rotation-{}", uuid::Uuid::new_v4()));

@@ -51,8 +51,13 @@ pub fn diagnose(error: &anyhow::Error, stage: Stage) -> Diagnostic {
         };
     }
     let value = format!("{error:#}").to_lowercase();
-    let code = if value.contains("普通交互桌面") || value.contains("无法附加交互桌面")
+    let code = if value.contains("windows 拒绝")
+        || value.contains("输入线程")
+        || value.contains("输入队列")
+        || value.contains("输入桌面")
     {
+        "RC-207"
+    } else if value.contains("普通交互桌面") || value.contains("无法附加交互桌面") {
         "RC-202"
     } else if value.contains("h.264") || value.contains("硬编码") {
         if value.contains("首帧") || value.contains("超时") {
@@ -219,6 +224,12 @@ mod tests {
             ("对方拒绝了请求，或请求已过期", Stage::Approval, "RC-107"),
             ("等待确认超时", Stage::Approval, "RC-108"),
             ("画面接收超时", Stage::Connected, "RC-201"),
+            (
+                "Windows 拒绝键盘输入，请检查被控端运行权限与输入桌面",
+                Stage::Connected,
+                "RC-207",
+            ),
+            ("输入线程已关闭", Stage::Connected, "RC-207"),
             (
                 "ICE candidate gathering timed out",
                 Stage::Negotiating,

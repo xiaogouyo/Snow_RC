@@ -1925,6 +1925,27 @@ impl Desktop {
     }
 
     fn reference_developer(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(self.actions.is_none(), primary("导出全部日志 ZIP"))
+                .clicked()
+            {
+                let service = windows_service::worker_executable()
+                    .ok()
+                    .and_then(|p| p.parent().map(|p| p.join("logs")));
+                self.start(
+                    async move {
+                        let archive = tokio::task::spawn_blocking(move || {
+                            crate::diagnostics::export_zip(service.as_deref())
+                        })
+                        .await??;
+                        Ok(format!("日志压缩包已导出：{}", archive.display()))
+                    },
+                    "正在导出日志…",
+                );
+            }
+            ui.label("常规日志 32 MB；关键错误独立保留。");
+        });
         ui.heading("开发者设置 · 网络");
         ui.label("服务器地址");
         field(

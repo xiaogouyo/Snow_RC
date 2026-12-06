@@ -1084,9 +1084,36 @@ async fn monitor(
     use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState::*;
     let mut previous = None;
     let mut disconnected_since = None;
+    let mut signaling_failed_since = None;
     loop {
-        if backend.session(id).await?.status != Status::Approved {
-            return Ok(());
+        match backend.session(id).await {
+            Ok(session) => {
+                if session.status != Status::Approved {
+                    return Ok(());
+                }
+                if signaling_failed_since.take().is_some() {
+                    crate::diagnostics::event(
+                        "INFO",
+                        "monitor",
+                        Some(id),
+                        "signaling_recovered",
+                        "media session preserved",
+                    );
+                }
+            }
+            Err(error) => {
+                if !transient_signaling_error(&error) {
+                    return Err(error);
+                }
+                let since = signaling_failed_since.get_or_insert_with(|| {
+                    crate::diagnostics::error("signaling_retry", Some(id), &error);
+                    Instant::now()
+                });
+                // Below the host's 180-second lease; never extend authorization locally.
+                if since.elapsed() >= Duration::from_secs(30) {
+                    return Err(error);
+                }
+            }
         }
         match peer.connection_state() {
             Disconnected => {
@@ -1127,6 +1154,19 @@ async fn monitor(
         }
         sleep(POLL).await;
     }
+}
+
+fn transient_signaling_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.downcast_ref::<reqwest::Error>().is_some_and(|error| {
+            error.is_timeout()
+                || error.is_connect()
+                || error.is_body()
+                || error
+                    .status()
+                    .is_some_and(|status| status.is_server_error() || status.as_u16() == 429)
+        })
+    })
 }
 
 // Keep SCTP callbacks available for chunks, control messages and ACKs while
@@ -1255,6 +1295,17 @@ async fn view_inner(
         Box::pin(async move {
             if message.is_string {
                 if let Ok(text) = std::str::from_utf8(&message.data)
+                    && let Some(reason) = text.strip_prefix("snowrc-input-error:")
+                    && reason.len() <= 384
+                {
+                    let stage = protocol_status.borrow().stage;
+                    protocol_status.send_replace(ConnectionStatus::failure(
+                        &anyhow!(reason.to_owned()),
+                        stage,
+                    ));
+                    return;
+                }
+                if let Ok(text) = std::str::from_utf8(&message.data)
                     && let Some(reason) = text.strip_prefix("snowrc-codec:")
                     && reason.len() <= 384
                 {
@@ -1341,6 +1392,7 @@ async fn view_inner(
             let mut queried=Instant::now();
             let mut feedback_due=Instant::now();
             let mut interval = tokio::time::interval(Duration::from_millis(32));
+            let mut first_input = true;
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 let event = tokio::select! {
@@ -1368,6 +1420,10 @@ async fn view_inner(
                 let Some(event) = event else { break; };
                 ensure!(control.buffered_amount().await <= 8192, "键鼠队列拥堵，已断开");
                 control.send_text(serde_json::to_string(&event)?).await?;
+                if first_input {
+                    first_input = false;
+                    crate::diagnostics::event("INFO", "input", Some(id), "first_sent", "control channel");
+                }
             }
             Ok(())
         } => result,
@@ -1481,7 +1537,8 @@ async fn share_inner(
                 })
             }));
             video.send_text("snowrc-display-v2").await?;
-            let mut held = windows::Input::default();
+            let mut held = windows::InputWorker::new()?;
+            let mut first_input = true;
             let upload = async {
                 let mut pending=std::collections::VecDeque::<Instant>::new();
 
@@ -1562,8 +1619,18 @@ async fn share_inner(
                         tokio::select! {
                             event = input.recv() => {
                                 let event = event.context("键鼠通道已关闭")?;
+                                if first_input {
+                                    first_input = false;
+                                    crate::diagnostics::event("INFO", "input", Some(id), "first_received", "control channel");
+                                }
                                 ensure!((windows::default_desktop() || windows::system_mode()) && !overrun.load(Ordering::Relaxed), "本机桌面不可用或键鼠队列已满");
-                                held.apply(event);
+                                held.send(event)?;
+                            },
+                            changed = held.failure.changed() => {
+                                changed.context("输入线程已关闭")?;
+                                let reason = held.failure.borrow().clone().unwrap_or_else(|| "输入线程已停止".into());
+                                video.send_text(format!("snowrc-input-error:{reason}")).await?;
+                                bail!(reason);
                             },
                             _ = check.tick() => {
                                 ensure!((windows::default_desktop() || windows::system_mode()) && !overrun.load(Ordering::Relaxed), "本机桌面不可用或键鼠队列已满");
@@ -1763,6 +1830,85 @@ mod test_signaling;
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn signaling_retries_service_errors_but_never_authorization_denials() {
+        use axum::{Router, http::StatusCode, routing::post};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let router = Router::new()
+            .route("/retry", post(|| async { StatusCode::SERVICE_UNAVAILABLE }))
+            .route("/deny", post(|| async { StatusCode::FORBIDDEN }));
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        for (path, retry) in [("retry", true), ("deny", false)] {
+            let backend = Backend {
+                http: Client::builder().no_proxy().build().unwrap(),
+                url: format!("http://{address}/{path}").parse().unwrap(),
+                credentials: None,
+                access_code: None,
+                diagnostics: PathBuf::new(),
+            };
+            let error = backend
+                .session("test-session")
+                .await
+                .err()
+                .expect("request must fail");
+            assert_eq!(transient_signaling_error(&error), retry);
+        }
+        server.abort();
+    }
+
+    #[test]
+    fn authorized_desktop_click_and_key_reach_input_queue() {
+        let ctx = egui::Context::default();
+        crate::desktop::configure_context(&ctx);
+        let (stop, _) = watch::channel(false);
+        let (mut viewer, io) = Viewer::new(stop);
+        viewer.control = true;
+        viewer.texture = Some(ctx.load_texture(
+            "input-test",
+            egui::ColorImage::new([640, 360], egui::Color32::WHITE),
+            Default::default(),
+        ));
+        viewer
+            .status
+            .send_replace(ConnectionStatus::phase(ConnectionStage::Connected));
+        let pos = egui::pos2(200.0, 200.0);
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                focused: true,
+                events: vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: Default::default(),
+                    },
+                    egui::Event::Key {
+                        key: egui::Key::A,
+                        physical_key: Some(egui::Key::A),
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Default::default(),
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| viewer.show(ui));
+            },
+        );
+        let mut queue = io.input.try_lock().unwrap();
+        assert!(matches!(queue.try_recv(), Ok(Event::Button(_, _, 0, true))));
+        assert!(matches!(queue.try_recv(), Ok(Event::Key(0x41, true))));
+    }
+
     #[test]
     fn desktop_viewing_never_enables_control_even_when_host_grants_it() {
         let (stop, _) = watch::channel(false);
