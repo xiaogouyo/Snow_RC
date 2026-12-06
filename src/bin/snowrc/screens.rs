@@ -89,6 +89,22 @@ fn button(ui: &mut egui::Ui, rect: egui::Rect, enabled: bool, label: &str) -> eg
 
 impl Desktop {
     pub(super) fn reference_notice(&mut self, ctx: &egui::Context) {
+        if let Some(message) = self.developer.notice(Instant::now()) {
+            // Independent from background download/login notices; every click
+            // refreshes one toast without blocking the next version click.
+            egui::Area::new(egui::Id::new("developer_mode_notice"))
+                .order(egui::Order::Tooltip)
+                .interactable(false)
+                .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 58.0))
+                .show(ctx, |ui| {
+                    egui::Frame::new().fill(Color32::WHITE).corner_radius(14)
+                        .inner_margin(14)
+                        .stroke(egui::Stroke::new(1.0_f32, LINE))
+                        .shadow(egui::epaint::Shadow { offset: [0, 4], blur: 18, spread: 0, color: Color32::from_black_alpha(16) })
+                        .show(ui, |ui| { ui.colored_label(ACCENT, message); });
+                });
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
         if let Some(peer) = &self.authorized_camera_peer {
             egui::TopBottomPanel::top("active_camera_share").show(ctx, |ui| {
                 ui.horizontal(|ui| {
@@ -1559,9 +1575,8 @@ impl Desktop {
                 egui::Sense::click(),
             )
             .clicked()
-            && self.developer.tap(Instant::now())
         {
-            self.message("已解锁开发者设置。", false);
+            self.developer.tap(Instant::now());
         }
         if link(
             ui,
@@ -1633,6 +1648,7 @@ impl Desktop {
             && let Some(available) = self.available_update.clone()
         {
             self.update_progress = Arc::new(updater::Progress::default());
+            self.cli_download_only = false;
             self.update_download = Some(
                 self.runtime
                     .spawn(updater::download(available, self.update_progress.clone())),
@@ -1925,6 +1941,14 @@ impl Desktop {
     }
 
     fn reference_developer(&mut self, ui: &mut egui::Ui) {
+        let exit = ui.horizontal(|ui| {
+            ui.heading("开发者模式");
+            ui.button("退出开发者模式").clicked()
+        }).inner;
+        if exit {
+            self.developer.exit(Instant::now());
+            return;
+        }
         ui.horizontal(|ui| {
             if ui
                 .add_enabled(self.actions.is_none(), primary("导出全部日志 ZIP"))

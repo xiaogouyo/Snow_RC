@@ -19,6 +19,7 @@ pub fn system_mode() -> bool {
 
 thread_local! {
     static INPUT_SESSION: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    static INPUT_FAILURE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 pub(crate) fn set_input_session(id: &str) {
     INPUT_SESSION.with(|session| *session.borrow_mut() = Some(id.into()));
@@ -306,7 +307,13 @@ impl InputWorker {
         Self::spawn(move || {
             set_input_session(&id);
             let mut input = Input::default();
-            move |event| input.apply(event)
+            move |event| {
+                INPUT_FAILURE.with(|failure| failure.borrow_mut().take());
+                input.apply(event).map_err(|error| {
+                    let detail = INPUT_FAILURE.with(|failure| failure.borrow().clone());
+                    anyhow::anyhow!("{error}; {}", detail.unwrap_or_else(input_context))
+                })
+            }
         })
     }
     pub fn new() -> Result<Self> {
@@ -461,6 +468,9 @@ fn key(code: u16, pressed: bool) -> INPUT {
 }
 
 fn report_input_failure(message: &str) {
+    // Preserve the actual failed call before diagnostics touch GetLastError.
+    // This bounded, metadata-only snapshot also travels to the controller log.
+    INPUT_FAILURE.with(|failure| *failure.borrow_mut() = Some(message.chars().take(768).collect()));
     static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     if last.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(5)) {
@@ -510,6 +520,10 @@ fn input_context() -> String {
         format!("pid={} session_id={session} integrity={:?} foreground_pid={target} foreground_integrity={target_integrity:?} input_desktop={name} thread_desktop={} system_agent={}",
             GetCurrentProcessId(), integrity(GetCurrentProcess()), desktop_name(GetThreadDesktop(GetCurrentThreadId())), system_mode())
     }
+}
+
+pub(crate) fn host_input_context() -> String {
+    format!("version={}; {}", env!("CARGO_PKG_VERSION"), input_context())
 }
 
 fn send(inputs: &[INPUT]) -> bool {

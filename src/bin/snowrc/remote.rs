@@ -1168,7 +1168,7 @@ fn input_notice(data: &[u8], warning: &watch::Sender<Option<String>>) -> bool {
     }
     if let Ok(text) = std::str::from_utf8(data)
         && let Some(reason) = text.strip_prefix("snowrc-input-error:")
-        && reason.len() <= 384
+        && reason.len() <= 2048
     {
         crate::diagnostics::event("ERROR", "input", None, "RC-207", reason);
         warning.send_replace(Some(reason.to_owned()));
@@ -1300,12 +1300,14 @@ async fn view_inner(
     let weak = Arc::downgrade(&video);
     let current_settings = io.settings.clone();
     let protocol_status = io.status.clone();
+    let input_session = id.to_owned();
 
     video.on_message(Box::new(move |message| {
         let info = info.clone();
         let heartbeat = heartbeat.clone();
         let protocol_status = protocol_status.clone();
         let input_warning = io.input_warning.clone();
+        let input_session = input_session.clone();
 
         let video = weak.clone();
         let capabilities = io.capabilities.clone();
@@ -1316,12 +1318,19 @@ async fn view_inner(
         let network_frames = network_frames.clone();
         Box::pin(async move {
             if message.is_string {
+                if let Ok(text) = std::str::from_utf8(&message.data)
+                    && let Some(context) = text.strip_prefix("snowrc-host-input-context:")
+                    && context.len() <= 2048
+                {
+                    crate::diagnostics::event("INFO", "input", Some(&input_session), "host_context", context);
+                    return;
+                }
                 if input_notice(&message.data, &input_warning) {
                     return;
                 }
                 if let Ok(text) = std::str::from_utf8(&message.data)
                     && let Some(reason) = text.strip_prefix("snowrc-codec:")
-                    && reason.len() <= 384
+                    && reason.len() <= 2048
                 {
                     *network_frames
                         .codec_reason
@@ -1526,6 +1535,7 @@ async fn share_inner(
             }).await.context("对方需要升级到支持远程桌面的版本")?.context("远程桌面通道不可用")?;
             wait_open(&video).await?;
             wait_open(&control).await?;
+            video.send_text(format!("snowrc-host-input-context:{}", windows::host_input_context())).await?;
             let (acks, mut ack) = mpsc::channel(32);
             let (events, mut input) = mpsc::channel(96);
             let overrun = Arc::new(AtomicBool::new(false));
@@ -1620,7 +1630,7 @@ async fn share_inner(
                                 Err(error)=>{
                                     crate::diagnostics::error("desktop_capture_encode", Some(id), &error);
                                     let reason=format!("snowrc-codec:H.264 采集或编码失败：{error:#}");
-                                    let _=video.send_text(reason.chars().take(128).collect::<String>()).await;
+                                    let _=video.send_text(reason.chars().take(512).collect::<String>()).await;
                                     return Err(error.context("H.264 采集或编码失败"));
                                 }
                             }
@@ -1881,6 +1891,13 @@ mod tests {
         assert!(input_notice(b"snowrc-input-ok", &io.input_warning));
         assert!(viewer.input_warning.borrow().is_none());
         assert!(!input_notice(b"unrecognized", &io.input_warning));
+        let detail = format!("snowrc-input-error:Windows denied; sent=0 expected=2 os_error=5; {}", "metadata ".repeat(70));
+        assert!(detail.len() > 384);
+        assert!(input_notice(detail.as_bytes(), &io.input_warning));
+        assert!(io.input_warning.borrow().as_ref().unwrap().contains("os_error=5"));
+        assert_eq!(viewer.status.borrow().stage, ConnectionStage::Connected);
+        let oversized = format!("snowrc-input-error:{}", "x".repeat(2049));
+        assert!(!input_notice(oversized.as_bytes(), &io.input_warning));
     }
     #[tokio::test]
     async fn signaling_retries_service_errors_but_never_authorization_denials() {

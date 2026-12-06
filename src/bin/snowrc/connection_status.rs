@@ -59,6 +59,8 @@ pub fn diagnose(error: &anyhow::Error, stage: Stage) -> Diagnostic {
         "RC-207"
     } else if value.contains("普通交互桌面") || value.contains("无法附加交互桌面") {
         "RC-202"
+    } else if value.contains("duplicateoutput") || value.contains("gdi->") {
+        "VID-105"
     } else if value.contains("h.264") || value.contains("硬编码") {
         if value.contains("首帧") || value.contains("超时") {
             "VID-104"
@@ -237,6 +239,7 @@ mod tests {
             ),
             ("cannot reach Snow_RC server", Stage::Requesting, "RC-301"),
             ("H.264 解码失败", Stage::Connected, "VID-103"),
+            ("H.264 硬编码初始化失败：operation=output->DuplicateOutput(gpu)", Stage::Picture, "VID-105"),
             (
                 "H.264 采集或编码失败：普通交互桌面已切换",
                 Stage::Picture,

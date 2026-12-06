@@ -25,6 +25,8 @@ static thread_local int error_line;
 static thread_local HRESULT error_hresult = S_OK;
 static thread_local const char *error_operation = "";
 static thread_local char encoder_adapter[512] = "not selected";
+static thread_local const char *capture_backend = "not selected";
+extern "C" const char *snow_codec_capture_backend() { return capture_backend; }
 extern "C" int snow_codec_error_line() { return error_line; }
 extern "C" int snow_codec_error_hresult() { return static_cast<int>(error_hresult); }
 extern "C" const char *snow_codec_error_operation() { return error_operation; }
@@ -143,6 +145,51 @@ struct Runtime {
     }
 };
 
+// Some hybrid GPUs and desktop modes reject DXGI duplication even when an
+// H.264 encoder is available. Keep capture separate from codec availability.
+// This path uploads raw BGRA to the same GPU encoder; it never sends JPEG.
+struct GdiDesktop {
+    HDC screen = nullptr, memory = nullptr;
+    HBITMAP bitmap = nullptr;
+    HGDIOBJ original = nullptr;
+    void *pixels = nullptr;
+    ~GdiDesktop() {
+        if (original) SelectObject(memory, original);
+        if (bitmap) DeleteObject(bitmap);
+        if (memory) DeleteDC(memory);
+        if (screen) ReleaseDC(nullptr, screen);
+    }
+    HRESULT init(UINT width, UINT height) {
+        screen = GetDC(nullptr);
+        if (!screen) return E_FAIL;
+        memory = CreateCompatibleDC(screen);
+        if (!memory) return E_OUTOFMEMORY;
+        BITMAPINFO info{};
+        info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        info.bmiHeader.biWidth = width;
+        info.bmiHeader.biHeight = -static_cast<LONG>(height);
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        info.bmiHeader.biCompression = BI_RGB;
+        bitmap = CreateDIBSection(screen, &info, DIB_RGB_COLORS, &pixels, nullptr, 0);
+        if (!bitmap || !pixels) return E_OUTOFMEMORY;
+        original = SelectObject(memory, bitmap);
+        if (!original || original == HGDI_ERROR) return E_FAIL;
+        SetStretchBltMode(memory, COLORONCOLOR);
+        return S_OK;
+    }
+    HRESULT read(UINT width, UINT height, const RECT &source) {
+        // Match physical source pixels regardless of service DPI defaults.
+        auto previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        BOOL ok = StretchBlt(memory, 0, 0, width, height, screen, source.left, source.top,
+                             source.right - source.left, source.bottom - source.top, SRCCOPY | CAPTUREBLT);
+        DWORD error = ok ? 0 : GetLastError();
+        GdiFlush();
+        if (previous) SetThreadDpiAwarenessContext(previous);
+        return ok ? S_OK : (error ? HRESULT_FROM_WIN32(error) : E_FAIL);
+    }
+};
+
 struct Encoder {
     Runtime platform;
     ComPtr<ID3D11Device> gpu;
@@ -159,8 +206,12 @@ struct Encoder {
     LARGE_INTEGER frequency{};
     UINT w = 0, h = 0, source_w = 0, source_h = 0;
     std::vector<BYTE> bytes;
-    HRESULT init(UINT max_w, UINT max_h, UINT fps, UINT bitrate, bool camera) {
+    std::unique_ptr<GdiDesktop> gdi;
+    RECT desktop_rect{};
+    HRESULT init(UINT max_w, UINT max_h, UINT fps, UINT bitrate, bool camera, bool force_gdi = false) {
         CHECK(platform.mf);
+        capture_backend = camera ? "raw-rgb" : "dxgi";
+        if (force_gdi && !camera) gdi = std::make_unique<GdiDesktop>();
         if (!QueryPerformanceFrequency(&frequency) || frequency.QuadPart <= 0)
             return E_FAIL;
         // Match the primary output on hybrid systems rather than assuming adapter zero.
@@ -180,10 +231,11 @@ struct Encoder {
                 auto rect = desc.DesktopCoordinates;
                 if (desc.AttachedToDesktop && rect.left == 0 && rect.top == 0) {
                     if (!camera && desc.Rotation != DXGI_MODE_ROTATION_IDENTITY)
-                        return E_NOTIMPL;
+                        gdi = std::make_unique<GdiDesktop>();
                     CHECK(candidate.As(&output));
                     source_w = rect.right;
                     source_h = rect.bottom;
+                    desktop_rect = rect;
                     break;
                 }
             }
@@ -209,15 +261,26 @@ struct Encoder {
         ComPtr<ID3D10Multithread> threads;
         CHECK(context.As(&threads));
         threads->SetMultithreadProtected(TRUE);
-        if (!camera)
-            CHECK(output->DuplicateOutput(gpu.Get(), &duplication));
+        if (!camera) {
+            if (!gdi) {
+                HRESULT duplicated = output->DuplicateOutput(gpu.Get(), &duplication);
+                if (duplicated == DXGI_ERROR_UNSUPPORTED)
+                    gdi = std::make_unique<GdiDesktop>();
+                else if (FAILED(duplicated)) {
+                    error_line = __LINE__; error_hresult = duplicated;
+                    error_operation = "output->DuplicateOutput";
+                    return duplicated;
+                }
+            }
+            if (gdi) { capture_backend = "gdi-bgra"; CHECK(gdi->init(w, h)); }
+        }
         CHECK(gpu.As(&video));
         CHECK(context.As(&processor_context));
         D3D11_VIDEO_PROCESSOR_CONTENT_DESC desc{};
         desc.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
         desc.InputFrameRate = desc.OutputFrameRate = {fps, 1};
-        desc.InputWidth = source_w;
-        desc.InputHeight = source_h;
+        desc.InputWidth = gdi ? w : source_w;
+        desc.InputHeight = gdi ? h : source_h;
         desc.OutputWidth = w;
         desc.OutputHeight = h;
         desc.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
@@ -235,8 +298,24 @@ struct Encoder {
         MFT_REGISTER_TYPE_INFO encoded{MFMediaType_Video, MFVideoFormat_H264};
         IMFActivate **devices = nullptr;
         UINT count = 0;
-        CHECK(MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
-                        &input, &encoded, &devices, &count));
+        // Bind the transform to the same adapter as its DXGI device manager.
+        // Enumerating all GPUs first can activate an incompatible transform.
+        using Enum2 = HRESULT(WINAPI *)(GUID, UINT32, const MFT_REGISTER_TYPE_INFO *,
+            const MFT_REGISTER_TYPE_INFO *, IMFAttributes *, IMFActivate ***, UINT32 *);
+        auto enumerate = reinterpret_cast<Enum2>(GetProcAddress(GetModuleHandleW(L"mfplat.dll"), "MFTEnum2"));
+        HRESULT listed = E_NOTIMPL;
+        if (enumerate) {
+            ComPtr<IMFAttributes> attributes;
+            CHECK(MFCreateAttributes(&attributes, 1));
+            CHECK(attributes->SetBlob(MFT_ENUM_ADAPTER_LUID,
+                reinterpret_cast<const BYTE *>(&adapter_description.AdapterLuid), sizeof(LUID)));
+            listed = enumerate(MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
+                &input, &encoded, attributes.Get(), &devices, &count);
+        }
+        if (!enumerate || listed == E_NOTIMPL) {
+            CHECK(MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
+                            &input, &encoded, &devices, &count));
+        } else CHECK(listed);
         HRESULT result = MF_E_TOPO_CODEC_NOT_FOUND;
         for (UINT i = 0; i < count; ++i) {
             if (FAILED(result)) {
@@ -278,6 +357,12 @@ struct Encoder {
         return codec.begin();
     }
     HRESULT capture(LONGLONG pts) {
+        if (gdi) {
+            CHECK(gdi->read(w, h, desktop_rect));
+            CHECK(input_texture(w, h));
+            context->UpdateSubresource(input.Get(), 0, nullptr, gdi->pixels, w * 4, 0);
+            return submit(input.Get(), pts);
+        }
         DXGI_OUTDUPL_FRAME_INFO info{};
         ComPtr<IDXGIResource> resource;
         HRESULT hr = duplication->AcquireNextFrame(0, &info, &resource);
@@ -478,7 +563,7 @@ extern "C" void *snow_encoder_new(unsigned w, unsigned h, unsigned fps, unsigned
     strcpy_s(encoder_adapter, "not selected");
     try {
     auto p = std::unique_ptr<Encoder>(new (std::nothrow) Encoder);
-    HRESULT hr = p ? p->init(w, h, fps, bps, camera != 0) : E_OUTOFMEMORY;
+    HRESULT hr = p ? p->init(w, h, fps, bps, camera == 1, camera == 2) : E_OUTOFMEMORY;
     if (FAILED(hr)) {
         error_hresult = hr;
         if (!error_line) { error_line = __LINE__; error_operation = "Encoder::init"; }

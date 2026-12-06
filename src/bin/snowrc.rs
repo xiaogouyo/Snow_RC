@@ -60,6 +60,7 @@ mod recording;
 mod remote;
 
 #[derive(Parser)]
+#[command(version, about = "SnowRC remote assistance and local application control")]
 struct Args {
     #[arg(long, default_value = "http://127.0.0.1:8380")]
     server: String,
@@ -71,6 +72,17 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Command {
+    #[cfg(all(windows, feature = "desktop"))]
+    Control { #[command(subcommand)] action: desktop::cli_control::Action },
+    #[cfg(all(windows, feature = "desktop"))]
+    Update {
+        #[arg(long, conflicts_with = "download_only")] check: bool,
+        #[arg(long)] download_only: bool,
+    },
+    #[cfg(all(windows, feature = "desktop"))]
+    Service { #[arg(value_enum)] action: desktop::cli_control::ServiceAction },
+    #[cfg(all(windows, feature = "desktop"))]
+    Logs { #[arg(long)] export: bool },
     #[cfg(all(windows, feature = "desktop"))]
     Desktop,
     Register {
@@ -567,6 +579,8 @@ fn run() -> Result<()> {
 }
 
 async fn cli(args: Args) -> Result<()> {
+    #[cfg(all(windows, feature = "desktop"))]
+    if let Some(result) = desktop::cli_control::dispatch(&args.command).await { return result; }
     let url = endpoint(&args.server)?;
     let credentials = if matches!(
         args.command,
@@ -589,6 +603,8 @@ async fn cli(args: Args) -> Result<()> {
     match args.command {
         #[cfg(all(windows, feature = "desktop"))]
         Command::Desktop => unreachable!(),
+        #[cfg(all(windows, feature = "desktop"))]
+        Command::Control { .. } | Command::Update { .. } | Command::Service { .. } | Command::Logs { .. } => unreachable!(),
         Command::Register { email } => {
             let response = backend
                 .http

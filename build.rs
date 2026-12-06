@@ -10,6 +10,7 @@ fn main() {
         for lib in [
             "opengl32",
             "d3d11",
+            "gdi32",
             "dxgi",
             "mfplat",
             "mfuuid",

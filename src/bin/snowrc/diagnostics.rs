@@ -237,6 +237,16 @@ fn preserve_error(root: &Path, record: &serde_json::Value) -> std::io::Result<()
 
 #[cfg(windows)]
 pub(crate) fn export_zip(service: Option<&Path>) -> anyhow::Result<PathBuf> {
+    export_zip_inner(service, true)
+}
+
+#[cfg(windows)]
+pub(crate) fn export_zip_quiet(service: Option<&Path>) -> anyhow::Result<PathBuf> {
+    export_zip_inner(service, false)
+}
+
+#[cfg(windows)]
+fn export_zip_inner(service: Option<&Path>, reveal: bool) -> anyhow::Result<PathBuf> {
     use anyhow::{Context, ensure};
     use std::os::windows::process::CommandExt;
     let exports = folder()
@@ -297,10 +307,10 @@ pub(crate) fn export_zip(service: Option<&Path>) -> anyhow::Result<PathBuf> {
     })();
     let _ = fs::remove_dir_all(&stage);
     result?;
-    let _ = std::process::Command::new("explorer.exe")
-        .arg("/select,")
-        .arg(&archive)
-        .spawn();
+    if reveal {
+        let _ = std::process::Command::new("explorer.exe")
+            .arg("/select,").arg(&archive).creation_flags(0x08000000).spawn();
+    }
     Ok(archive)
 }
 

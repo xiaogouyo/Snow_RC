@@ -21,6 +21,7 @@ internal static class InstallerTests {
         rejected=false;try{InstallerCore.CheckDirectory(unrelated);}catch(IOException){rejected=true;}Check(rejected&&File.ReadAllText(Path.Combine(unrelated,"keep.txt"))=="keep","Non-owned directory must remain intact");
         System.Threading.Tasks.Task.Run(delegate{InstallerCore.Install(install,true,scope,delegate{});}).GetAwaiter().GetResult();
         Check(InstallerCore.HashFile(Path.Combine(install,"SnowRC.exe"))==BuildInfo.PayloadHash,"Installed hash mismatch");
+        Check(InstallerCore.HashFile(Path.Combine(install,"snowrc-cli.exe"))==BuildInfo.CliHash,"Installed CLI hash mismatch");
         DirectorySecurity permissions=Directory.GetAccessControl(install);
         Check(permissions.AreAccessRulesProtected,"Client folder must not inherit other-user write access");
         var rules=permissions.GetAccessRules(true,true,typeof(SecurityIdentifier));
@@ -49,6 +50,7 @@ internal static class InstallerTests {
         InstallerCore.Uninstall(install,scope);
         Check(File.ReadAllText(Path.Combine(install,"user-file.txt"))=="must survive","Uninstall removed unrelated data");
         Check(!File.Exists(Path.Combine(install,"SnowRC.exe"))&&!File.Exists(Path.Combine(scope.Desktop,"SnowRC.lnk")),"Uninstall incomplete");
+        Check(!File.Exists(Path.Combine(install,"snowrc-cli.exe")),"CLI uninstall incomplete");
         Check(File.Exists(Path.Combine(scope.Programs,"SnowRC.lnk")),"User-modified shortcut must be preserved");
         using(RegistryKey key=Registry.CurrentUser.OpenSubKey(scope.RegistryPath))Check(key==null,"Uninstall registration remains");
         Console.WriteLine("Installer PASS: payload hash, path rejection, clean install, shortcuts, registration, lock rejection, rollback, upgrade, scoped uninstall");

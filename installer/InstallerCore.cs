@@ -20,7 +20,7 @@ internal sealed class Scope {
 internal static class InstallerCore {
     internal const string Marker=".snowrc-install";
     internal const string Identity="SnowRC-install-6188aee8-5a33-48b6-bba0-eb3921849165";
-    internal static readonly string[] Owned={"SnowRC.exe","Uninstall.exe",Marker};
+    internal static readonly string[] Owned={"SnowRC.exe","snowrc-cli.exe","Uninstall.exe",Marker};
 
     internal static string DefaultPath {
         get { return @"C:\SnowRC"; }
@@ -45,6 +45,7 @@ internal static class InstallerCore {
     internal static string HashFile(string file) {using(FileStream stream=File.OpenRead(file))return Hash(stream);}
     internal static Stream Resource(string name) {Stream stream=Assembly.GetExecutingAssembly().GetManifestResourceStream("SnowRC."+name);if(stream==null)throw new IOException("安装资源缺失。");return stream;}
     internal static void VerifyPayload() {
+        using(Stream source=Resource("Cli"))if(Hash(source)!=BuildInfo.CliHash)throw new IOException("命令行程序校验失败。");
         using(Stream source=Resource("Payload"))using(GZipStream unzip=new GZipStream(source,CompressionMode.Decompress)) {
             if(Hash(unzip)!=BuildInfo.PayloadHash)throw new IOException("安装程序校验失败，请重新下载。");
         }
@@ -147,6 +148,8 @@ internal static class InstallerCore {
                 if(total!=BuildInfo.PayloadSize)throw new IOException("安装文件不完整。");
             }
             progress("正在校验程序文件…",0,0);
+            using(Stream input=Resource("Cli"))using(FileStream output=File.Create(Path.Combine(stage,"snowrc-cli.exe")))input.CopyTo(output);
+            if(HashFile(Path.Combine(stage,"snowrc-cli.exe"))!=BuildInfo.CliHash)throw new IOException("命令行程序校验失败。");
             if(HashFile(Path.Combine(stage,"SnowRC.exe"))!=BuildInfo.PayloadHash)throw new IOException("程序 SHA256 校验失败，原程序未替换。");
             using(Stream input=Resource("Uninstaller"))using(FileStream output=File.Create(Path.Combine(stage,"Uninstall.exe")))input.CopyTo(output);
             if(HashFile(Path.Combine(stage,"Uninstall.exe"))!=BuildInfo.UninstallerHash)throw new IOException("卸载程序校验失败。");

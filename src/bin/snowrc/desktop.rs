@@ -36,6 +36,8 @@ mod verification;
 #[path = "windows_service.rs"]
 pub(super) mod windows_service;
 use design::{ACCENT, BACKGROUND, FIELD_LINE, GOOD, INK, LINE, MUTED, TINT};
+#[path = "cli_control.rs"]
+pub(crate) mod cli_control;
 
 type Inbox<T> = tokio::task::JoinHandle<Result<T>>;
 type DesktopLogin = (String, Arc<Backend>);
@@ -124,11 +126,13 @@ struct DeveloperUnlock {
     taps: u8,
     last_tap: Option<Instant>,
     unlocked: bool,
+    notice: Option<(String, Instant)>,
 }
 
 impl DeveloperUnlock {
     fn tap(&mut self, now: Instant) -> bool {
         if self.unlocked {
+            self.notice = Some(("开发者模式已开启，可在开发者设置中退出。".into(), now));
             return false;
         }
         if self
@@ -140,7 +144,22 @@ impl DeveloperUnlock {
         self.last_tap = Some(now);
         self.taps += 1;
         self.unlocked = self.taps == DEVELOPER_TAPS;
+        self.notice = Some((if self.unlocked {
+            "已开启开发者模式".into()
+        } else {
+            format!("开发者模式：已点击 {}/{} 次，还需点击 {} 次", self.taps, DEVELOPER_TAPS, DEVELOPER_TAPS - self.taps)
+        }, now));
         self.unlocked
+    }
+
+    fn exit(&mut self, now: Instant) {
+        *self = Self::default();
+        self.notice = Some(("已退出开发者模式".into(), now));
+    }
+
+    fn notice(&self, now: Instant) -> Option<&str> {
+        self.notice.as_ref().filter(|(_, shown)| now.saturating_duration_since(*shown) < Duration::from_secs(3))
+            .map(|(message, _)| message.as_str())
     }
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -526,6 +545,9 @@ struct Snapshot {
 }
 
 struct Desktop {
+    cli: Option<cli_control::Server>,
+    cli_update_after_check: Option<bool>,
+    cli_download_only: bool,
     tray: Option<tray::Tray>,
     quitting: bool,
     close_behavior: CloseBehavior,
@@ -699,6 +721,9 @@ impl Desktop {
             |settings| settings.code,
         );
         let mut desktop = Self {
+            cli: None,
+            cli_update_after_check: None,
+            cli_download_only: false,
             tray: None,
             quitting: false,
             close_behavior: data_folder()
@@ -1456,6 +1481,7 @@ impl Desktop {
     }
 
     fn tick_tray(&mut self, ctx: &egui::Context) {
+        self.tick_cli(ctx);
         while let Some(action) = self.tray.as_ref().and_then(tray::Tray::action) {
             let result = match action {
                 tray::Action::Open | tray::Action::Settings => {
@@ -2013,11 +2039,17 @@ impl eframe::App for Desktop {
         ctx.request_repaint_after(self.service.wake_after());
         ctx.style_mut(|style| style.animation_time = if self.reduce_motion { 0.0 } else { 0.15 });
         if let Some(result) = Self::collect(&self.runtime, &mut self.update_check) {
+            let cli_update = self.cli_update_after_check.take();
             self.update_notice = match result {
                 Ok(Some(available)) => {
                     let version = available.version.clone();
                     self.available_update = Some(available);
                     self.update_version = Some(version.clone());
+                    if let Some(download_only) = cli_update {
+                        self.cli_download_only = download_only;
+                        self.update_download = Some(self.runtime.spawn(updater::download(
+                            self.available_update.clone().unwrap(), self.update_progress.clone())));
+                    }
                     format!("发现新版本 {version}。")
                 }
                 Ok(None) => "没有更新的正式版本。".into(),
@@ -2029,7 +2061,7 @@ impl eframe::App for Desktop {
                 Ok(prepared) => {
                     self.prepared_update = Some(prepared);
                     self.update_notice = "下载完成，SHA256 校验通过。".into();
-                    self.start_update_install();
+                    if !self.cli_download_only { self.start_update_install(); }
                 }
                 Err(error) => self.update_notice = format!("{error}；可重新下载。"),
             }
@@ -2522,6 +2554,10 @@ pub fn run(runtime: tokio::runtime::Handle) -> Result<()> {
             branding::set_taskbar_icon(context);
             configure_context(&context.egui_ctx);
             let mut desktop = Desktop::new(runtime);
+            match cli_control::Server::new(context.egui_ctx.clone()) {
+                Ok(server) => desktop.cli = Some(server),
+                Err(error) => crate::diagnostics::error("cli_control", None, &error),
+            }
             desktop.begin_service_setup();
             match tray::Tray::attach(context) {
                 Ok(tray) => desktop.tray = Some(tray),
@@ -2872,5 +2908,29 @@ mod developer_tests {
         }
         assert!(!lock.tap(start + DEVELOPER_TAP_TIMEOUT));
         assert_eq!(lock.taps, 1);
+    }
+
+    #[test]
+    fn developer_toast_counts_expires_and_exit_requires_eight_fresh_taps() {
+        let mut lock = DeveloperUnlock::default();
+        let start = Instant::now();
+        for step in 1..=8 {
+            let now = start + Duration::from_millis(step * 100);
+            lock.tap(now);
+            let notice = lock.notice(now).unwrap();
+            if step < 8 {
+                assert!(notice.contains(&format!("{step}/8")));
+                assert!(notice.contains(&format!("还需点击 {} 次", 8 - step)));
+            } else { assert_eq!(notice, "已开启开发者模式"); }
+        }
+        assert!(lock.notice(start + Duration::from_secs(4)).is_none());
+        lock.exit(start + Duration::from_secs(5));
+        assert!(!lock.unlocked);
+        assert_eq!(lock.taps, 0);
+        assert!(lock.last_tap.is_none());
+        assert_eq!(lock.notice(start + Duration::from_secs(5)), Some("已退出开发者模式"));
+        for step in 1..=8 {
+            assert_eq!(lock.tap(start + Duration::from_secs(6) + Duration::from_millis(step * 100)), step == 8);
+        }
     }
 }

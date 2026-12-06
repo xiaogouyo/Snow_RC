@@ -48,6 +48,7 @@ unsafe extern "C" {
     fn snow_codec_error_hresult() -> i32;
     fn snow_codec_error_operation() -> *const std::ffi::c_char;
     fn snow_codec_encoder_adapter() -> *const std::ffi::c_char;
+    fn snow_codec_capture_backend() -> *const std::ffi::c_char;
     fn snow_decoder_new() -> *mut c_void;
     fn snow_decoder_read(
         p: *mut c_void,
@@ -76,9 +77,10 @@ fn native_error() -> String {
         };
         let adapter = std::ffi::CStr::from_ptr(snow_codec_encoder_adapter()).to_string_lossy();
         format!(
-            "HRESULT=0x{:08X}, video_mf.cpp:{}, operation={operation}, encoder_adapter={adapter}",
+            "HRESULT=0x{:08X}, video_mf.cpp:{}, operation={operation}, capture_backend={}, encoder_adapter={adapter}",
             snow_codec_error_hresult() as u32,
-            snow_codec_error_line()
+            snow_codec_error_line(),
+            std::ffi::CStr::from_ptr(snow_codec_capture_backend()).to_string_lossy()
         )
     }
 }
@@ -90,6 +92,10 @@ pub(crate) struct Encoder {
 }
 impl Encoder {
     pub fn new(size: [u32; 2], fps: u32, bps: u32, camera: bool) -> Result<Self> {
+        Self::new_input(size, fps, bps, camera.into())
+    }
+    fn new_input(size: [u32; 2], fps: u32, bps: u32, input: i32) -> Result<Self> {
+        let camera = input == 1;
         ensure!(
             size.iter().all(|&v| v >= 2 && v <= 8192) && (1..=120).contains(&fps),
             "无效的硬编码模式"
@@ -100,7 +106,7 @@ impl Encoder {
         let mut sw = 0;
         let mut sh = 0;
         let ptr = NonNull::new(unsafe {
-            snow_encoder_new(size[0], size[1], fps, bps, &mut sw, &mut sh, camera.into())
+            snow_encoder_new(size[0], size[1], fps, bps, &mut sw, &mut sh, input)
         })
         .with_context(|| format!("H.264 硬编码初始化失败：{}; requested={}x{}, fps={fps}, bitrate={bps}, camera={camera}",
             native_error(), size[0], size[1]))?;
@@ -110,8 +116,8 @@ impl Encoder {
             None,
             "initialized",
             &format!(
-                "source={sw}x{sh} output={}x{} fps={fps} bitrate={bps} camera={camera}",
-                size[0], size[1]
+                "source={sw}x{sh} output={}x{} fps={fps} bitrate={bps} camera={camera}; {}",
+                size[0], size[1], native_error()
             ),
         );
         Ok(Self {
@@ -989,6 +995,27 @@ impl Sender {
 mod tests {
     use super::*;
     const RED: &[u8] = include_bytes!("../../../tests/fixtures/red-64x64.h264");
+    #[test]
+    #[ignore = "hardware qualification captures the local desktop without saving frames"]
+    fn gdi_desktop_still_encodes_h264_and_decodes() -> Result<()> {
+        let _desktop = windows::DesktopGuard::attach()?;
+        let mut encoder = Encoder::new_input([640, 360], 30, 4_000_000, 2)?;
+        let backend = unsafe { std::ffi::CStr::from_ptr(snow_codec_capture_backend()).to_string_lossy() };
+        assert_eq!(backend, "gdi-bgra");
+        let mut decoder = Decoder::new().context("系统 H.264 解码器不可用")?;
+        for frame in 0..120 {
+            if let Some((unit, pts)) = encoder.tick(1_000_000 + frame * 33_333, frame == 0, 0, None)? {
+                if let Some(picture) = decoder.picture(&unit, pts, false, false)? {
+                    assert!(picture.image.size[0] <= 640 && picture.image.size[1] <= 360);
+                    assert!(picture.image.size.iter().all(|dimension| *dimension >= 2));
+                    assert!(picture.recording.is_some());
+                    return Ok(());
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        bail!("GDI → H.264 硬编码 → 解码没有输出画面");
+    }
     #[test]
     fn packet_reordering_handles_rollover_and_expiry() {
         let packet = |seq| Packet {
