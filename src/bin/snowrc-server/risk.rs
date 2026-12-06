@@ -26,6 +26,8 @@ pub fn guest_operation(request: &Request) -> bool {
             | Request::AllowReconnect { .. }
             | Request::Reconnect { .. }
             | Request::Suspend { .. }
+            | Request::PrepareUpdate
+            | Request::UpdateWindow { .. }
             | Request::Ice { .. }
     )
 }

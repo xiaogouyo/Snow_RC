@@ -282,6 +282,8 @@ impl Store {
     fn authorized(&self, request: Request, device: &str, email: &str, time: i64) -> Reply {
         let guest = email.starts_with(GUEST_PREFIX);
         match request {
+            Request::PrepareUpdate => self.prepare_update(device, time),
+            Request::UpdateWindow { id } => self.update_window(&id, device, time),
             Request::AllowReconnect { id, control } => {
                 self.allow_reconnect(&id, device, control, time)
             }
@@ -533,7 +535,7 @@ impl Store {
                     && session.answer.is_some()
                 {
                     self.db.execute("UPDATE sessions SET expires=? WHERE id=? AND status=1 AND expires>? AND expires<?",params![time+180,id,time,time+120])?;
-                    self.db.execute("UPDATE session_reconnect SET expires=?1 WHERE session=?2 AND successor IS NULL", params![time+20,id])?;
+                    self.db.execute("UPDATE session_reconnect SET expires=MAX(expires,?1) WHERE session=?2 AND successor IS NULL", params![time+20,id])?;
                 }
                 Ok(Json(json!(session)))
             }

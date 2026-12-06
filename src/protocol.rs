@@ -78,6 +78,10 @@ pub enum Request {
     Suspend {
         id: String,
     },
+    PrepareUpdate,
+    UpdateWindow {
+        id: String,
+    },
     Ice {
         id: String,
     },

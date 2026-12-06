@@ -1,6 +1,14 @@
 use super::*;
 
 const WINDOW: Duration = Duration::from_secs(20);
+async fn recovery_window(backend: &Backend, id: &str) -> Duration {
+    backend
+        .call::<u64>(Request::UpdateWindow { id: id.into() })
+        .await
+        .ok()
+        .filter(|seconds| *seconds > 0)
+        .map_or(WINDOW, |seconds| Duration::from_secs(seconds.min(120)))
+}
 async fn cancelled(stop: &mut watch::Receiver<bool>) {
     let _ = stop.wait_for(|v| *v).await;
 }
@@ -51,7 +59,12 @@ pub(crate) async fn view(
     };
     let camera = io.camera;
     ensure!(created.camera == camera, "服务端返回了不同类型的会话");
-    let mut deadline = created.resume_control.map(|_| Instant::now() + WINDOW);
+    let mut wait = if created.resume_control.is_some() {
+        recovery_window(&backend, &created.id).await
+    } else {
+        WINDOW
+    };
+    let mut deadline = created.resume_control.map(|_| Instant::now() + wait);
     let mut session = created;
     loop {
         *io.session_id.lock().unwrap_or_else(|e| e.into_inner()) = Some(session.id.clone());
@@ -81,7 +94,7 @@ pub(crate) async fn view(
         let result = tokio::select! {
             biased;
             _=cancelled(&mut stop)=>Ok("连接已停止。".into()),
-            _=guard=>Err(anyhow!("断线重连等待 20 秒超时")),
+            _=guard=>Err(anyhow!("断线重连等待 {} 秒超时", wait.as_secs())),
             result=attempt(&backend,&session,io.clone(),&mut peer)=>result,
         };
         if let Some(peer) = peer {
@@ -106,7 +119,8 @@ pub(crate) async fn view(
             return result;
         }
         if connected {
-            deadline = Some(Instant::now() + WINDOW);
+            wait = recovery_window(&backend, &session.id).await;
+            deadline = Some(Instant::now() + wait);
         }
         let until = deadline.unwrap();
         if tokio::time::timeout_at(
@@ -118,14 +132,14 @@ pub(crate) async fn view(
         .await
         .is_err()
         {
-            return Err(anyhow!("断线重连等待 20 秒超时"));
+            return Err(anyhow!("断线重连等待 {} 秒超时", wait.as_secs()));
         }
         crate::diagnostics::event(
             "WARN",
             "reconnect",
             Some(&session.id),
             "waiting",
-            "up to 20 seconds",
+            &format!("up to {} seconds", wait.as_secs()),
         );
         loop {
             io.status
@@ -137,7 +151,7 @@ pub(crate) async fn view(
                     let _=backend.change(request).await;
                     return Ok("连接已停止。".into());
                 },
-                _=tokio::time::sleep_until(until.into())=>return Err(anyhow!("断线重连等待 20 秒超时")),
+                _=tokio::time::sleep_until(until.into())=>return Err(anyhow!("断线重连等待 {} 秒超时", wait.as_secs())),
                 result=tokio::time::timeout_at(until.into(),async {
                     sleep(Duration::from_secs(1)).await;
                     backend.call::<Session>(Request::Reconnect{id:session.id.clone()}).await
@@ -150,7 +164,7 @@ pub(crate) async fn view(
                     break;
                 }
                 Ok(Err(error)) if error.is::<crate::AuthorizationDenied>() => return result,
-                Err(_) => return Err(anyhow!("断线重连等待 20 秒超时")),
+                Err(_) => return Err(anyhow!("断线重连等待 {} 秒超时", wait.as_secs())),
                 Ok(Err(error)) => crate::diagnostics::error("reconnect", Some(&session.id), &error),
             }
         }

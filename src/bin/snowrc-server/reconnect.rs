@@ -6,11 +6,31 @@ pub(super) fn schema(db: &Connection) -> rusqlite::Result<()> {
         session TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
         root TEXT NOT NULL, control INTEGER NOT NULL CHECK(control IN (0,1)),
         expires INTEGER NOT NULL, resumed INTEGER NOT NULL, successor TEXT);
-        CREATE INDEX IF NOT EXISTS reconnect_root ON session_reconnect(root);",
+        CREATE INDEX IF NOT EXISTS reconnect_root ON session_reconnect(root);
+        CREATE TABLE IF NOT EXISTS session_updates(root TEXT PRIMARY KEY, expires INTEGER NOT NULL);",
     )
 }
 
 impl Store {
+    pub(super) fn prepare_update(&self, device: &str, time: i64) -> Reply {
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute("DELETE FROM session_updates WHERE expires<=?", [time])?;
+        tx.execute("INSERT INTO session_updates SELECT DISTINCT r.root,?1 FROM session_reconnect r JOIN sessions s ON s.id=r.session WHERE s.target=?2 AND s.status=1 AND s.expires>?3 AND r.expires>?3 ON CONFLICT(root) DO UPDATE SET expires=excluded.expires", params![time+120,device,time])?;
+        tx.execute("UPDATE session_reconnect SET expires=MAX(expires,?1) WHERE root IN (SELECT root FROM session_updates WHERE expires>?2) AND session IN (SELECT id FROM sessions WHERE target=?3)", params![time+120,time,device])?;
+        tx.commit()?;
+        Ok(Json(json!({})))
+    }
+
+    pub(super) fn update_window(&self, id: &str, device: &str, time: i64) -> Reply {
+        let session = self.session(id, device, time)?;
+        if session.caller != device {
+            return Err(DENIED);
+        }
+        let until: Option<i64> = self.db.query_row("SELECT u.expires FROM session_updates u JOIN session_reconnect r ON u.root=r.root WHERE r.session=? AND u.expires>?", params![id,time], |row| row.get(0)).optional()?;
+        Ok(Json(json!(
+            until.map_or(0, |until| (until - time).min(120))
+        )))
+    }
     pub(super) fn allow_reconnect(
         &self,
         id: &str,
@@ -57,6 +77,7 @@ impl Store {
         let tx = self.db.unchecked_transaction()?;
         tx.execute("UPDATE sessions SET status=2,offer=NULL,answer=NULL WHERE id IN (SELECT session FROM session_reconnect WHERE root=?)", [&root])?;
         tx.execute("DELETE FROM session_reconnect WHERE root=?", [&root])?;
+        tx.execute("DELETE FROM session_updates WHERE root=?", [&root])?;
         tx.commit()?;
         Ok(())
     }
@@ -113,6 +134,33 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn update_wait_is_host_scoped_and_manual_end_revokes_it() {
+        let store = fixture(false);
+        let _ = store
+            .allow_reconnect("original", "host", false, 100)
+            .unwrap();
+        let _ = store.prepare_update("other", 101).unwrap();
+        assert_eq!(
+            store.update_window("original", "caller", 101).unwrap().0,
+            json!(0)
+        );
+        let _ = store.prepare_update("host", 102).unwrap();
+        assert_eq!(
+            store.update_window("original", "caller", 103).unwrap().0,
+            json!(119)
+        );
+        assert!(store.update_window("original", "other", 103).is_err());
+        let next: Session =
+            serde_json::from_value(store.reconnect("original", "caller", 150).unwrap().0).unwrap();
+        assert_eq!(next.resume_control, Some(false));
+        assert_eq!(
+            store.update_window(&next.id, "caller", 150).unwrap().0,
+            json!(72)
+        );
+        store.revoke_reconnect(&next.id).unwrap();
+        assert!(store.reconnect(&next.id, "caller", 151).is_err());
+    }
     fn fixture(camera: bool) -> Store {
         let store = Store::new(
             Connection::open_in_memory().unwrap(),

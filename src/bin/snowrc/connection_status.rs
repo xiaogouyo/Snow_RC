@@ -20,7 +20,7 @@ impl Stage {
             Self::Negotiating => "正在建立安全连接",
             Self::Picture => "等待对方共享画面",
             Self::Connected => "媒体通道已连接",
-            Self::Reconnecting => "断线重连中（最多 20 秒）",
+            Self::Reconnecting => "正在重连，请保留窗口",
             Self::Failed => "连接失败",
             Self::Ended => "会话已结束",
         }

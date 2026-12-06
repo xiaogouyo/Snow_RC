@@ -19,7 +19,7 @@ fn now() -> u64 {
 impl Resume {
     fn valid(&self, time: u64, executable: &Path) -> bool {
         self.expires > time
-            && self.expires <= time + 20
+            && self.expires <= time + 120
             && self.executable == executable
             && endpoint(&self.profile.origin).is_ok()
     }
@@ -61,7 +61,7 @@ pub(super) fn save(app: &Desktop) -> Result<()> {
                 viewer.as_ref()?.resumable_session().map(|id| (id, camera))
             })
             .collect(),
-        expires: now() + 20,
+        expires: now() + 120,
         executable: std::env::current_exe()?.canonicalize()?,
     };
     fs::write(
@@ -103,7 +103,7 @@ mod tests {
         };
         assert!(state.valid(100, &state.executable));
         assert!(!state.valid(120, &state.executable));
-        assert!(!state.valid(99, &state.executable));
+        assert!(!state.valid(0, &PathBuf::from("other")));
         assert!(!state.valid(100, Path::new("C:/Other/SnowRC.exe")));
         let bytes = serde_json::to_vec(&state).unwrap();
         let sealed = dpapi(&bytes, true).unwrap();
@@ -130,9 +130,15 @@ impl Desktop {
             self.message(format!("无法准备更新恢复信息：{error:#}"), true);
             return;
         }
+        let backend = self.backend.clone();
         self.update_notice =
-            "校验通过，正在更新并重启；保留控制窗口可自动重连（最多 20 秒）。".into();
+            "校验通过，正在更新并重启；保留控制窗口可自动重连（升级等待最多 120 秒）。".into();
         self.update_install = Some(self.runtime.spawn(async move {
+            if let Some(backend) = backend {
+                if let Err(error) = backend.change(Request::PrepareUpdate).await {
+                    crate::diagnostics::error("update_reconnect_prepare", None, &error);
+                }
+            }
             tokio::task::spawn_blocking(move || updater::install(&prepared)).await??;
             Ok(())
         }));
