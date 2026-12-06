@@ -69,10 +69,14 @@ pub(crate) enum Request {
     Enable {
         generation: String,
         profile: SavedDevice,
+        #[serde(default)]
+        camera: Option<String>,
     },
     Resume,
     Pause,
     Disable,
+    /// Local stop entry for unattended camera sharing; never carries a target.
+    StopCamera,
     InputAgent { nonce: String },
 }
 
@@ -80,6 +84,9 @@ pub(crate) enum Request {
 pub(crate) struct Grant {
     pub generation: String,
     pub profile: SavedDevice,
+    /// Preferred camera for unattended sharing; absent means the first device.
+    #[serde(default)]
+    pub camera: Option<String>,
 }
 
 struct Handle(HANDLE);
@@ -313,6 +320,10 @@ fn validate(grant: &Grant) -> Result<()> {
             && grant.profile.credentials.token.len() <= 4096
             && !grant.profile.credentials.device.is_empty(),
         "设备登录配置无效"
+    );
+    ensure!(
+        grant.camera.as_ref().is_none_or(|id| id.len() <= 4096),
+        "摄像头设备标识无效"
     );
     Ok(())
 }
@@ -565,15 +576,18 @@ impl Supervisor {
             Request::Enable {
                 generation,
                 profile,
+                camera,
             } => {
                 let grant = Grant {
                     generation,
                     profile,
+                    camera,
                 };
                 let unchanged = load(&self.folder).is_ok_and(|current| {
                     current.generation == grant.generation
                         && serde_json::to_vec(&current.profile).ok()
                             == serde_json::to_vec(&grant.profile).ok()
+                        && current.camera == grant.camera
                 });
                 if !unchanged {
                     store(&self.folder, &grant)?;
@@ -582,6 +596,11 @@ impl Supervisor {
                 let _ = fs::remove_file(self.folder.join("system-agent.pause"));
                 self.paused = false;
                 change_boot(&self.sid, true)?;
+            }
+            Request::StopCamera => {
+                // The console agent owns the camera; it observes this marker and
+                // ends only that session, leaving desktop sharing untouched.
+                fs::write(self.folder.join("camera.stop"), b"stop")?;
             }
             Request::Resume => {
                 load(&self.folder)?;
@@ -912,6 +931,7 @@ mod tests {
                 },
                 access_code: None,
             },
+            camera: None,
         };
         validate(&grant)?;
         grant.profile.origin = "http://127.0.0.1".into();
@@ -919,6 +939,15 @@ mod tests {
         grant.profile.origin = "https://rc.snoweven.com".into();
         grant.profile.credentials.token = "x".repeat(4097);
         assert!(validate(&grant).is_err());
+        grant.profile.credentials.token = "test-token".into();
+        grant.camera = Some("camera".repeat(700));
+        assert!(validate(&grant).is_err(), "bounded camera id");
+        // The camera stop entry is a fixed command with no target or path.
+        let stop = serde_json::to_vec(&Request::StopCamera)?;
+        assert!(matches!(
+            serde_json::from_slice::<Request>(&stop),
+            Ok(Request::StopCamera)
+        ));
         assert!(serde_json::from_str::<Request>(r#"{"Execute":{"path":"cmd.exe"}}"#).is_err());
         assert!(
             serde_json::from_str::<Request>(

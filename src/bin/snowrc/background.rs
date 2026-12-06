@@ -8,6 +8,8 @@ const CONFIG: &str = "unattended.dpapi";
 const LOCK: &str = "unattended.lock";
 const PAUSE: &str = "unattended.pause";
 const STATE: &str = "unattended-state.json";
+/// Local stop entry: the UI drops this marker, the host closes camera sharing.
+const CAMERA_STOP: &str = "camera.stop";
 const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 
 #[derive(Serialize, Deserialize)]
@@ -15,6 +17,10 @@ pub(super) struct Config {
     generation: String,
     executable: PathBuf,
     profile: SavedDevice,
+    /// Preferred camera symbolic link for unattended sharing; absent means the
+    /// first enumerated device.
+    #[serde(default)]
+    camera: Option<String>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -22,8 +28,39 @@ pub(super) struct State {
     pub generation: String,
     pub connected: bool,
     pub sharing: bool,
+    /// Unattended camera sharing runs in the background host, not in egui.
+    #[serde(default)]
+    pub camera: bool,
+    /// Device id of the viewer currently receiving the camera.
+    #[serde(default)]
+    pub camera_viewer: String,
+    #[serde(default)]
+    pub camera_device: String,
     pub message: String,
     updated: u64,
+}
+
+impl State {
+    fn new(generation: &str, connected: bool, sharing: bool, message: &str) -> Self {
+        Self {
+            generation: generation.into(),
+            connected,
+            sharing,
+            camera: false,
+            camera_viewer: String::new(),
+            camera_device: String::new(),
+            message: message.into(),
+            updated: now(),
+        }
+    }
+    fn with_camera(mut self, in_use: Option<(String, String)>) -> Self {
+        if let Some((viewer, device)) = in_use {
+            self.camera = true;
+            self.camera_viewer = viewer;
+            self.camera_device = device;
+        }
+        self
+    }
 }
 
 fn now() -> u64 {
@@ -40,6 +77,10 @@ fn load(folder: &Path) -> Result<Config> {
     ensure!(
         !config.profile.credentials.token.is_empty(),
         "设备登录已失效"
+    );
+    ensure!(
+        config.camera.as_ref().is_none_or(|id| id.len() <= 4096),
+        "摄像头设备标识无效"
     );
     Ok(config)
 }
@@ -125,19 +166,23 @@ pub(super) fn state() -> State {
     let Some(config) = load(&folder).ok() else {
         return State::default();
     };
-    let system_state = windows_service::system_host::state_path().ok();
-    fs::read(system_state.unwrap_or_else(|| folder.join(STATE)))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<State>(&b).ok())
-        .filter(|s| {
-            s.generation == config.generation
-                && now().saturating_sub(s.updated) < 10
-                && windows_service::running()
-        })
-        .unwrap_or_else(|| State {
-            message: "后台进程未就绪，重新开启无人值守可重试。".into(),
-            ..Default::default()
-        })
+    let read = |path: PathBuf| {
+        fs::read(path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<State>(&b).ok())
+            .filter(|s| s.generation == config.generation && now().saturating_sub(s.updated) < 10)
+    };
+    // The SCM-backed console agent publishes into the protected service folder;
+    // a copied executable started without SCM publishes into the user profile.
+    if windows_service::running()
+        && let Some(state) = windows_service::system_host::state_path().ok().and_then(read)
+    {
+        return state;
+    }
+    read(folder.join(STATE)).unwrap_or_else(|| State {
+        message: "后台进程未就绪，重新开启无人值守可重试。".into(),
+        ..Default::default()
+    })
 }
 
 pub(super) fn enable(backend: &Backend, email: &str) -> Result<()> {
@@ -162,10 +207,14 @@ pub(super) fn enable(backend: &Backend, email: &str) -> Result<()> {
         pause()?;
     }
     let executable = std::env::current_exe()?.canonicalize()?;
+    // Keep the camera the user previously chose; re-enabling must not silently
+    // switch the unattended device.
+    let camera = load(&folder).ok().and_then(|previous| previous.camera);
     let config = Config {
         generation: Uuid::new_v4().to_string(),
         executable: executable.clone(),
         profile,
+        camera,
     };
     fs::write(
         folder.join(CONFIG),
@@ -179,6 +228,7 @@ pub(super) fn enable(backend: &Backend, email: &str) -> Result<()> {
         windows_service::system_host::request(windows_service::system_host::Request::Enable {
             generation: service_config.generation,
             profile: service_config.profile,
+            camera: service_config.camera,
         })
     })();
     if result.is_err() {
@@ -197,7 +247,21 @@ pub(super) fn resume() -> Result<()> {
     windows_service::system_host::request(windows_service::system_host::Request::Enable {
         generation: config.generation,
         profile: config.profile,
+        camera: config.camera,
     })?;
+    Ok(())
+}
+
+/// Local stop entry for unattended camera sharing. The host that owns the
+/// capture decides; this only drops a marker (or the protected SCM request).
+pub(super) fn stop_camera() -> Result<()> {
+    if windows_service::running() {
+        return windows_service::system_host::request(
+            windows_service::system_host::Request::StopCamera,
+        );
+    }
+    let folder = data_folder()?;
+    fs::write(folder.join(CAMERA_STOP), b"stop")?;
     Ok(())
 }
 
@@ -275,6 +339,12 @@ pub(crate) fn permitted(session: &Session, device: &str) -> bool {
         && session.status == Status::Pending
 }
 
+/// Unattended camera requests need no local confirmation: the grant already
+/// exists, and the server only promotes same-account requests to unattended.
+pub(crate) fn permitted_camera(session: &Session, device: &str) -> bool {
+    session.pending_camera_grant_for(device)
+}
+
 fn configured(folder: &Path, generation: &str) -> bool {
     !folder.join(PAUSE).exists()
         && load(folder).is_ok_and(|c| {
@@ -292,17 +362,15 @@ fn configured(folder: &Path, generation: &str) -> bool {
         })
 }
 
-fn publish(folder: &Path, generation: &str, connected: bool, sharing: bool, message: &str) {
-    let state = State {
-        generation: generation.into(),
-        connected,
-        sharing,
-        message: message.into(),
-        updated: now(),
+fn publish_state(folder: &Path, system: bool, state: &State) -> Result<()> {
+    let bytes = serde_json::to_vec(state)?;
+    let path = if system {
+        windows_service::system_host::state_file(folder)
+    } else {
+        folder.join(STATE)
     };
-    if let Ok(bytes) = serde_json::to_vec(&state) {
-        let _ = fs::write(folder.join(STATE), bytes);
-    }
+    fs::write(path, bytes)?;
+    Ok(())
 }
 
 pub(super) fn publish_system(
@@ -312,18 +380,11 @@ pub(super) fn publish_system(
     sharing: bool,
     message: &str,
 ) -> Result<()> {
-    let state = State {
-        generation: generation.into(),
-        connected,
-        sharing,
-        message: message.into(),
-        updated: now(),
-    };
-    fs::write(
-        windows_service::system_host::state_file(folder),
-        serde_json::to_vec(&state)?,
-    )?;
-    Ok(())
+    publish_state(
+        folder,
+        true,
+        &State::new(generation, connected, sharing, message),
+    )
 }
 
 async fn serve(
@@ -364,6 +425,102 @@ async fn serve(
     result
 }
 
+/// Resolve the camera used for an unattended session without activating it.
+fn resolve_camera(preferred: Option<String>) -> Result<(String, String)> {
+    let devices = crate::camera::devices()?;
+    ensure!(
+        !devices.is_empty(),
+        "未检测到摄像头，请检查设备及 Windows 摄像头权限"
+    );
+    let chosen = preferred
+        .and_then(|id| devices.iter().find(|device| device.id == id).cloned())
+        .unwrap_or_else(|| devices[0].clone());
+    Ok((chosen.id, chosen.name))
+}
+
+/// Unattended camera sharing. Runs on the supervised host, so closing the
+/// window keeps the camera session alive.
+async fn serve_camera(
+    backend: Arc<Backend>,
+    session: String,
+    mut stop: watch::Receiver<bool>,
+    mut local_stop: watch::Receiver<bool>,
+    folder: PathBuf,
+    device: Option<String>,
+    label: Arc<std::sync::Mutex<String>>,
+) -> Result<()> {
+    crate::diagnostics::event("INFO", "unattended_camera", Some(&session), "session_start", "");
+    let chosen = match tokio::task::spawn_blocking(move || resolve_camera(device)).await {
+        Ok(Ok(chosen)) => chosen,
+        Ok(Err(error)) => {
+            crate::diagnostics::error("unattended_camera", Some(&session), &error);
+            // Fail the request instead of leaving the viewer waiting out its
+            // approval timeout with no explanation.
+            let _ = backend
+                .change(Request::Decide {
+                    id: session,
+                    accept: false,
+                    h264: false,
+                })
+                .await;
+            return Err(error);
+        }
+        Err(error) => return Err(anyhow!("摄像头设备枚举任务失败：{error}")),
+    };
+    // The device name feeds the local in-use notice; capture itself only starts
+    // inside share_camera, after the server confirms this session.
+    if let Ok(mut current) = label.lock() {
+        *current = chosen.1.clone();
+    }
+    let mut peer = None;
+    let result = tokio::select! {
+        _ = stop.wait_for(|v| *v) => Ok(()),
+        _ = local_stop.wait_for(|v| *v) => Ok(()),
+        result = async {
+            let current = backend.session(&session).await?;
+            let device_id = backend.credentials.as_ref().context("设备未登录")?.device.clone();
+            ensure!(permitted_camera(&current, &device_id), "无人值守摄像头请求已失效");
+            backend.change(Request::Decide { id: session.clone(), accept: true, h264: true }).await?;
+            peer = Some(backend.peer(&session).await?);
+            // Microphone needs its own consent, so an unattended session never
+            // holds a host audio handle: requests expire unanswered.
+            let (microphone, audio) = remote::host_audio_pair();
+            drop(microphone);
+            remote::share_camera(
+                &backend,
+                &session,
+                peer.as_ref().unwrap(),
+                chosen.0.clone(),
+                audio,
+                Arc::new(crate::network::Scheduler::default()),
+            )
+            .await
+        } => result,
+    };
+    if let Err(error) = &result {
+        crate::diagnostics::error("unattended_camera", Some(&session), error);
+    }
+    crate::diagnostics::event("INFO", "unattended_camera", Some(&session), "session_end", "");
+    // 本机停止或关闭无人值守时彻底结束；仅网络中断时保留短期重连窗口。
+    let paused = folder.join(PAUSE).exists() || folder.join("system-agent.pause").exists();
+    let ending = *local_stop.borrow() || (*stop.borrow() && !paused);
+    let _ = backend
+        .change(if ending {
+            Request::End {
+                id: session.clone(),
+            }
+        } else {
+            Request::Suspend {
+                id: session.clone(),
+            }
+        })
+        .await;
+    if let Some(peer) = peer {
+        let _ = peer.close().await;
+    }
+    result
+}
+
 async fn run_loop(folder: &Path, config: Config) -> Result<()> {
     run_host(folder, config, false).await
 }
@@ -378,6 +535,7 @@ pub(super) async fn run_system(
             generation: grant.generation,
             executable: std::env::current_exe()?,
             profile: grant.profile,
+            camera: grant.camera,
         },
         true,
     )
@@ -388,6 +546,7 @@ async fn run_host(folder: &Path, config: Config, system: bool) -> Result<()> {
     let service_worker = windows_service::is_worker();
     let generation = config.generation;
     let device = config.profile.credentials.device.clone();
+    let camera_device = config.camera;
     let backend = Arc::new(client(
         &config.profile.origin,
         Some(config.profile.credentials),
@@ -395,9 +554,14 @@ async fn run_host(folder: &Path, config: Config, system: bool) -> Result<()> {
     )?);
     let (stop, _) = watch::channel(false);
     let mut sharing: Option<Inbox<()>> = None;
+    let mut camera_sharing: Option<Inbox<()>> = None;
+    let mut camera_stop: Option<watch::Sender<bool>> = None;
+    // (viewer device id, camera name published to the in-use notice)
+    let mut camera_peer: Option<(String, Arc<std::sync::Mutex<String>>)> = None;
     let mut poll: Option<Inbox<Vec<Session>>> = None;
     let mut next = Instant::now();
     let mut message = "正在连接协调服务器".to_owned();
+    let mut connected = false;
     let mut last_poll_error = None;
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     while if system {
@@ -406,6 +570,30 @@ async fn run_host(folder: &Path, config: Config, system: bool) -> Result<()> {
         configured(folder, &generation) && (!service_worker || windows_service::running())
     } {
         tick.tick().await;
+        // The local stop entry only drops a marker; ending the session is this
+        // host's job so the UI never needs the session's credentials.
+        if folder.join(CAMERA_STOP).exists() {
+            if camera_sharing.is_some()
+                && let Some(sender) = camera_stop.take()
+            {
+                sender.send_replace(true);
+                message = "本机已停止摄像头共享".into();
+            }
+            let _ = remove(&folder.join(CAMERA_STOP));
+        }
+        if camera_sharing.as_ref().is_some_and(|t| t.is_finished()) {
+            let result = camera_sharing.take().unwrap().await;
+            camera_stop = None;
+            camera_peer = None;
+            message = if matches!(result, Ok(Ok(()))) {
+                "摄像头共享已结束，等待重连"
+            } else {
+                "上次摄像头连接已结束，等待重连"
+            }
+            .into();
+            let state = State::new(&generation, connected, sharing.is_some(), &message);
+            let _ = publish_state(folder, system, &state);
+        }
         if sharing.as_ref().is_some_and(|t| t.is_finished()) {
             let result = sharing.take().unwrap().await;
             message = if matches!(result, Ok(Ok(()))) {
@@ -416,7 +604,6 @@ async fn run_host(folder: &Path, config: Config, system: bool) -> Result<()> {
             .into();
         }
         if poll.as_ref().is_some_and(|t| t.is_finished()) {
-            let connected;
             match poll
                 .take()
                 .unwrap()
@@ -431,15 +618,35 @@ async fn run_host(folder: &Path, config: Config, system: bool) -> Result<()> {
                     connected = true;
                     if sharing.is_none() {
                         message = "等待已授权设备连接".into();
-                        if let Some(session) = pending.into_iter().find(|s| permitted(s, &device)) {
+                        if let Some(session) = pending.iter().find(|s| permitted(s, &device)) {
                             sharing = Some(tokio::spawn(serve(
                                 backend.clone(),
-                                session.id,
+                                session.id.clone(),
                                 stop.subscribe(),
                                 folder.to_owned(),
                             )));
                             message = "无人值守桌面连接中".into();
                         }
+                    }
+                    // 无人值守摄像头不需要本机确认：服务器只会把同账号且
+                    // 已登记摄像头就绪心跳的请求提升为无人值守会话。
+                    if camera_sharing.is_none()
+                        && let Some(session) = pending.iter().find(|s| permitted_camera(s, &device))
+                    {
+                        let (sender, receiver) = watch::channel(false);
+                        let label = Arc::new(std::sync::Mutex::new(String::new()));
+                        camera_stop = Some(sender);
+                        camera_peer = Some((session.caller.clone(), label.clone()));
+                        camera_sharing = Some(tokio::spawn(serve_camera(
+                            backend.clone(),
+                            session.id.clone(),
+                            stop.subscribe(),
+                            receiver,
+                            folder.to_owned(),
+                            camera_device.clone(),
+                            label,
+                        )));
+                        message = "无人值守摄像头连接中".into();
                     }
                 }
                 Err(error) => {
@@ -453,15 +660,26 @@ async fn run_host(folder: &Path, config: Config, system: bool) -> Result<()> {
                 }
             }
             next = Instant::now() + Duration::from_secs(if connected { 2 } else { 5 });
-            if system {
-                publish_system(folder, &generation, connected, sharing.is_some(), &message)?;
-            } else {
-                publish(folder, &generation, connected, sharing.is_some(), &message);
-            }
+            let in_use = camera_peer.as_ref().map(|(viewer, label)| {
+                (
+                    viewer.clone(),
+                    label.lock().map(|name| name.clone()).unwrap_or_default(),
+                )
+            });
+            let state =
+                State::new(&generation, connected, sharing.is_some(), &message).with_camera(in_use);
+            publish_state(folder, system, &state)?;
         }
         if poll.is_none() && Instant::now() >= next {
             let backend = backend.clone();
             poll = Some(tokio::spawn(async move {
+                // 摄像头能力心跳先发：服务器据此把待处理摄像头请求提升为
+                // 无人值守，随后再取最新待处理列表。
+                let _: Result<Vec<Session>> = backend
+                    .call(Request::Pending {
+                        ready: Some(snow_rc::protocol::Receiver::Camera),
+                    })
+                    .await;
                 backend
                     .call(Request::Pending {
                         ready: Some(snow_rc::protocol::Receiver::Desktop),
@@ -471,10 +689,18 @@ async fn run_host(folder: &Path, config: Config, system: bool) -> Result<()> {
         }
     }
     stop.send_replace(true);
+    if let Some(sender) = camera_stop.take() {
+        sender.send_replace(true);
+    }
     if let Some(task) = poll {
         task.abort();
     }
     if let Some(mut task) = sharing
+        && timeout(Duration::from_secs(6), &mut task).await.is_err()
+    {
+        task.abort();
+    }
+    if let Some(mut task) = camera_sharing
         && timeout(Duration::from_secs(6), &mut task).await.is_err()
     {
         task.abort();
@@ -484,6 +710,7 @@ async fn run_host(folder: &Path, config: Config, system: bool) -> Result<()> {
     } else {
         folder.join(STATE)
     })?;
+    remove(&folder.join(CAMERA_STOP))?;
     Ok(())
 }
 
@@ -611,7 +838,6 @@ mod tests {
                     status,
                     Json(serde_json::json!([
                         session("attended", false, false, "pending"),
-                        session("camera", true, true, "pending"),
                         session("approved-desktop", true, false, "pending")
                     ])),
                 ),
@@ -673,6 +899,7 @@ mod tests {
                 },
                 access_code: None,
             },
+            camera: None,
         };
         fs::write(
             folder.join(CONFIG),
@@ -697,7 +924,7 @@ mod tests {
         assert_eq!(
             *calls.decisions.lock().unwrap(),
             vec!["approved-desktop"],
-            "attended and camera requests must never be auto-approved"
+            "attended requests must never be auto-approved"
         );
         fs::remove_file(folder.join(CONFIG))?;
         timeout(Duration::from_secs(8), host).await???;
@@ -740,6 +967,69 @@ mod tests {
         assert!(!permitted(&session, "host"));
     }
     #[test]
+    fn unattended_camera_is_auto_approved_without_local_confirmation() {
+        let mut session = Session {
+            resume_control: None,
+            h264: false,
+            invitation: false,
+            id: "cam".into(),
+            caller: "trusted".into(),
+            target: "host".into(),
+            unattended: true,
+            camera: true,
+            status: Status::Pending,
+            offer: None,
+            answer: None,
+        };
+        // 无人值守摄像头不需要本机点击确认，也不再要求界面窗口可见。
+        assert!(permitted_camera(&session, "host"));
+        assert!(!permitted(&session, "host"));
+        assert!(
+            !permitted_camera(&session, "trusted"),
+            "发起端不能给自己授权"
+        );
+        session.invitation = true;
+        assert!(!permitted_camera(&session, "host"), "邀请请求仍需本机确认");
+        session.invitation = false;
+        session.unattended = false;
+        assert!(
+            !permitted_camera(&session, "host"),
+            "有人值守摄像头仍需本机确认"
+        );
+        session.unattended = true;
+        session.status = Status::Approved;
+        assert!(!permitted_camera(&session, "host"));
+    }
+    #[test]
+    fn local_stop_marker_ends_only_the_camera_session() -> Result<()> {
+        let folder = std::env::temp_dir().join(format!("snowrc-camera-{}", Uuid::new_v4()));
+        fs::create_dir(&folder)?;
+        assert!(!folder.join(CAMERA_STOP).exists());
+        fs::write(folder.join(CAMERA_STOP), b"stop")?;
+        assert!(folder.join(CAMERA_STOP).exists(), "界面只写停止标记");
+        remove(&folder.join(CAMERA_STOP))?;
+        assert!(!folder.join(CAMERA_STOP).exists(), "宿主停止后清除标记");
+        assert!(!folder.join(PAUSE).exists(), "桌面共享不受影响");
+        fs::remove_dir_all(folder)?;
+        Ok(())
+    }
+    #[test]
+    fn state_records_the_camera_in_use_notice() {
+        let state = State::new("gen", true, false, "摄像头连接中")
+            .with_camera(Some(("viewer-id".into(), "Integrated Camera".into())));
+        assert!(state.camera);
+        assert_eq!(state.camera_viewer, "viewer-id");
+        assert_eq!(state.camera_device, "Integrated Camera");
+        let idle = State::new("gen", true, false, "等待");
+        assert!(!idle.camera, "没有摄像头会话时不显示使用提示");
+        // 旧版状态文件没有摄像头字段，必须按未共享处理。
+        let legacy: State = serde_json::from_str(
+            r#"{"generation":"gen","connected":true,"sharing":false,"message":"x","updated":0}"#,
+        )
+        .unwrap();
+        assert!(!legacy.camera && legacy.camera_viewer.is_empty());
+    }
+    #[test]
     fn permission_is_dpapi_protected_and_missing_corrupt_or_changed_config_fails_closed()
     -> Result<()> {
         let folder = std::env::temp_dir().join(format!("snowrc-background-{}", Uuid::new_v4()));
@@ -756,6 +1046,7 @@ mod tests {
                 },
                 access_code: None,
             },
+            camera: None,
         };
         assert!(!configured(&folder, "first"));
         let bytes = dpapi(&serde_json::to_vec(&config)?, true)?;

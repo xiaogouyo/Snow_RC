@@ -632,6 +632,7 @@ struct Desktop {
     camera_selected: usize,
     camera_scanned: bool,
     camera_enumeration: Option<Inbox<Vec<crate::camera::DeviceInfo>>>,
+    camera_stop_action: Option<Inbox<String>>,
     account: account_auth::Jobs,
     service: service_status::Monitor,
     reduce_motion: bool,
@@ -810,6 +811,7 @@ impl Desktop {
             camera_selected: 0,
             camera_scanned: false,
             camera_enumeration: None,
+            camera_stop_action: None,
             account: account_auth::Jobs::default(),
             service: service_status::Monitor::default(),
             reduce_motion: data_folder()
@@ -1650,23 +1652,12 @@ impl Desktop {
         self.reference_devices(ui, Some(backend));
     }
 
-    fn camera_receiver_ready(&self) -> bool {
-        self.unattended
-            && !self.guest
-            && self.backend.is_some()
-            && self
-                .tray
-                .as_ref()
-                .is_some_and(|tray| tray.camera_window().visible())
-            && remote::interactive_camera_desktop()
-    }
-
     fn incoming(&mut self, ui: &mut egui::Ui, backend: &Arc<Backend>) {
-        let camera_ready = self.camera_receiver_ready();
-        if (!self.receive && !camera_ready) || self.trust.is_some() {
+        if !self.receive || self.trust.is_some() {
             return;
         }
-        // The Windows service handles desktop requests. Only the interactive UI owns cameras.
+        // 无人值守的桌面与摄像头请求由后台宿主自动处理；界面只保留需要
+        // 本机确认的邀请请求，因此点击控制不会再弹出应用。
         if self.snapshot.pending.iter().any(|session| session.camera)
             && !self.camera_scanned
             && self.camera_enumeration.is_none()
@@ -1679,28 +1670,13 @@ impl Desktop {
         let mut choice = None;
         let busy = [
             self.kind_busy(false) || self.background_state.sharing,
-            self.kind_busy(true),
+            self.kind_busy(true) || self.background_state.camera,
         ];
         for session in self
             .snapshot
             .pending
             .iter()
-            .filter(|session| {
-                if session.resume_control.is_some() {
-                    if session.unattended && !session.camera {
-                        false
-                    } else {
-                        !session.camera || camera_ready
-                    }
-                } else if session.unattended {
-                    camera_ready
-                        && backend.credentials.as_ref().is_some_and(|credentials| {
-                            session.pending_camera_grant_for(&credentials.device)
-                        })
-                } else {
-                    self.receive
-                }
-            })
+            .filter(|session| !session.unattended)
             .filter(|session| !session.camera || !busy[1])
         {
             let name = self
@@ -1727,18 +1703,6 @@ impl Desktop {
                     }),
                 ));
                 break;
-            }
-            if session.unattended {
-                if self.camera_devices.get(self.camera_selected).is_some() {
-                    self.authorized_camera_peer = Some(compact(name, 40));
-                    choice = Some((session.id.clone(), Some(Access::Camera)));
-                    break;
-                }
-                if self.camera_scanned {
-                    choice = Some((session.id.clone(), None));
-                    break;
-                }
-                continue;
             }
             card().show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -1777,6 +1741,7 @@ impl Desktop {
                             )
                             .clicked()
                         {
+                            self.authorized_camera_peer = Some(compact(name, 40));
                             choice = Some((session.id.clone(), Some(Access::Camera)));
                         }
                         if ui
@@ -1836,6 +1801,27 @@ impl Desktop {
         }
     }
 
+    /// 后台宿主共享摄像头时，提示条显示控制端名称。
+    fn background_camera_peer(&self) -> String {
+        let id = self.background_state.camera_viewer.as_str();
+        self.snapshot
+            .devices
+            .iter()
+            .find(|device| device.id == id)
+            .map_or_else(|| compact(id, 8), |device| compact(&device.name, 40))
+    }
+
+    /// 本机停止入口：界面只写停止请求，采集与连接由后台宿主结束。
+    fn stop_background_camera(&mut self) {
+        if self.camera_stop_action.is_some() {
+            return;
+        }
+        self.camera_stop_action = Some(self.runtime.spawn(async {
+            tokio::task::spawn_blocking(background::stop_camera).await??;
+            Ok("已停止后台摄像头共享。".into())
+        }));
+    }
+
     fn confirm_trust(&mut self, ctx: &egui::Context) {
         if let (Some((device, name)), Some(backend)) = (self.trust.clone(), self.backend.clone()) {
             let modal = egui::Modal::new(egui::Id::new("confirm_device_trust"))
@@ -1850,7 +1836,7 @@ impl Desktop {
                         compact(&name, 27)
                     ));
                     ui.label(
-                        "摄像头仅在本机 SnowRC 窗口打开时共享，可随时停止。麦克风仍需单独同意。",
+                        "摄像头在无人值守时由 Windows 后台服务共享，无需对方确认；主界面会显示使用提示和本机停止入口，麦克风仍需单独同意。",
                     );
                     ui.horizontal(|ui| {
                         if ui
@@ -2021,6 +2007,13 @@ impl eframe::App for Desktop {
                         .is_some_and(|c| background::enabled_for(&self.server, &c.device));
                     self.message(format!("无法设置无人值守：{error}"), true);
                 }
+            }
+        }
+        if let Some(result) = Self::collect(&self.runtime, &mut self.camera_stop_action) {
+            self.next_background_state = Instant::now();
+            match result {
+                Ok(message) => self.message(message, false),
+                Err(error) => self.message(format!("无法停止摄像头共享：{error:#}"), true),
             }
         }
         if Instant::now() >= self.next_background_state {
@@ -2367,7 +2360,11 @@ impl eframe::App for Desktop {
                         && let Some(tray) = &self.tray
                         && tray.hidden()
                         && snapshot.pending.iter().any(|s| {
-                            !s.unattended && !self.snapshot.pending.iter().any(|old| old.id == s.id)
+                            // 无人值守摄像头不再拉起主界面：只有邀请请求需要
+                            // 人在场确认。
+                            !s.unattended
+                                && (!s.camera || s.invitation)
+                                && !self.snapshot.pending.iter().any(|old| old.id == s.id)
                         })
                     {
                         tray.show();
@@ -2393,29 +2390,18 @@ impl eframe::App for Desktop {
             && Instant::now() >= self.next_refresh
             && let Some(backend) = self.backend.clone()
         {
-            let camera_ready = self.camera_receiver_ready();
-            let receive = self.receive || camera_ready;
+            // 无人值守的摄像头就绪心跳与自动确认在后台宿主里，界面只收邀请。
+            let receive = self.receive;
             self.next_refresh = Instant::now() + Duration::from_secs(2);
             self.refresh = Some(self.runtime.spawn(async move {
                 let devices = backend.call(Request::Devices).await?;
                 let pending = if receive {
-                    backend
-                        .call(Request::Pending {
-                            ready: camera_ready.then_some(snow_rc::protocol::Receiver::Camera),
-                        })
-                        .await?
+                    backend.call(Request::Pending { ready: None }).await?
                 } else {
                     Vec::new()
                 };
                 Ok(Snapshot { devices, pending })
             }));
-        }
-
-        if self.authorized_camera_peer.is_some()
-            && !self.camera_receiver_ready()
-            && let Some(stop) = &self.camera_stop
-        {
-            stop.send_replace(true);
         }
         self.navigation(ctx);
         self.topbar(ctx);

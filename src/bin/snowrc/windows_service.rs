@@ -20,7 +20,7 @@ struct Owner {
     #[serde(default)]
     app_version: String,
 }
-const BOOTSTRAP_VERSION: u32 = 8;
+const BOOTSTRAP_VERSION: u32 = 9;
 #[path = "system_host.rs"]
 pub(crate) mod system_host;
 const ENABLE_BOOT: u32 = 128;

@@ -105,17 +105,37 @@ impl Desktop {
                 });
             ctx.request_repaint_after(Duration::from_millis(100));
         }
-        if let Some(peer) = &self.authorized_camera_peer {
+        // 摄像头使用提示与本机停止入口：界面内共享与后台服务共享都从这里结束。
+        let local = self.authorized_camera_peer.clone();
+        if local.is_some() || self.background_state.camera {
+            let (text, device) = match &local {
+                Some(peer) => (format!("正在向 {peer} 共享本机摄像头"), String::new()),
+                None => (
+                    format!(
+                        "后台服务正在向 {} 共享本机摄像头",
+                        self.background_camera_peer()
+                    ),
+                    self.background_state.camera_device.clone(),
+                ),
+            };
             egui::TopBottomPanel::top("active_camera_share").show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.colored_label(ACCENT, format!("正在向 {peer} 共享本机摄像头"));
-                    if ui.button("停止共享摄像头").clicked()
-                        && let Some(stop) = &self.camera_stop
-                    {
-                        stop.send_replace(true);
+                    ui.colored_label(ACCENT, text);
+                    if !device.is_empty() {
+                        ui.small(compact(&device, 40));
+                    }
+                    if ui.button("停止共享摄像头").clicked() {
+                        if local.is_some() {
+                            if let Some(stop) = &self.camera_stop {
+                                stop.send_replace(true);
+                            }
+                        } else {
+                            self.stop_background_camera();
+                        }
                     }
                 });
             });
+            ctx.request_repaint_after(Duration::from_millis(500));
         }
         if self.status.is_empty() && self.stop.is_none() && self.camera_stop.is_none() {
             return;
@@ -1339,7 +1359,7 @@ impl Desktop {
                 ),
                 (
                     879.0,
-                    "同账号设备自动获得无人值守访问权限。共享摄像头时本机窗口须可见，麦克风需单独确认。",
+                    "同账号设备可免确认连接本机桌面和摄像头，由后台服务执行，关闭主界面不影响；主界面打开时显示摄像头使用提示与本机停止入口。麦克风需单独确认。",
                 ),
             ] {
                 text(ui, o + egui::vec2(0.0, y), label, 12.0, MUTED, false);
