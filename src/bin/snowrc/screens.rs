@@ -1634,6 +1634,11 @@ impl Desktop {
                 false,
             );
         }
+        if self.update_notice.starts_with("请去官网下载完整版")
+            && link(ui, "manual_update_website", at(o, w - 130.0, y + 119.0, 130.0, 20.0), "前往官网下载完整版 ↗", 12.0).clicked()
+        {
+            ui.ctx().open_url(egui::OpenUrl::new_tab("https://rc.snoweven.com/"));
+        }
         if let Some(version) = &self.update_version.clone()
             && self.update_download.is_none()
             && self.prepared_update.is_none()

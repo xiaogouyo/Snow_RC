@@ -70,8 +70,10 @@ async fn check_release() -> Result<Option<updater::Available>> {
         .user_agent(concat!("SnowRC/", env!("CARGO_PKG_VERSION")))
         .build()?;
     let current = release_version(env!("CARGO_PKG_VERSION")).context("invalid current version")?;
-    if let Ok(result) = update_feed::check(&http, current).await {
-        return Ok(result);
+    match update_feed::check(&http, current).await {
+        Ok(result) => return Ok(result),
+        Err(error) if error.is::<update_feed::ManualUpgradeRequired>() => return Err(error),
+        Err(_) => {},
     }
     let releases: Vec<GithubRelease> = http
         .get("https://api.github.com/repos/xiaogouyo/Snow_RC/releases?per_page=30")
@@ -2053,6 +2055,12 @@ impl eframe::App for Desktop {
                     format!("发现新版本 {version}。")
                 }
                 Ok(None) => "没有更新的正式版本。".into(),
+                Err(error) if error.is::<update_feed::ManualUpgradeRequired>() => {
+                    self.available_update = None;
+                    self.update_version = None;
+                    self.prepared_update = None;
+                    "请去官网下载完整版（安装版或完整 ZIP）。".into()
+                },
                 Err(_) => "暂时无法获取更新信息，请稍后重试。".into(),
             };
         }

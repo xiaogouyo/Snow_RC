@@ -5,6 +5,13 @@ param(
 # Run only after the matching GitHub release and executable are public.
 $ErrorActionPreference='Stop'
 $repoRoot=Split-Path -Parent $PSScriptRoot
+$existingFeed=Join-Path $repoRoot 'updates/latest.json'
+if(Test-Path -LiteralPath $existingFeed){
+    $policy=Get-Content -LiteralPath $existingFeed -Raw | ConvertFrom-Json
+    if($policy.manual_upgrade -and $policy.manual_upgrade.version -eq $Version){
+        throw "$Version requires a full installer; in-app update publication is disabled."
+    }
+}
 $name="SnowRC-$Version-windows-x64.exe"
 $binary=Join-Path $repoRoot "target/releases/$Version/$name"
 $item=Get-Item -LiteralPath $binary
