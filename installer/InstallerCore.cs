@@ -25,6 +25,32 @@ internal static class InstallerCore {
     internal const string Identity="SnowRC-install-6188aee8-5a33-48b6-bba0-eb3921849165";
     internal static readonly string[] Owned={"SnowRC.exe","snowrc-cli.exe","Uninstall.exe",Marker};
 
+    // Machine identity: one per PC, shared by every reinstall and Windows user.
+    // Created by the elevated client step, never by the uninstaller's keep path.
+    internal static string IdentityFolder {
+        get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),"SnowRC","Identity"); }
+    }
+    internal static string IdentityFile {
+        get { return Path.Combine(IdentityFolder,"identity.json"); }
+    }
+    internal static bool IdentityPresent() {
+        try { return File.Exists(IdentityFile); }
+        catch(IOException) { return false; }
+        catch(UnauthorizedAccessException) { return true; }
+    }
+    // Only the file (and now-empty owned directories) are removed. ProgramData
+    // itself and anything else SnowRC stored stay untouched.
+    internal static void PurgeIdentity() {
+        string file=IdentityFile;
+        if(File.Exists(file)) {
+            if((File.GetAttributes(file)&FileAttributes.ReparsePoint)!=0)throw new IOException("设备身份文件是链接，未删除。");
+            File.Delete(file);
+        }
+        foreach(string folder in new[]{IdentityFolder,Path.GetDirectoryName(IdentityFolder)}) {
+            if(Directory.Exists(folder)&&!Directory.EnumerateFileSystemEntries(folder).Any())Directory.Delete(folder);
+        }
+    }
+
     internal static string DefaultPath {
         get { return @"C:\SnowRC"; }
     }

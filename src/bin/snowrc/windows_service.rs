@@ -854,6 +854,12 @@ pub(crate) fn entry() -> Result<bool> {
             "服务设置参数无效"
         );
         configure(&args[3], args[2] == "install")?;
+        if args[2] == "install" {
+            // This helper already runs elevated, so it is the only path allowed
+            // to create the machine identity under ProgramData. Idempotent: an
+            // existing identity is preserved across reinstall and upgrade.
+            super::device_identity::ensure()?;
+        }
         return Ok(true);
     }
     if args.get(1).map(String::as_str) != Some("--snowrc-windows-service") {

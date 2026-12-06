@@ -2440,11 +2440,38 @@ impl Desktop {
         });
         if let Some((camera, view_only)) = connect {
             self.outgoing_camera = camera;
-            self.connection_mode(backend.clone(), None, id, None, view_only);
+            self.connection_mode(backend.clone(), None, id.clone(), None, view_only);
         }
         if !online {
             ui.colored_label(MUTED, "设备离线，上线后可连接。");
         }
+        ui.add_space(12.0);
+        ui.separator();
+        ui.add_space(6.0);
+        ui.colored_label(INK, "设备授权");
+        // Account-side removal is the only way to drop a device whose local
+        // identity file is already gone; it never touches the SnowRC account.
+        if ui
+            .link("注销此设备（解除绑定并结束授权）")
+            .on_hover_text("删除该设备的登录凭据与访问授权；设备需重新登录。账号与历史记录保留。")
+            .clicked()
+        {
+            let backend = backend.clone();
+            let target = id.clone();
+            self.start(
+                async move {
+                    backend
+                        .change(Request::RevokeDevice {
+                            device: target.clone(),
+                        })
+                        .await?;
+                    Ok(format!("已注销设备 {}", &target[..8.min(target.len())]))
+                },
+                "正在注销设备…",
+            );
+            self.next_refresh = Instant::now();
+        }
+        ui.colored_label(MUTED, "注销后该设备需重新登录；SnowRC 账号不受影响。");
     }
 
     fn access_settings(&mut self, ui: &mut egui::Ui) {

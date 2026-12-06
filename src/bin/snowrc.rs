@@ -561,6 +561,10 @@ fn run() -> Result<()> {
         return Ok(());
     }
     #[cfg(all(windows, feature = "desktop"))]
+    if desktop::device_identity::entry()? {
+        return Ok(());
+    }
+    #[cfg(all(windows, feature = "desktop"))]
     if std::env::args_os().len() == 1 {
         if !desktop::windows_service::installed() && desktop::windows_service::elevate_desktop()? {
             return Ok(());

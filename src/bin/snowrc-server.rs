@@ -400,6 +400,38 @@ impl Store {
                 self.db.execute("INSERT INTO device_installations VALUES (?,?,?) ON CONFLICT(email,installation) DO NOTHING", params![email,token_hash(&installation),device])?;
                 Ok(Json(json!({})))
             }
+            Request::RevokeDevice { device: target } => {
+                if guest { return Err(DENIED); }
+                if target.len() != 36 || Uuid::parse_str(&target).is_err() { return Err(BAD); }
+                // Idempotent: a repeat call after the row is gone is still success,
+                // so an offline uninstall can retry once the device is back online.
+                if self.db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM devices WHERE id=? AND email=?)",
+                    params![target, email],
+                    |row| row.get::<_, bool>(0),
+                )? {
+                    let tx = self.db.unchecked_transaction()?;
+                    // These tables do not cascade from sessions/devices.
+                    tx.execute(
+                        "DELETE FROM guest_relay_leases WHERE session IN (SELECT id FROM sessions WHERE caller=?1 OR target=?1)",
+                        [&target],
+                    )?;
+                    tx.execute("DELETE FROM receiver_presence WHERE device=?", [&target])?;
+                    tx.execute(
+                        "DELETE FROM camera_trust WHERE target=?1 OR caller=?1",
+                        [&target],
+                    )?;
+                    tx.execute("DELETE FROM trust WHERE target=?1 OR caller=?1", [&target])?;
+                    tx.execute("DELETE FROM sessions WHERE caller=?1 OR target=?1", [&target])?;
+                    tx.execute("DELETE FROM device_installations WHERE device=?", [&target])?;
+                    tx.execute(
+                        "DELETE FROM devices WHERE id=? AND email=?",
+                        params![target, email],
+                    )?;
+                    tx.commit()?;
+                }
+                Ok(Json(json!({})))
+            }
             Request::Trust {
                 device: caller,
                 enabled,

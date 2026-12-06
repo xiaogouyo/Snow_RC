@@ -17,6 +17,8 @@ mod close_behavior;
 use close_behavior::{CloseBehavior, ClosePrompt};
 #[path = "ui.rs"]
 pub(super) mod design;
+#[path = "device_identity.rs"]
+pub(super) mod device_identity;
 #[path = "screens.rs"]
 mod screens;
 #[path = "service_status.rs"]
@@ -450,8 +452,11 @@ fn device_registration(origin: &str) -> Result<(String, Option<Credentials>)> {
 
 fn device_registration_at(folder: &std::path::Path, origin: &str) -> Result<(String, Option<Credentials>)> {
     fs::create_dir_all(folder)?;
+    // Machine identity first: it survives reinstall, is shared by every user
+    // account on this PC, and only its HMAC ever reaches the server.
+    let machine = device_identity::installation(origin);
     let path = folder.join("installation-id.dpapi");
-    if !path.exists() {
+    if machine.is_none() && !path.exists() {
         use std::io::Write;
         let bytes = dpapi(uuid::Uuid::new_v4().simple().to_string().as_bytes(), true)?;
         match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
@@ -460,8 +465,14 @@ fn device_registration_at(folder: &std::path::Path, origin: &str) -> Result<(Str
             Err(e) => return Err(e.into()),
         }
     }
-    let installation = String::from_utf8(dpapi(&fs::read(path)?, false)?)?;
-    ensure!(installation.len()==32 && installation.bytes().all(|b| b.is_ascii_hexdigit()), "安装标识损坏，请联系支持");
+    let installation = match machine {
+        Some(value) => value,
+        None => {
+            let stored = String::from_utf8(dpapi(&fs::read(&path)?, false)?)?;
+            ensure!(stored.len()==32 && stored.bytes().all(|b| b.is_ascii_hexdigit()), "安装标识损坏，请联系支持");
+            stored
+        }
+    };
     let previous = fs::read(folder.join("desktop-device.dpapi")).ok()
         .and_then(|b| dpapi(&b, false).ok())
         .and_then(|b| serde_json::from_slice::<SavedDevice>(&b).ok())

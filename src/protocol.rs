@@ -35,6 +35,9 @@ pub enum Request {
     },
     Devices,
     BindInstallation { installation: String },
+    /// Same-account device removal. Used by uninstall-revoke and by the device
+    /// list on another machine when the old install is already gone.
+    RevokeDevice { device: String },
     Trust {
         device: String,
         enabled: bool,
