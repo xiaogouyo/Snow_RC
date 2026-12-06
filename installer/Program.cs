@@ -46,7 +46,7 @@ internal sealed class SetupWindow {
     private readonly StackPanel progressPanel;
     private readonly ProgressBar progress;
     private readonly CheckBox launch,desktop;
-    private bool busy,complete;
+    private bool busy,complete,upgrading;
     private string installed;
     private readonly bool preview;
     private static BitmapImage LoadImage(string resource) {
@@ -101,7 +101,7 @@ internal sealed class SetupWindow {
     }
     private void SetComplete() {
         busy=false;complete=true;ready.Visibility=Visibility.Collapsed;progressPanel.Visibility=Visibility.Visible;
-        title.Text="安装完成";detail.Text="已完成文件校验、快捷方式登记与后台服务初始化。";progress.IsIndeterminate=false;progress.Value=100;
+        title.Text=upgrading?"升级完成":"安装完成";detail.Text=upgrading?"旧版程序已替换，账号与配置已保留。":"已完成文件校验、快捷方式登记与后台服务初始化。";progress.IsIndeterminate=false;progress.Value=100;
         action.IsEnabled=true;actionText.Text="完成安装";launch.IsEnabled=true;
         ((StackPanel)Window.FindName("PrivacyLinks")).Visibility=Visibility.Visible;
         status.Text="无人值守设备请在 SnowRC 设置中授权。";
@@ -115,9 +115,15 @@ internal sealed class SetupWindow {
         if(busy)return;
         try {
             installed=InstallerCore.NormalizePath(path.Text);
+            Scope scope=new Scope();
+            string previous=InstallerCore.PreviousInstall(scope);
+            upgrading=previous!=null||InstallerCore.IsOwned(installed);
+            if(upgrading&&MessageBox.Show(Window,
+                "检测到已安装的 SnowRC，准备升级至 v"+BuildInfo.Version+"。\n\n安装器将自动关闭主程序和远控连接，替换旧版程序文件，保留账号、配置、设备授权、日志和录像。\n\n请先保存未完成的操作；旧程序无法正常退出时将自动结束进程。是否继续？",
+                "升级 SnowRC",MessageBoxButton.YesNo,MessageBoxImage.Information,MessageBoxResult.No)!=MessageBoxResult.Yes)return;
             bool makeDesktop=desktop.IsChecked==true;SetBusy();
             await Task.Run(delegate {
-                InstallerCore.Install(installed,makeDesktop,new Scope(),delegate(string stage,long written,long total) {
+                InstallerCore.Install(installed,makeDesktop,scope,delegate(string stage,long written,long total) {
                     Window.Dispatcher.Invoke(new Action(delegate {
                         detail.Text=stage;progress.IsIndeterminate=total==0;
                         if(total>0){progress.Value=written*100.0/total;detail.Text=stage+String.Format(" {0:0.0} / {1:0.0} MB",written/1048576.0,total/1048576.0);}
@@ -132,6 +138,13 @@ internal sealed class SetupWindow {
                     if(service==null)throw new IOException("无法启动后台服务初始化，程序文件已安装，请重试完成服务注册。");
                     service.WaitForExit();
                     if(service.ExitCode!=0)throw new IOException("程序文件已安装，但后台服务初始化失败，请重试安装或在设置中修复服务。");
+                }
+                if(previous!=null&&!String.Equals(previous,installed,StringComparison.OrdinalIgnoreCase)) {
+                    using(Process migrate=Process.Start(new ProcessStartInfo(Path.Combine(installed,"SnowRC.exe"),
+                        "--snowrc-migrate-install \""+previous+"\""){UseShellExecute=false,CreateNoWindow=true,WorkingDirectory=installed})) {
+                        if(migrate==null||!migrate.WaitForExit(15000)||migrate.ExitCode!=0)throw new IOException("新版已安装，但配置路径迁移未完成，旧版程序已保留，请重试。");
+                    }
+                    InstallerCore.CleanupPrevious(previous,installed);
                 }
             });
             SetComplete();

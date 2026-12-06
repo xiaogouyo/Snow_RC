@@ -3605,7 +3605,7 @@ dependencies = [
 
 [[package]]
 name = "snow-rc"
-version = "0.0.50"
+version = "0.0.51"
 dependencies = [
  "aes-gcm",
  "anyhow",

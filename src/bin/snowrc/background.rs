@@ -351,9 +351,6 @@ async fn serve(
         crate::diagnostics::error("unattended", Some(&session), error);
     }
     crate::diagnostics::event("INFO", "unattended", Some(&session), "session_end", "");
-    if let Some(peer) = peer {
-        let _ = peer.close().await;
-    }
     let paused = folder.join(PAUSE).exists() || folder.join("system-agent.pause").exists();
     let request = if *stop.borrow() && !paused {
         Request::End { id: session }
@@ -361,6 +358,9 @@ async fn serve(
         Request::Suspend { id: session }
     };
     let _ = backend.change(request).await;
+    if let Some(peer) = peer {
+        let _ = peer.close().await;
+    }
     result
 }
 
@@ -491,6 +491,24 @@ pub(crate) fn entry(runtime: &tokio::runtime::Runtime) -> Result<bool> {
     let Some(argument) = std::env::args().nth(1) else {
         return Ok(false);
     };
+    if argument == "--snowrc-migrate-install" {
+        let args: Vec<_> = std::env::args_os().collect();
+        ensure!(args.len() == 3, "安装迁移参数无效");
+        let folder = data_folder()?;
+        let path = folder.join(CONFIG);
+        if !path.exists() { return Ok(true); }
+        let mut config = load(&folder)?;
+        let previous = PathBuf::from(&args[2]).join("SnowRC.exe").canonicalize()?;
+        ensure!(config.executable.canonicalize()? == previous, "无人值守配置不属于旧安装目录，未修改配置");
+        config.executable = std::env::current_exe()?.canonicalize()?;
+        // Only retarget the installed program. Account, generation and grants
+        // stay unchanged; the user-bound record remains DPAPI protected.
+        let bytes = dpapi(&serde_json::to_vec(&config)?, true)?;
+        let temporary = folder.join(format!("install-migration-{}.tmp", Uuid::new_v4()));
+        fs::write(&temporary, bytes)?;
+        fs::rename(&temporary, &path)?;
+        return Ok(true);
+    }
     if !matches!(
         argument.as_str(),
         "--snowrc-unattended-agent"
@@ -618,7 +636,12 @@ mod tests {
                         .push(request["id"].as_str().unwrap().into());
                     (status, Json(serde_json::json!({})))
                 }
-                "ice" => (status, Json(serde_json::json!([]))),
+                "ice" => {
+                    // Keep setup in flight until permission is revoked. This
+                    // lifecycle test must not depend on local capture hardware.
+                    sleep(Duration::from_secs(30)).await;
+                    (status, Json(serde_json::json!([])))
+                }
                 "end" => {
                     calls.ended.fetch_add(1, Ordering::SeqCst);
                     (status, Json(serde_json::json!({})))

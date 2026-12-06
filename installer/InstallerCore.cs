@@ -9,9 +9,12 @@ using System.Runtime.InteropServices;
 using Microsoft.Win32;
 using System.Security.AccessControl;
 using System.Security.Principal;
+using System.Diagnostics;
+using System.Text;
 
 namespace SnowRC.Setup {
 internal sealed class Scope {
+    internal int CloseTimeoutMilliseconds = 8000;
     internal string RegistryPath = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\SnowRC";
     internal string Desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
     internal string Programs = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "SnowRC");
@@ -51,7 +54,7 @@ internal static class InstallerCore {
         }
         using(Stream source=Resource("Uninstaller"))if(Hash(source)!=BuildInfo.UninstallerHash)throw new IOException("卸载程序校验失败。");
     }
-    internal static void CheckDirectory(string folder) {
+    internal static void CheckDirectory(string folder,bool checkLocks=true,bool checkSpace=true) {
         NormalizePath(folder);
         if(Directory.Exists(folder) && Directory.EnumerateFileSystemEntries(folder).Any() && !IsOwned(folder))throw new IOException("所选目录非空且不是 SnowRC 安装目录，请选择新的独立文件夹。");
         if(Directory.Exists(folder))foreach(string name in Owned) {
@@ -59,11 +62,86 @@ internal static class InstallerCore {
             if(Directory.Exists(file))throw new IOException("安装目录中存在同名文件夹。");
             if(File.Exists(file)) {
                 if((File.GetAttributes(file)&FileAttributes.ReparsePoint)!=0)throw new IOException("程序文件包含链接，请选择其他目录。");
-                try {using(FileStream stream=new FileStream(file,FileMode.Open,FileAccess.ReadWrite,FileShare.None)) {}}
-                catch(IOException) {throw new IOException("程序仍在运行或文件被占用，请退出 SnowRC 后重试。");}
+                if(checkLocks)try {using(FileStream stream=new FileStream(file,FileMode.Open,FileAccess.ReadWrite,FileShare.None)) {}}
+                catch(IOException) {throw new IOException("SnowRC 已尝试自动关闭，但程序文件仍被占用。请关闭其他占用该文件的程序后重试；配置未删除。");}
             }
         }
-        if(new DriveInfo(Path.GetPathRoot(folder)).AvailableFreeSpace<BuildInfo.PayloadSize*3+8*1024*1024)throw new IOException("磁盘可用空间不足。");
+        if(checkSpace&&new DriveInfo(Path.GetPathRoot(folder)).AvailableFreeSpace<BuildInfo.PayloadSize*3+8*1024*1024)throw new IOException("磁盘可用空间不足。");
+    }
+
+    internal static string PreviousInstall(Scope scope) {
+        using(RegistryKey key=Registry.CurrentUser.OpenSubKey(scope.RegistryPath)) {
+            string path=key==null?null:key.GetValue("InstallLocation")as string;
+            if(String.IsNullOrEmpty(path))return null;
+            try {path=NormalizePath(path);return IsOwned(path)?path:null;}
+            catch(IOException){return null;}
+        }
+    }
+    private static class Native {
+        [DllImport("kernel32.dll",SetLastError=true)]internal static extern IntPtr OpenProcess(uint access,bool inherit,int pid);
+        [DllImport("kernel32.dll")]internal static extern bool CloseHandle(IntPtr handle);
+        [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)]internal static extern bool QueryFullProcessImageName(IntPtr process,int flags,StringBuilder path,ref int length);
+        [DllImport("kernel32.dll")]internal static extern uint WaitForSingleObject(IntPtr process,uint timeout);
+        [DllImport("kernel32.dll",SetLastError=true)]internal static extern bool TerminateProcess(IntPtr process,uint code);
+        [DllImport("advapi32.dll",SetLastError=true)]internal static extern bool OpenProcessToken(IntPtr process,uint access,out IntPtr token);
+    }
+    private static bool SameProcess(IntPtr handle,Process process,string target) {
+        if(Native.WaitForSingleObject(handle,0)==0)return false;
+        StringBuilder buffer=new StringBuilder(32768);int length=buffer.Capacity;
+        if(!Native.QueryFullProcessImageName(handle,0,buffer,ref length)||!String.Equals(Path.GetFullPath(buffer.ToString()),target,StringComparison.OrdinalIgnoreCase))return false;
+        try {if(process.SessionId!=Process.GetCurrentProcess().SessionId)return false;}
+        catch(InvalidOperationException){return false;}
+        IntPtr token;
+        if(!Native.OpenProcessToken(handle,8,out token))return false;
+        try {using(WindowsIdentity identity=new WindowsIdentity(token))return identity.User.Equals(WindowsIdentity.GetCurrent().User);}
+        finally {Native.CloseHandle(token);}
+    }
+    internal static void CloseApplications(string folder,Scope scope) {
+        folder=NormalizePath(folder);
+        if(!IsOwned(folder))return;
+        // Only handles whose executable path, owner and interactive session all
+        // match are eligible. Never kill by image name alone or touch SCM workers.
+        foreach(string file in new[]{"SnowRC.exe","snowrc-cli.exe"}) {
+            string target=Path.Combine(folder,file);
+            foreach(Process process in Process.GetProcessesByName(Path.GetFileNameWithoutExtension(file)))using(process) {
+                if(process.Id==Process.GetCurrentProcess().Id)continue;
+                IntPtr handle=Native.OpenProcess(0x00101000,false,process.Id);
+                if(handle==IntPtr.Zero)continue;
+                try {
+                    if(!SameProcess(handle,process,target))continue;
+                    if(file=="SnowRC.exe"&&scope.RegistryPath==new Scope().RegistryPath) {
+                        // New clients exit through the same user-confirmed GUI
+                        // lifecycle, preserving recording and settings state.
+                        using(Process quit=Process.Start(new ProcessStartInfo(target,"control quit"){UseShellExecute=false,CreateNoWindow=true})) {
+                            if(quit!=null&&!quit.WaitForExit(2500))quit.Kill();
+                        }
+                        if(Native.WaitForSingleObject(handle,0)==0)continue;
+                    }
+                    try {process.CloseMainWindow();}catch(InvalidOperationException){}
+                    if(Native.WaitForSingleObject(handle,(uint)scope.CloseTimeoutMilliseconds)==0)continue;
+                    IntPtr terminable=Native.OpenProcess(0x00101001,false,process.Id);
+                    if(terminable==IntPtr.Zero)throw new IOException("无法自动关闭旧版 SnowRC，请先退出旧程序或使用同一账号的管理员权限重试。");
+                    try {
+                        if(!SameProcess(terminable,process,target))throw new IOException("旧程序身份已变化，已停止升级。");
+                        if(!Native.TerminateProcess(terminable,0)||Native.WaitForSingleObject(terminable,5000)!=0)throw new IOException("旧版 SnowRC 尚未退出，旧程序与配置已保留。");
+                    }finally{Native.CloseHandle(terminable);}
+                }finally{Native.CloseHandle(handle);}
+            }
+        }
+    }
+    internal static void CleanupPrevious(string previous,string installed) {
+        if(String.IsNullOrEmpty(previous))return;
+        previous=NormalizePath(previous);installed=NormalizePath(installed);
+        if(String.Equals(previous,installed,StringComparison.OrdinalIgnoreCase)||!IsOwned(previous)||!IsOwned(installed))return;
+        // Only this installer's enumerated program files; keep all config, logs,
+        // recordings, unknown files and the directory itself. No recursive delete.
+        foreach(string name in Owned) {
+            string file=Path.Combine(previous,name);
+            if(File.Exists(file)) {
+                if((File.GetAttributes(file)&FileAttributes.ReparsePoint)!=0)throw new IOException("旧目录包含链接，未清理旧程序文件。");
+                File.Delete(file);
+            }
+        }
     }
 
     private sealed class Value {internal object Data;internal RegistryValueKind Kind;}
@@ -115,7 +193,16 @@ internal static class InstallerCore {
         }
     }
     internal static void Install(string requested,bool desktop,Scope scope,Action<string,long,long> progress,Action beforeCommit=null) {
-        string folder=NormalizePath(requested);StopBackground(folder,false,scope);CheckDirectory(folder);
+        string folder=NormalizePath(requested);
+        CheckDirectory(folder,false);
+        string previous=PreviousInstall(scope);
+        if(previous!=null&&!String.Equals(previous,folder,StringComparison.OrdinalIgnoreCase)) {
+            CheckDirectory(previous,false,false);
+            progress("正在关闭旧版 SnowRC…",0,0);
+            StopBackground(previous,false,scope);CloseApplications(previous,scope);
+        }
+        progress("正在关闭 SnowRC 并准备升级…",0,0);
+        StopBackground(folder,false,scope);CloseApplications(folder,scope);CheckDirectory(folder);
         bool existed=Directory.Exists(folder);
         Directory.CreateDirectory(folder);
         {
@@ -125,8 +212,8 @@ internal static class InstallerCore {
             SecurityIdentifier current=WindowsIdentity.GetCurrent().User;
             SecurityIdentifier system=new SecurityIdentifier(WellKnownSidType.LocalSystemSid,null);
             SecurityIdentifier administrators=new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid,null);
-            SecurityIdentifier previous=Directory.GetAccessControl(folder,AccessControlSections.Owner).GetOwner(typeof(SecurityIdentifier))as SecurityIdentifier;
-            if(previous==null||(!previous.Equals(current)&&!previous.Equals(system)&&!previous.Equals(administrators)))throw new IOException("所选目录属于其他用户，请选择自己的独立安装目录。");
+            SecurityIdentifier previousOwner=Directory.GetAccessControl(folder,AccessControlSections.Owner).GetOwner(typeof(SecurityIdentifier))as SecurityIdentifier;
+            if(previousOwner==null||(!previousOwner.Equals(current)&&!previousOwner.Equals(system)&&!previousOwner.Equals(administrators)))throw new IOException("所选目录属于其他用户，请选择自己的独立安装目录。");
             security.SetAccessRuleProtection(true,false);
             foreach(SecurityIdentifier sid in new[]{current,system,administrators}) {
                 security.AddAccessRule(new FileSystemAccessRule(sid,FileSystemRights.FullControl,InheritanceFlags.ContainerInherit|InheritanceFlags.ObjectInherit,PropagationFlags.None,AccessControlType.Allow));
