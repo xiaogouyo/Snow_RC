@@ -15,6 +15,8 @@ pub(super) struct Monitor {
     origin: String,
     task: Option<Inbox<State>>,
     next: Instant,
+    /// Consecutive probe failures. One slow handshake must not flip the badge.
+    failures: u32,
 }
 
 impl Default for Monitor {
@@ -25,6 +27,7 @@ impl Default for Monitor {
             origin: String::new(),
             task: None,
             next: Instant::now(),
+            failures: 0,
         }
     }
 }
@@ -38,12 +41,14 @@ impl Monitor {
             self.origin = origin.into();
             self.state = State::Checking;
             self.detail = "正在连接 P2P 协调服务器。".into();
+            self.failures = 0;
             self.next = Instant::now();
         }
         if self.task.as_ref().is_some_and(|task| task.is_finished()) {
             let task = self.task.take().unwrap();
             match runtime.block_on(task) {
                 Ok(Ok(state)) => {
+                    self.failures = 0;
                     self.state = state;
                     self.detail = if state == State::Connected {
                         "客户端与 P2P 协调服务通信正常。"
@@ -53,8 +58,13 @@ impl Monitor {
                     .into();
                 }
                 _ => {
-                    self.state = State::Failed;
-                    self.detail = "暂时无法连接 P2P 协调服务器，请检查网络或稍后重试。".into();
+                    self.failures += 1;
+                    // Only report a failure after two consecutive misses, so a
+                    // single slow TLS handshake keeps the previous state.
+                    if self.failures >= 2 || self.state == State::Checking {
+                        self.state = State::Failed;
+                        self.detail = "暂时无法连接 P2P 协调服务器，请检查网络或稍后重试。".into();
+                    }
                 }
             }
             self.next = Instant::now()
@@ -94,15 +104,17 @@ impl Drop for Monitor {
 
 async fn probe(origin: String) -> Result<State> {
     // Total deadline also includes fallback; never send account tokens or create sessions.
-    timeout(Duration::from_secs(5), async {
+    // The budget has to cover a slow cross-province TLS handshake: a 5 s cap
+    // reported "连接异常" on healthy links whose handshake alone took longer.
+    timeout(Duration::from_secs(15), async {
         let base = Url::parse(&origin)?;
         ensure!(
             matches!(base.scheme(), "https" | "http"),
             "invalid service scheme"
         );
         let http = Client::builder()
-            .connect_timeout(Duration::from_secs(3))
-            .timeout(Duration::from_secs(4))
+            .connect_timeout(Duration::from_secs(6))
+            .timeout(Duration::from_secs(12))
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
         let response = http.get(base.join("/health")?).send().await?;

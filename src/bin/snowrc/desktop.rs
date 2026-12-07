@@ -451,10 +451,20 @@ fn device_registration(origin: &str) -> Result<(String, Option<Credentials>)> {
 }
 
 fn device_registration_at(folder: &std::path::Path, origin: &str) -> Result<(String, Option<Credentials>)> {
-    fs::create_dir_all(folder)?;
     // Machine identity first: it survives reinstall, is shared by every user
     // account on this PC, and only its HMAC ever reaches the server.
-    let machine = device_identity::installation(origin);
+    device_registration_with(folder, origin, device_identity::installation(origin))
+}
+
+/// `machine` is the machine-level installation value when this PC has an
+/// identity; the user-profile identifier is only the fallback for installs that
+/// never ran the elevated step.
+fn device_registration_with(
+    folder: &std::path::Path,
+    origin: &str,
+    machine: Option<String>,
+) -> Result<(String, Option<Credentials>)> {
+    fs::create_dir_all(folder)?;
     let path = folder.join("installation-id.dpapi");
     if machine.is_none() && !path.exists() {
         use std::io::Write;
@@ -486,10 +496,12 @@ mod registration_tests {
     #[test]
     fn installation_survives_sign_out_without_retaining_login_credentials() -> Result<()> {
         let root = std::env::temp_dir().join(format!("snowrc-install-id-{}", uuid::Uuid::new_v4()));
-        let (first, previous) = device_registration_at(&root, "https://example.test")?;
+        // No machine identity here: this covers the user-profile fallback that a
+        // portable (never-installed) copy still depends on.
+        let (first, previous) = device_registration_with(&root, "https://example.test", None)?;
         assert!(previous.is_none());
         assert!(!String::from_utf8_lossy(&fs::read(root.join("installation-id.dpapi"))?).contains(&first));
-        let (next, previous) = device_registration_at(&root, "https://other.test")?;
+        let (next, previous) = device_registration_with(&root, "https://other.test", None)?;
         assert_eq!(first, next);
         assert!(previous.is_none());
         assert!(!root.join("desktop-device.dpapi").exists());
@@ -587,7 +599,9 @@ fn client(
     url.set_path("/v1/auth/client");
     Ok(Backend {
         http: Client::builder()
-            .timeout(Duration::from_secs(5))
+            // Cross-province TLS handshakes can take several seconds on a poor
+            // path; a tight cap here silently logs the user out on startup.
+            .timeout(Duration::from_secs(15))
             .redirect(reqwest::redirect::Policy::none())
             .build()?,
         url,
@@ -900,10 +914,26 @@ impl Desktop {
             desktop.message("正在恢复设备登录…", false);
             desktop.auth = Some(desktop.runtime.spawn(async move {
                 let backend = client(&saved.origin, Some(saved.credentials), saved.access_code)?;
-                backend
-                    .call::<Vec<Device>>(Request::Devices)
-                    .await
-                    .context("无法恢复设备登录，请重新登录")?;
+                // One retry: a single slow handshake must not look like a
+                // signed-out device.
+                let mut last = None;
+                for attempt in 0..2 {
+                    match backend.call::<Vec<Device>>(Request::Devices).await {
+                        Ok(_) => {
+                            last = None;
+                            break;
+                        }
+                        Err(error) => {
+                            last = Some(error);
+                            if attempt == 0 {
+                                sleep(Duration::from_millis(1500)).await;
+                            }
+                        }
+                    }
+                }
+                if let Some(error) = last {
+                    return Err(error.context("无法恢复设备登录，请重新登录"));
+                }
                 // Bind the existing signed-in device before sign-out removes
                 // credentials, so the first re-login also preserves its ID.
                 let (installation, _) = device_registration(&saved.origin)?;
