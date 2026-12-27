@@ -2,8 +2,20 @@
 //! Device enumeration never activates a camera; capture starts only after local consent.
 use super::*;
 use ::windows::{
-    Win32::{Media::MediaFoundation::*, System::Com::*},
-    core::{HRESULT, Interface, Ref, implement},
+    Win32::{
+        Media::{
+            KernelStreaming::{
+                IKsControl, KSIDENTIFIER, KSIDENTIFIER_0, KSIDENTIFIER_0_0,
+                KSPROPERTY_CAMERACONTROL_EXTENDED_BACKGROUNDSEGMENTATION,
+                KSPROPERTY_CAMERACONTROL_EXTENDED_DIGITALWINDOW,
+                KSPROPERTY_CAMERACONTROL_EXTENDED_EYEGAZECORRECTION, KSPROPERTY_TYPE_GET,
+                KSPROPERTY_TYPE_SET,
+            },
+            MediaFoundation::*,
+        },
+        System::Com::*,
+    },
+    core::{GUID, HRESULT, Interface, Ref, implement},
 };
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -46,6 +58,440 @@ impl Mode {
             u64::from(self.fps_num) * 1000 / u64::from(self.fps_den.max(1)),
         )
     }
+}
+
+/// Pixel formats passed through from the camera without the Media Foundation
+/// video-processing chain. YUV formats are converted here so the source reader
+/// never has to insert its converter MFT.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PixelKind {
+    Rgb24,
+    Rgb32,
+    Nv12,
+    Yuy2,
+    Uyvy,
+    Mjpeg,
+}
+
+impl PixelKind {
+    fn from_subtype(subtype: GUID) -> Option<Self> {
+        if subtype == MFVideoFormat_RGB24 {
+            Some(Self::Rgb24)
+        } else if subtype == MFVideoFormat_RGB32 || subtype == MFVideoFormat_ARGB32 {
+            Some(Self::Rgb32)
+        } else if subtype == MFVideoFormat_NV12 {
+            Some(Self::Nv12)
+        } else if subtype == MFVideoFormat_YUY2 {
+            Some(Self::Yuy2)
+        } else if subtype == MFVideoFormat_UYVY {
+            Some(Self::Uyvy)
+        } else if subtype == MFVideoFormat_MJPG {
+            Some(Self::Mjpeg)
+        } else {
+            None
+        }
+    }
+    fn rank(self) -> u8 {
+        match self {
+            Self::Rgb24 => 0,
+            Self::Rgb32 => 1,
+            Self::Nv12 => 2,
+            Self::Yuy2 => 3,
+            Self::Uyvy => 4,
+            Self::Mjpeg => 5,
+        }
+    }
+    fn is_yuv(self) -> bool {
+        matches!(self, Self::Nv12 | Self::Yuy2 | Self::Uyvy)
+    }
+    /// Packed/planar YUV formats work on 2x2 or 2x1 sample groups. RGB and
+    /// MJPEG are byte-addressable per pixel.
+    fn needs_even(self) -> bool {
+        matches!(self, Self::Nv12 | Self::Yuy2 | Self::Uyvy)
+    }
+    fn row_bytes(self, width: u32) -> usize {
+        match self {
+            Self::Rgb24 => width as usize * 3,
+            Self::Rgb32 => width as usize * 4,
+            Self::Nv12 => width as usize,
+            Self::Yuy2 | Self::Uyvy => width as usize * 2,
+            Self::Mjpeg => 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum YuvMatrix {
+    Bt601,
+    Bt709,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Layout {
+    mode: Mode,
+    kind: PixelKind,
+    stride: i32,
+    matrix: YuvMatrix,
+    full_range: bool,
+}
+
+fn default_stride(kind: PixelKind, width: u32) -> Result<i32> {
+    let stride = match kind {
+        PixelKind::Rgb24 => width as usize * 3,
+        PixelKind::Rgb32 => width as usize * 4,
+        PixelKind::Nv12 => width as usize,
+        PixelKind::Yuy2 | PixelKind::Uyvy => width as usize * 2,
+        PixelKind::Mjpeg => 0,
+    };
+    i32::try_from(stride).context("摄像头行宽异常")
+}
+
+fn layout(media: &IMFMediaType) -> Result<Layout> {
+    let mode = mode(media)?;
+    ensure!(mode.valid(), "摄像头输出分辨率无效");
+    unsafe {
+        let subtype = media.GetGUID(&MF_MT_SUBTYPE)?;
+        let kind = PixelKind::from_subtype(subtype).context("摄像头输出格式不受支持")?;
+        ensure!(
+            !kind.needs_even()
+                || (mode.width.is_multiple_of(2) && mode.height.is_multiple_of(2)),
+            "摄像头输出尺寸与像素格式不匹配"
+        );
+        let stride = match media.GetUINT32(&MF_MT_DEFAULT_STRIDE) {
+            Ok(value) => value as i32,
+            Err(_) => default_stride(kind, mode.width)?,
+        };
+        let row = kind.row_bytes(mode.width);
+        ensure!(
+            kind == PixelKind::Mjpeg || stride.unsigned_abs() as usize >= row,
+            "摄像头行宽异常"
+        );
+        ensure!(
+            !kind.is_yuv() || stride > 0,
+            "摄像头 YUV 步幅异常"
+        );
+        let matrix = if kind.is_yuv()
+            && media
+                .GetUINT32(&MF_MT_YUV_MATRIX)
+                .is_ok_and(|value| value == MFVideoTransferMatrix_BT709.0 as u32)
+        {
+            YuvMatrix::Bt709
+        } else {
+            YuvMatrix::Bt601
+        };
+        let full_range = kind.is_yuv()
+            && media
+                .GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE)
+                .is_ok_and(|value| value == MFNominalRange_0_255.0 as u32);
+        Ok(Layout {
+            mode,
+            kind,
+            stride,
+            matrix,
+            full_range,
+        })
+    }
+}
+
+/// Disable Windows camera effects before the stream starts. Windows applies
+/// the user's Camera Settings defaults when streaming begins unless the app
+/// has already written the corresponding KS properties.
+fn leave_camera_effects_off(source: &IMFMediaSource) {
+    if let Ok(service) = source.cast::<IMFGetService>()
+        && let Ok(controller) =
+            unsafe { service.GetService::<IMFExtendedCameraController>(&GUID::zeroed()) }
+    {
+        for id in [
+            KSPROPERTY_CAMERACONTROL_EXTENDED_BACKGROUNDSEGMENTATION.0,
+            KSPROPERTY_CAMERACONTROL_EXTENDED_EYEGAZECORRECTION.0,
+            KSPROPERTY_CAMERACONTROL_EXTENDED_DIGITALWINDOW.0,
+        ] {
+            if let Ok(control) = unsafe {
+                controller.GetExtendedCameraControl(MF_CAPTURE_ENGINE_MEDIASOURCE.0, id as u32)
+            } {
+                // OFF for background blur / eye contact; MANUAL for the
+                // digital-window automatic framing control (both flags are 0).
+                unsafe {
+                    let _ = control.SetFlags(0);
+                    let _ = control.CommitSettings();
+                }
+            }
+        }
+    }
+    // Windows Studio Effects v2/v3 custom controls: portrait light (stage
+    // light) and creative filters. These are not part of the extended
+    // camera-control property set.
+    const WSE_PROPERTY_SET: GUID = GUID::from_u128(0x1666d655_21a6_4982_9728_52c39e869f90);
+    const WSE_STAGE_LIGHT: u32 = 1;
+    const WSE_CREATIVE_FILTER: u32 = 2;
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct ExtendedHeader {
+        version: u32,
+        pin_id: u32,
+        size: u32,
+        result: u32,
+        flags: u64,
+        capability: u64,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct ExtendedValue {
+        header: ExtendedHeader,
+        value: u64,
+    }
+    fn identifier(control: u32, flags: u32) -> KSIDENTIFIER {
+        KSIDENTIFIER {
+            Anonymous: KSIDENTIFIER_0 {
+                Anonymous: KSIDENTIFIER_0_0 {
+                    Set: WSE_PROPERTY_SET,
+                    Id: control,
+                    Flags: flags,
+                },
+            },
+        }
+    }
+    let Ok(control) = source.cast::<IKsControl>() else {
+        return;
+    };
+    for id in [WSE_STAGE_LIGHT, WSE_CREATIVE_FILTER] {
+        let mut payload = ExtendedValue {
+            header: ExtendedHeader {
+                version: 1,
+                pin_id: u32::MAX,
+                size: std::mem::size_of::<ExtendedValue>() as u32,
+                result: 0,
+                flags: 0,
+                capability: 0,
+            },
+            value: 0,
+        };
+        let mut returned = 0u32;
+        let get = identifier(id, KSPROPERTY_TYPE_GET);
+        let queried = unsafe {
+            control.KsProperty(
+                &get,
+                std::mem::size_of::<KSIDENTIFIER>() as u32,
+                (&mut payload as *mut ExtendedValue).cast(),
+                std::mem::size_of::<ExtendedValue>() as u32,
+                &mut returned,
+            )
+        };
+        if queried.is_err() || payload.header.capability == 0 {
+            continue;
+        }
+        payload.header.flags = 0;
+        payload.header.result = 0;
+        payload.header.capability = 0;
+        let set = identifier(id, KSPROPERTY_TYPE_SET);
+        unsafe {
+            let _ = control.KsProperty(
+                &set,
+                std::mem::size_of::<KSIDENTIFIER>() as u32,
+                (&mut payload as *mut ExtendedValue).cast(),
+                std::mem::size_of::<ExtendedValue>() as u32,
+                &mut returned,
+            );
+        }
+    }
+}
+
+struct YuvTables {
+    luma: [i32; 256],
+    cr_r: [i32; 256],
+    cb_g: [i32; 256],
+    cr_g: [i32; 256],
+    cb_b: [i32; 256],
+}
+
+impl YuvTables {
+    fn new(matrix: YuvMatrix, full_range: bool) -> Self {
+        let (y_scale, y_offset) = if full_range {
+            (65536i64, 0i64)
+        } else {
+            (76309i64, 16i64)
+        };
+        let (r_cr, g_cb, g_cr, b_cb): (i64, i64, i64, i64) = match (matrix, full_range) {
+            (YuvMatrix::Bt601, false) => (104595, 25625, 53281, 132252),
+            (YuvMatrix::Bt709, false) => (117489, 13959, 34931, 138412),
+            (YuvMatrix::Bt601, true) => (91882, 22554, 46802, 116130),
+            (YuvMatrix::Bt709, true) => (103206, 12275, 30677, 121607),
+        };
+        let mut tables = Self {
+            luma: [0; 256],
+            cr_r: [0; 256],
+            cb_g: [0; 256],
+            cr_g: [0; 256],
+            cb_b: [0; 256],
+        };
+        for value in 0..256usize {
+            let luma = value as i64;
+            let chroma = value as i64 - 128;
+            tables.luma[value] = (((luma - y_offset) * y_scale + 32768) >> 16) as i32;
+            tables.cr_r[value] = ((chroma * r_cr + 32768) >> 16) as i32;
+            tables.cb_g[value] = ((chroma * g_cb + 32768) >> 16) as i32;
+            tables.cr_g[value] = ((chroma * g_cr + 32768) >> 16) as i32;
+            tables.cb_b[value] = ((chroma * b_cb + 32768) >> 16) as i32;
+        }
+        tables
+    }
+    #[inline]
+    fn pixel(&self, luma: u8, cb: u8, cr: u8) -> [u8; 3] {
+        let y = self.luma[luma as usize];
+        [
+            (y + self.cr_r[cr as usize]).clamp(0, 255) as u8,
+            (y - self.cb_g[cb as usize] - self.cr_g[cr as usize]).clamp(0, 255) as u8,
+            (y + self.cb_b[cb as usize]).clamp(0, 255) as u8,
+        ]
+    }
+}
+
+fn memory_row(
+    bytes: &[u8],
+    pitch: usize,
+    bottom_up: bool,
+    height: usize,
+    y: usize,
+    row: usize,
+) -> Result<&[u8]> {
+    let index = if bottom_up { height - 1 - y } else { y };
+    let start = index.checked_mul(pitch).context("摄像头帧越界")?;
+    let end = start.checked_add(row).context("摄像头帧越界")?;
+    bytes.get(start..end).context("摄像头帧越界")
+}
+
+fn convert_rgb(bytes: &[u8], pitch: usize, bottom_up: bool, layout: Layout) -> Result<Vec<u8>> {
+    let width = layout.mode.width as usize;
+    let height = layout.mode.height as usize;
+    let bpp = if layout.kind == PixelKind::Rgb24 { 3 } else { 4 };
+    let row = layout.kind.row_bytes(layout.mode.width);
+    ensure!(pitch >= row, "摄像头行宽异常");
+    let mut rgb = Vec::with_capacity(width * height * 3);
+    for y in 0..height {
+        let line = memory_row(bytes, pitch, bottom_up, height, y, row)?;
+        for pixel in line.chunks_exact(bpp) {
+            // RGB32/RGB24 are BGR(X) in memory.
+            rgb.extend_from_slice(&[pixel[2], pixel[1], pixel[0]]);
+        }
+    }
+    Ok(rgb)
+}
+
+fn convert_yuv422(
+    bytes: &[u8],
+    pitch: usize,
+    bottom_up: bool,
+    layout: Layout,
+    uyvy: bool,
+) -> Result<Vec<u8>> {
+    let width = layout.mode.width as usize;
+    let height = layout.mode.height as usize;
+    let row = layout.kind.row_bytes(layout.mode.width);
+    ensure!(
+        width >= 2 && width.is_multiple_of(2),
+        "摄像头输出尺寸与像素格式不匹配"
+    );
+    ensure!(pitch >= row, "摄像头行宽异常");
+    let tables = YuvTables::new(layout.matrix, layout.full_range);
+    let mut rgb = vec![0u8; width * height * 3];
+    for y in 0..height {
+        let line = memory_row(bytes, pitch, bottom_up, height, y, row)?;
+        let output = &mut rgb[y * width * 3..(y + 1) * width * 3];
+        for x in (0..width).step_by(2) {
+            let macropixel = &line[x * 2..x * 2 + 4];
+            let (luma0, cb, luma1, cr) = if uyvy {
+                (macropixel[1], macropixel[0], macropixel[3], macropixel[2])
+            } else {
+                (macropixel[0], macropixel[1], macropixel[2], macropixel[3])
+            };
+            let first = tables.pixel(luma0, cb, cr);
+            let second = tables.pixel(luma1, cb, cr);
+            output[x * 3..x * 3 + 3].copy_from_slice(&first);
+            output[x * 3 + 3..x * 3 + 6].copy_from_slice(&second);
+        }
+    }
+    Ok(rgb)
+}
+
+fn convert_nv12(bytes: &[u8], pitch: usize, layout: Layout) -> Result<Vec<u8>> {
+    let width = layout.mode.width as usize;
+    let height = layout.mode.height as usize;
+    ensure!(
+        width >= 2 && width.is_multiple_of(2) && height.is_multiple_of(2),
+        "摄像头输出尺寸与像素格式不匹配"
+    );
+    ensure!(pitch >= width, "摄像头行宽异常");
+    let tables = YuvTables::new(layout.matrix, layout.full_range);
+    let mut rgb = vec![0u8; width * height * 3];
+    let chroma_base = pitch.checked_mul(height).context("摄像头帧越界")?;
+    for y in 0..height {
+        let luma_start = y * pitch;
+        let luma_row = bytes
+            .get(luma_start..luma_start + width)
+            .context("摄像头帧越界")?;
+        let chroma_start = chroma_base + (y / 2) * pitch;
+        let chroma_row = bytes
+            .get(chroma_start..chroma_start + width)
+            .context("摄像头帧越界")?;
+        let output = &mut rgb[y * width * 3..(y + 1) * width * 3];
+        for x in (0..width).step_by(2) {
+            let cb = chroma_row[x];
+            let cr = chroma_row[x + 1];
+            let first = tables.pixel(luma_row[x], cb, cr);
+            let second = tables.pixel(luma_row[x + 1], cb, cr);
+            output[x * 3..x * 3 + 3].copy_from_slice(&first);
+            output[x * 3 + 3..x * 3 + 6].copy_from_slice(&second);
+        }
+    }
+    Ok(rgb)
+}
+
+fn decode_mjpeg(bytes: &[u8], mode: Mode) -> Result<Vec<u8>> {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_SIDE);
+    limits.max_image_height = Some(MAX_SIDE);
+    let mut reader = image::ImageReader::with_format(
+        std::io::Cursor::new(bytes),
+        image::ImageFormat::Jpeg,
+    );
+    reader.limits(limits);
+    let image = reader.decode().context("摄像头 MJPEG 帧解码失败")?;
+    ensure!(
+        image.width() == mode.width && image.height() == mode.height,
+        "摄像头 MJPEG 帧尺寸异常"
+    );
+    Ok(image.into_rgb8().into_raw())
+}
+
+fn convert_rows(bytes: &[u8], pitch: usize, bottom_up: bool, layout: Layout) -> Result<Vec<u8>> {
+    match layout.kind {
+        PixelKind::Rgb24 | PixelKind::Rgb32 => convert_rgb(bytes, pitch, bottom_up, layout),
+        PixelKind::Yuy2 => convert_yuv422(bytes, pitch, bottom_up, layout, false),
+        PixelKind::Uyvy => convert_yuv422(bytes, pitch, bottom_up, layout, true),
+        PixelKind::Nv12 => {
+            ensure!(!bottom_up, "摄像头 YUV 步幅异常");
+            convert_nv12(bytes, pitch, layout)
+        }
+        PixelKind::Mjpeg => bail!("摄像头 MJPEG 帧需要单独解码"),
+    }
+}
+
+fn convert_with_stride(bytes: &[u8], layout: Layout) -> Result<Vec<u8>> {
+    let pitch = layout.stride.unsigned_abs() as usize;
+    let height = layout.mode.height as usize;
+    let rows = if layout.kind == PixelKind::Nv12 {
+        height + height / 2
+    } else {
+        height
+    };
+    let row = layout.kind.row_bytes(layout.mode.width);
+    ensure!(pitch >= row, "摄像头行宽异常");
+    let span = pitch
+        .checked_mul(rows - 1)
+        .and_then(|value| value.checked_add(row))
+        .context("摄像头帧缓冲区异常")?;
+    ensure!(span <= bytes.len(), "摄像头帧缓冲区异常");
+    convert_rows(bytes, pitch, layout.stride < 0, layout)
 }
 
 pub struct Encoded {
@@ -197,36 +643,26 @@ fn mode(media: &IMFMediaType) -> Result<Mode> {
     })
 }
 
-// Checked conversion also handles row padding and bottom-up RGB-32 buffers.
-fn rgb_rows(bytes: &[u8], stride: i32, mode: Mode) -> Result<Vec<u8>> {
-    ensure!(mode.valid(), "摄像头分辨率超出当前最高 8K 范围");
-    let row = mode.width as usize * 4;
-    let pitch = stride.unsigned_abs() as usize;
-    ensure!(
-        pitch >= row
-            && pitch
-                .checked_mul(mode.height as usize)
-                .is_some_and(|size| size <= bytes.len()),
-        "摄像头帧缓冲区异常"
-    );
-    let mut rgb = Vec::with_capacity(mode.width as usize * mode.height as usize * 3);
-    for y in 0..mode.height as usize {
-        let offset = if stride < 0 {
-            (mode.height as usize - 1 - y) * pitch
-        } else {
-            y * pitch
-        };
-        for pixel in bytes[offset..offset + row].as_chunks::<4>().0 {
-            rgb.extend_from_slice(&[pixel[2], pixel[1], pixel[0]]);
-        }
-    }
-    Ok(rgb)
-}
-
-fn sample_rgb(sample: &IMFSample, format: Mode, stride: i32) -> Result<Raw> {
+fn sample_rgb(sample: &IMFSample, layout: Layout) -> Result<Raw> {
     let buffer = unsafe { sample.ConvertToContiguousBuffer()? };
-    // Prefer Lock2DSize: it provides both the true stride and allocation bounds.
-    let rgb = if let Ok(two) = buffer.cast::<IMF2DBuffer2>() {
+    let rgb = if layout.kind == PixelKind::Mjpeg {
+        let (mut pointer, mut len) = (std::ptr::null_mut(), 0);
+        unsafe {
+            buffer.Lock(&mut pointer, None, Some(&mut len))?;
+        }
+        let decoded = if pointer.is_null() || len == 0 {
+            Err(anyhow!("摄像头缓冲区为空"))
+        } else {
+            decode_mjpeg(
+                unsafe { std::slice::from_raw_parts(pointer, len as usize) },
+                layout.mode,
+            )
+        };
+        unsafe {
+            let _ = buffer.Unlock();
+        }
+        decoded?
+    } else if let Ok(two) = buffer.cast::<IMF2DBuffer2>() {
         let (mut scan, mut pitch, mut start, mut len) =
             (std::ptr::null_mut(), 0, std::ptr::null_mut(), 0);
         unsafe {
@@ -239,15 +675,26 @@ fn sample_rgb(sample: &IMFSample, format: Mode, stride: i32) -> Result<Raw> {
             )?;
         }
         let converted = (|| -> Result<Vec<u8>> {
+            let mode = layout.mode;
             ensure!(
-                format.valid() && !scan.is_null() && !start.is_null(),
+                mode.valid() && !scan.is_null() && !start.is_null(),
                 "摄像头缓冲区异常"
             );
             let pitch_abs = pitch.unsigned_abs() as usize;
-            let row = format.width as usize * 4;
+            let height = mode.height as usize;
+            let row = layout.kind.row_bytes(mode.width);
             ensure!(pitch_abs >= row, "摄像头行宽异常");
+            ensure!(
+                pitch >= 0 || !layout.kind.is_yuv(),
+                "摄像头 YUV 步幅异常"
+            );
+            let rows = if layout.kind == PixelKind::Nv12 {
+                height + height / 2
+            } else {
+                height
+            };
             let offset = pitch_abs
-                .checked_mul(format.height as usize - 1)
+                .checked_mul(rows - 1)
                 .context("摄像头行宽异常")?;
             let lowest = if pitch < 0 {
                 (scan as usize)
@@ -256,10 +703,8 @@ fn sample_rgb(sample: &IMFSample, format: Mode, stride: i32) -> Result<Raw> {
             } else {
                 scan as usize
             };
-            let end = lowest
-                .checked_add(offset)
-                .and_then(|x| x.checked_add(row))
-                .context("摄像头帧越界")?;
+            let span = offset.checked_add(row).context("摄像头帧越界")?;
+            let end = lowest.checked_add(span).context("摄像头帧越界")?;
             ensure!(
                 lowest >= start as usize
                     && end
@@ -268,15 +713,8 @@ fn sample_rgb(sample: &IMFSample, format: Mode, stride: i32) -> Result<Raw> {
                             .context("摄像头帧越界")?,
                 "摄像头帧越界"
             );
-            let mut rgb = Vec::with_capacity(format.width as usize * format.height as usize * 3);
-            for y in 0..format.height as isize {
-                let line =
-                    unsafe { std::slice::from_raw_parts(scan.offset(y * pitch as isize), row) };
-                for pixel in line.as_chunks::<4>().0 {
-                    rgb.extend_from_slice(&[pixel[2], pixel[1], pixel[0]]);
-                }
-            }
-            Ok(rgb)
+            let memory = unsafe { std::slice::from_raw_parts(lowest as *const u8, span) };
+            convert_rows(memory, pitch_abs, pitch < 0, layout)
         })();
         unsafe {
             let _ = two.Unlock2D();
@@ -290,10 +728,9 @@ fn sample_rgb(sample: &IMFSample, format: Mode, stride: i32) -> Result<Raw> {
         let converted = if pointer.is_null() {
             Err(anyhow!("摄像头缓冲区为空"))
         } else {
-            rgb_rows(
+            convert_with_stride(
                 unsafe { std::slice::from_raw_parts(pointer, len as usize) },
-                stride,
-                format,
+                layout,
             )
         };
         unsafe {
@@ -301,7 +738,10 @@ fn sample_rgb(sample: &IMFSample, format: Mode, stride: i32) -> Result<Raw> {
         }
         converted?
     };
-    Ok(Raw { rgb, mode: format })
+    Ok(Raw {
+        rgb,
+        mode: layout.mode,
+    })
 }
 
 enum CameraSample {
@@ -310,26 +750,10 @@ enum CameraSample {
     FormatChanged,
 }
 
-fn rgb_format(media: &IMFMediaType) -> Result<(Mode, i32)> {
-    let mode = mode(media)?;
-    ensure!(mode.valid(), "摄像头输出分辨率无效");
-    unsafe {
-        ensure!(
-            media.GetGUID(&MF_MT_SUBTYPE)? == MFVideoFormat_RGB32,
-            "摄像头输出格式已改变，需要 RGB32"
-        );
-        let stride = media
-            .GetUINT32(&MF_MT_DEFAULT_STRIDE)
-            .map(|n| n as i32)
-            .or_else(|_| MFGetStrideForBitmapInfoHeader(MFVideoFormat_RGB32.data1, mode.width))?;
-        Ok((mode, stride))
-    }
-}
-
 #[implement(IMFSourceReaderCallback)]
 struct Callback {
     tx: sync::SyncSender<Result<CameraSample, String>>,
-    format: Arc<std::sync::Mutex<Option<(Mode, i32)>>>,
+    format: Arc<std::sync::Mutex<Option<Layout>>>,
 }
 impl IMFSourceReaderCallback_Impl for Callback_Impl {
     fn OnReadSample(
@@ -354,12 +778,12 @@ impl IMFSourceReaderCallback_Impl for Callback_Impl {
             let Some(sample) = sample.as_ref() else {
                 return Ok(CameraSample::Empty);
             };
-            let (format, stride) = self
+            let layout = self
                 .format
                 .lock()
                 .map_err(|_| anyhow!("摄像头状态异常"))?
                 .context("摄像头格式未就绪")?;
-            sample_rgb(sample, format, stride).map(CameraSample::Frame)
+            sample_rgb(sample, layout).map(CameraSample::Frame)
         })()
         .map_err(|error| format!("{error:#}"));
         let _ = self.tx.try_send(result);
@@ -377,7 +801,7 @@ struct Source {
     reader: IMFSourceReader,
     source: IMFMediaSource,
     rx: sync::Receiver<Result<CameraSample, String>>,
-    format: Arc<std::sync::Mutex<Option<(Mode, i32)>>>,
+    format: Arc<std::sync::Mutex<Option<Layout>>>,
     name: String,
 }
 impl Drop for Source {
@@ -406,8 +830,14 @@ impl Source {
         }
         let activation = selected.context("未检测到所选摄像头，请重新选择")?;
         let name = attribute_string(&activation, &MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME)?;
+        unsafe {
+            let _ = activation.SetUINT32(&MF_DEVSOURCE_ATTRIBUTE_ENABLE_MS_CAMERA_EFFECTS, 0);
+        }
         let source: IMFMediaSource = unsafe { activation.ActivateObject() }
             .context("无法打开摄像头，请检查 Windows 摄像头权限或其他应用占用")?;
+        // Must run before the first ReadSample: Windows then leaves the
+        // properties we turned off instead of applying the user's defaults.
+        leave_camera_effects_off(&source);
         let opened = (|| -> Result<Self> {
             let (tx, rx) = sync::sync_channel(1);
             let format = Arc::new(std::sync::Mutex::new(None));
@@ -421,7 +851,11 @@ impl Source {
                 MFCreateAttributes(&mut attributes, 3)?;
                 let attributes = attributes.context("摄像头读取器异常")?;
                 attributes.SetUnknown(&MF_SOURCE_READER_ASYNC_CALLBACK, &callback)?;
-                attributes.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)?;
+                // Keep the native pixel stream: no Source Reader video
+                // processing (converter MFT) and no camera post-processing
+                // plug-ins. Conversion to RGB happens in sample_rgb.
+                attributes.SetUINT32(&MF_SOURCE_READER_DISABLE_CAMERA_PLUGINS, 1)?;
+                attributes.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 0)?;
                 let reader = MFCreateSourceReaderFromMediaSource(&source, &attributes)?;
                 reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
                 reader.SetStreamSelection(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, true)?;
@@ -431,25 +865,26 @@ impl Source {
                     let Ok(native) = reader.GetNativeMediaType(stream, index) else {
                         break;
                     };
-                    if let Ok(mode) = mode(&native)
-                        && mode.valid()
+                    let Ok(candidate) = mode(&native) else {
+                        continue;
+                    };
+                    let Ok(subtype) = native.GetGUID(&MF_MT_SUBTYPE) else {
+                        continue;
+                    };
+                    let Some(kind) = PixelKind::from_subtype(subtype) else {
+                        continue;
+                    };
+                    if candidate.valid()
+                        && (!kind.needs_even()
+                            || (candidate.width.is_multiple_of(2)
+                                && candidate.height.is_multiple_of(2)))
                     {
-                        let subtype = native.GetGUID(&MF_MT_SUBTYPE)?;
-                        let uncompressed = [
-                            MFVideoFormat_RGB32,
-                            MFVideoFormat_ARGB32,
-                            MFVideoFormat_RGB24,
-                            MFVideoFormat_YUY2,
-                            MFVideoFormat_UYVY,
-                            MFVideoFormat_NV12,
-                        ]
-                        .contains(&subtype);
-                        types.push((mode, uncompressed, native));
+                        types.push((candidate, kind, native));
                     }
                 }
-                types.sort_by_key(|(mode, raw, _)| {
+                types.sort_by_key(|(mode, kind, _)| {
                     let (area, fps) = mode.rank();
-                    std::cmp::Reverse((area, fps, *raw))
+                    std::cmp::Reverse((area, fps, kind.rank()))
                 });
                 let highest_area = types.first().map(|(mode, _, _)| mode.rank().0);
                 for (candidate, _, native) in types {
@@ -459,30 +894,17 @@ impl Source {
                     if reader.SetCurrentMediaType(stream, None, &native).is_err() {
                         continue;
                     }
-                    let output = MFCreateMediaType()?;
-                    output.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-                    output.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)?;
-                    output.SetUINT64(
-                        &MF_MT_FRAME_SIZE,
-                        u64::from(candidate.width) << 32 | u64::from(candidate.height),
-                    )?;
-                    if candidate.frame_rate().is_some() {
-                        output.SetUINT64(
-                            &MF_MT_FRAME_RATE,
-                            u64::from(candidate.fps_num) << 32 | u64::from(candidate.fps_den),
-                        )?;
-                    }
-                    if reader.SetCurrentMediaType(stream, None, &output).is_err() {
-                        continue;
-                    }
-                    let current = reader.GetCurrentMediaType(stream)?;
-                    let Ok((actual, stride)) = rgb_format(&current) else {
+                    let Ok(current) = reader.GetCurrentMediaType(stream) else {
                         continue;
                     };
-                    if (actual.width, actual.height) != (candidate.width, candidate.height) {
+                    let Ok(actual) = layout(&current) else {
+                        continue;
+                    };
+                    if (actual.mode.width, actual.mode.height) != (candidate.width, candidate.height)
+                    {
                         continue;
                     }
-                    *format.lock().map_err(|_| anyhow!("摄像头状态异常"))? = Some((actual, stride));
+                    *format.lock().map_err(|_| anyhow!("摄像头状态异常"))? = Some(actual);
                     return Ok(Self {
                         reader,
                         source: source.clone(),
@@ -492,7 +914,7 @@ impl Source {
                     });
                 }
             }
-            bail!("摄像头最高分辨率没有可用的 RGB 输出模式，请检查设备驱动（当前最高支持 8K）")
+            bail!("摄像头最高分辨率没有可用的原生输出模式，请检查设备驱动（当前最高支持 8K）")
         })();
         if opened.is_err() {
             unsafe {
@@ -530,7 +952,7 @@ impl Source {
                             self.reader
                                 .GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32)?
                         };
-                        let updated = rgb_format(&current)?;
+                        let updated = layout(&current)?;
                         *self.format.lock().map_err(|_| anyhow!("摄像头状态异常"))? = Some(updated);
                         break;
                     }
@@ -706,19 +1128,94 @@ mod tests {
         );
         assert!(!Mode { width: 0, ..a }.valid());
     }
+    fn test_layout(kind: PixelKind, width: u32, height: u32, stride: i32) -> Layout {
+        Layout {
+            mode: Mode {
+                width,
+                height,
+                fps_num: 30,
+                fps_den: 1,
+            },
+            kind,
+            stride,
+            matrix: YuvMatrix::Bt601,
+            full_range: false,
+        }
+    }
+
     #[test]
     fn rgb_conversion_checks_bounds_and_bottom_up_padding() -> Result<()> {
+        let layout = test_layout(PixelKind::Rgb32, 1, 2, 8);
+        let bytes = [1, 2, 3, 0, 0, 0, 0, 0, 4, 5, 6, 0, 0, 0, 0, 0];
+        assert_eq!(convert_with_stride(&bytes, layout)?, [3, 2, 1, 6, 5, 4]);
+        assert_eq!(
+            convert_with_stride(&bytes, Layout { stride: -8, ..layout })?,
+            [6, 5, 4, 3, 2, 1]
+        );
+        assert!(convert_with_stride(&bytes[..9], layout).is_err());
+        assert!(convert_with_stride(&bytes, Layout { stride: 2, ..layout }).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn rgb24_memory_order_is_bgr() -> Result<()> {
+        let layout = test_layout(PixelKind::Rgb24, 1, 1, 3);
+        assert_eq!(convert_with_stride(&[1, 2, 3], layout)?, [3, 2, 1]);
+        Ok(())
+    }
+
+    #[test]
+    fn yuv_limited_range_converts_to_rgb() {
+        let tables = YuvTables::new(YuvMatrix::Bt601, false);
+        assert_eq!(tables.pixel(16, 128, 128), [0, 0, 0]);
+        assert_eq!(tables.pixel(235, 128, 128), [255, 255, 255]);
+        let red = tables.pixel(81, 90, 240);
+        assert!(
+            red[0] >= 250 && red[1] <= 5 && red[2] <= 5,
+            "unexpected red {red:?}"
+        );
+    }
+
+    #[test]
+    fn packed_yuv422_orders() -> Result<()> {
+        let yuy2 = test_layout(PixelKind::Yuy2, 2, 1, 4);
+        assert_eq!(
+            convert_with_stride(&[16, 128, 235, 128], yuy2)?,
+            [0, 0, 0, 255, 255, 255]
+        );
+        let uyvy = test_layout(PixelKind::Uyvy, 2, 1, 4);
+        assert_eq!(
+            convert_with_stride(&[128, 16, 128, 235], uyvy)?,
+            [0, 0, 0, 255, 255, 255]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn nv12_converts_interleaved_chroma() -> Result<()> {
+        let layout = test_layout(PixelKind::Nv12, 2, 2, 2);
+        // Two luma rows at 235, followed by one interleaved UV row at 128.
+        let bytes = [235, 235, 235, 235, 128, 128];
+        assert_eq!(convert_with_stride(&bytes, layout)?, vec![255; 12]);
+        Ok(())
+    }
+
+    #[test]
+    fn mjpeg_frame_decodes_to_rgb() -> Result<()> {
         let mode = Mode {
-            width: 1,
-            height: 2,
+            width: 8,
+            height: 8,
             fps_num: 30,
             fps_den: 1,
         };
-        let bytes = [1, 2, 3, 0, 0, 0, 0, 0, 4, 5, 6, 0, 0, 0, 0, 0];
-        assert_eq!(rgb_rows(&bytes, 8, mode)?, [3, 2, 1, 6, 5, 4]);
-        assert_eq!(rgb_rows(&bytes, -8, mode)?, [6, 5, 4, 3, 2, 1]);
-        assert!(rgb_rows(&bytes[..9], 8, mode).is_err());
-        assert!(rgb_rows(&bytes, 2, mode).is_err());
+        let source = Raw {
+            rgb: vec![90; 8 * 8 * 3],
+            mode,
+        };
+        let jpeg = encode_raw(&source)?;
+        let rgb = decode_mjpeg(&jpeg, mode)?;
+        assert_eq!(rgb.len(), 8 * 8 * 3);
+        assert!(rgb.iter().all(|value| *value > 60));
         Ok(())
     }
     #[test]

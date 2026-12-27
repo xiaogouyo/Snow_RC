@@ -1,6 +1,6 @@
 [package]
 name = "snow-rc"
-version = "0.0.55"
+version = "0.0.56"
 edition = "2024"
 
 [features]
@@ -38,7 +38,7 @@ aes-gcm = "0.10"
 rand = "0.9"
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", optional = true, features = ["Win32_Media_MediaFoundation", "Win32_System_Com", "Win32_UI_Shell"] }
+windows = { version = "0.62", optional = true, features = ["Win32_Media_KernelStreaming", "Win32_Media_MediaFoundation", "Win32_System_Com", "Win32_UI_Shell"] }
 raw-window-handle = { version = "0.6", optional = true }
 windows-core = { version = "0.62", optional = true }
 image = { version = "0.25", optional = true, default-features = false, features = ["jpeg", "png"] }
